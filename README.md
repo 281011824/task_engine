@@ -1612,7 +1612,7 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 
 ### CI 接入（P0 报告型）
 
-[`.github/workflows/audit-gate.yml`](../.github/workflows/audit-gate.yml) 提供两个 job：
+[`.github/workflows/audit-gate.yml`](.github/workflows/audit-gate.yml) 提供两个 job：
 
 | job | runner | 命令 | 作用 |
 |---|---|---|---|
@@ -1622,8 +1622,8 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 两个 job 都会把表格写入 `$GITHUB_STEP_SUMMARY`，并上传 `audit-gate-*.json` / `.log` 作为 artifact。P0 阶段两者都带 `continue-on-error: true`（报告型、不阻塞合并）；要转为阻塞门禁，删除 `continue-on-error` 即可。
 
 - 真实 Redis 指标：在仓库 Secrets 配置 `AUDIT_REDIS_URL`，并给 `gate-perf` 命令追加 `--with-redis`。
-- 非 GitHub 平台：把两个 job 的 `run` 步骤搬到对应 CI 即可，脚本本身与平台无关（`PYTHONPATH=..` + `working-directory: task_engine`）。
-- [pyproject.toml](../pyproject.toml) 里的 ruff/mypy 配置只约束 `tests/audit`；生产代码的 lint 清理属于审计报告 Phase 1，不在本轮范围。
+- 非 GitHub 平台：把两个 job 的 `run` 步骤搬到对应 CI 即可，脚本本身与平台无关（仓库根即包目录，`PYTHONPATH=..`；checkout 目录名需为 `task_engine`，GitHub 默认按仓库名生成）。
+- [pyproject.toml](pyproject.toml) 里的 ruff/mypy 配置只约束 `tests/audit`；生产代码的 lint 清理属于审计报告 Phase 1，不在本轮范围。
 
 ### 边界行为只记录、不改判
 
