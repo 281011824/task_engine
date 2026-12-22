@@ -4,6 +4,7 @@
 覆盖：EventBus / JobQueue / ThreadService / trading.evaluate /
       TradingRuntime.on_tick / HTTP(API 提交、端到端、/health) / RSS
 """
+
 from __future__ import annotations
 
 import json
@@ -22,14 +23,14 @@ _PKG_ROOT = Path(__file__).resolve().parents[2]
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
-from task_engine import ThreadService                       # noqa: E402
-from task_engine.core.api_server import APIServer           # noqa: E402
-from task_engine.core.events import EventBus                # noqa: E402
-from task_engine.core.health import HealthServer            # noqa: E402
-from task_engine.core.job_queue import JobQueueStore        # noqa: E402
-from task_engine.business.trading.engine import evaluate    # noqa: E402
+from task_engine import ThreadService  # noqa: E402
+from task_engine.business.trading.engine import evaluate  # noqa: E402
 from task_engine.business.trading.models import Rule, Tick  # noqa: E402
 from task_engine.business.trading.runtime import TradingRuntime  # noqa: E402
+from task_engine.core.api_server import APIServer  # noqa: E402
+from task_engine.core.events import EventBus  # noqa: E402
+from task_engine.core.health import HealthServer  # noqa: E402
+from task_engine.core.job_queue import JobQueueStore  # noqa: E402
 
 
 def pct(values: list[float], p: float) -> float:
@@ -178,8 +179,14 @@ def bench_service(n: int = 100_000) -> dict:
 # ------------------------------------------------------------------ trading
 def bench_trading(n: int = 500_000, ticks: int = 50_000) -> dict:
     rule = Rule(
-        rule_id="r1", account="a", symbol="S0", side="long", qty=1.0,
-        entry_price=100.0, stop_loss=90.0, take_profit=200.0,
+        rule_id="r1",
+        account="a",
+        symbol="S0",
+        side="long",
+        qty=1.0,
+        entry_price=100.0,
+        stop_loss=90.0,
+        take_profit=200.0,
         trailing_distance=5.0,
     )
     tick = Tick(symbol="S0", price=100.0, ts_engine="2026-01-01T00:00:00Z")
@@ -203,25 +210,40 @@ def bench_trading(n: int = 500_000, ticks: int = 50_000) -> dict:
             publish=lambda account, payload: None,
         )
         for i in range(100):
-            rt.add_rule({
-                "rule_id": f"r{i}", "account": "a", "symbol": f"S{i}",
-                "side": "long", "qty": 1, "entry_price": 100,
-                "stop_loss": 90, "take_profit": 200,
-            })
+            rt.add_rule(
+                {
+                    "rule_id": f"r{i}",
+                    "account": "a",
+                    "symbol": f"S{i}",
+                    "side": "long",
+                    "qty": 1,
+                    "entry_price": 100,
+                    "stop_loss": 90,
+                    "take_profit": 200,
+                }
+            )
         rt.start()
         lat_t: list[float] = []
         t1 = time.perf_counter()
         for i in range(ticks):
             s = time.perf_counter()
-            rt.on_tick(Tick(symbol=f"S{i % 100}", price=100.0,
-                            ts_engine="2026-01-01T00:00:00Z"))
+            rt.on_tick(
+                Tick(
+                    symbol=f"S{i % 100}", price=100.0, ts_engine="2026-01-01T00:00:00Z"
+                )
+            )
             lat_t.append(time.perf_counter() - s)
-        on_tick = stats("trading.runtime.on_tick(100 rules)", ticks,
-                        time.perf_counter() - t1, lat_t)
+        on_tick = stats(
+            "trading.runtime.on_tick(100 rules)", ticks, time.perf_counter() - t1, lat_t
+        )
         state = rt.state()
         rt.stop()
-    return {"evaluate": ev, "on_tick": on_tick,
-            "ticks_counted": state["ticks"], "decisions": state["decisions"]}
+    return {
+        "evaluate": ev,
+        "on_tick": on_tick,
+        "ticks_counted": state["ticks"],
+        "decisions": state["decisions"],
+    }
 
 
 # ------------------------------------------------------------------ HTTP
@@ -242,8 +264,11 @@ def _req(method: str, url: str, body: dict | None = None, timeout: float = 10.0)
 
 def _run_once_task(api_base: str) -> tuple[float, float, str]:
     t0 = time.perf_counter()
-    created = _req("POST", f"{api_base}/api/v1/run",
-                   {"class": "task_engine.tasks.hello_world.HelloWorldTask"})
+    created = _req(
+        "POST",
+        f"{api_base}/api/v1/run",
+        {"class": "task_engine.tasks.hello_world.HelloWorldTask"},
+    )
     submit = time.perf_counter() - t0
     task_id = created["task_id"]
     while True:
@@ -253,14 +278,20 @@ def _run_once_task(api_base: str) -> tuple[float, float, str]:
         time.sleep(0.005)
 
 
-def bench_http(seq: int = 100, conc_workers: int = 8, per_worker: int = 50,
-               health_n: int = 2000) -> dict:
+def bench_http(
+    seq: int = 100, conc_workers: int = 8, per_worker: int = 50, health_n: int = 2000
+) -> dict:
     svc = _BenchTask()
     hport = _free_port()
     health = HealthServer(services=[svc], host="127.0.0.1", port=hport)
     health.start()
-    api = APIServer(services=[], host="127.0.0.1", port=0,
-                    preload_modules=["task_engine.tasks"], auth_token="")
+    api = APIServer(
+        services=[],
+        host="127.0.0.1",
+        port=0,
+        preload_modules=["task_engine.tasks"],
+        auth_token="",
+    )
     api.start()
     aport = api._actual_port
     api_base = f"http://127.0.0.1:{aport}"
@@ -300,8 +331,12 @@ def bench_http(seq: int = 100, conc_workers: int = 8, per_worker: int = 50,
             for f in [pool.submit(worker) for _ in range(conc_workers)]:
                 f.result()
         conc_elapsed = time.perf_counter() - t0
-        conc_out = stats(f"api.run end-to-end ({conc_workers} clients)",
-                         len(lat_conc), conc_elapsed, lat_conc)
+        conc_out = stats(
+            f"api.run end-to-end ({conc_workers} clients)",
+            len(lat_conc),
+            conc_elapsed,
+            lat_conc,
+        )
         conc_out["throughput_runs_per_s"] = round(len(lat_conc) / conc_elapsed, 1)
         conc_out["errors"] = len(errs)
         conc_out["error_samples"] = errs[:3]
@@ -323,12 +358,18 @@ def bench_http(seq: int = 100, conc_workers: int = 8, per_worker: int = 50,
             for f in [pool.submit(hworker) for _ in range(conc_workers)]:
                 f.result()
         h_elapsed = time.perf_counter() - t1
-        health_out = stats(f"health GET ({conc_workers} clients)", len(lat_h),
-                           h_elapsed, lat_h)
+        health_out = stats(
+            f"health GET ({conc_workers} clients)", len(lat_h), h_elapsed, lat_h
+        )
         health_out["qps"] = round(len(lat_h) / h_elapsed, 1)
-        return {"sequential_submit": seq_out, "sequential_e2e": e2e_out,
-                "statuses": statuses, "concurrent_e2e": conc_out,
-                "health": health_out, "api_port": aport}
+        return {
+            "sequential_submit": seq_out,
+            "sequential_e2e": e2e_out,
+            "statuses": statuses,
+            "concurrent_e2e": conc_out,
+            "health": health_out,
+            "api_port": aport,
+        }
     finally:
         api.stop()
         health.stop()

@@ -11,6 +11,7 @@
   * ``version`` 是任务代码版本（hot registry 的 sha256[:12]），滚动升级的依据。
   * 任务执行语义为 at-least-once，业务侧必须幂等。
 """
+
 from __future__ import annotations
 
 import json
@@ -66,16 +67,16 @@ def _as_float(value: Any, default: float = 0.0) -> float:
 class DesiredState:
     """一个任务的全局期望状态。"""
 
-    task: str                              # 逻辑名（= ThreadService.name）
-    class_path: str | None = None          # "pkg.mod.ClassName"（与 file_path 二选一）
+    task: str  # 逻辑名（= ThreadService.name）
+    class_path: str | None = None  # "pkg.mod.ClassName"（与 file_path 二选一）
     file_path: str | None = None
     class_name: str | None = None
-    version: str = ""                      # 代码版本（sha256[:12]），滚动依据
+    version: str = ""  # 代码版本（sha256[:12]），滚动依据
     kwargs: dict = field(default_factory=dict)
     replicas: int = 1
-    isolation: bool = True                 # 协调模式默认子进程隔离
-    status: str = TASK_STATUS_ACTIVE       # active | draining | stopped
-    generation: int = 0                    # 存储层 CAS 用，写入时由 store 赋值
+    isolation: bool = True  # 协调模式默认子进程隔离
+    status: str = TASK_STATUS_ACTIVE  # active | draining | stopped
+    generation: int = 0  # 存储层 CAS 用，写入时由 store 赋值
     updated_at: float = field(default_factory=_now)
 
     # ---------------------------------------------------------------- 校验
@@ -83,9 +84,7 @@ class DesiredState:
         if not self.task or not isinstance(self.task, str):
             raise ValueError("desired.task must be a non-empty string")
         if not self.class_path and not (self.file_path and self.class_name):
-            raise ValueError(
-                "desired requires class_path, or file_path + class_name"
-            )
+            raise ValueError("desired requires class_path, or file_path + class_name")
         if self.status not in _TASK_STATUSES:
             raise ValueError(f"invalid status: {self.status!r}")
         if not isinstance(self.kwargs, dict):
@@ -102,7 +101,7 @@ class DesiredState:
         return d
 
     @classmethod
-    def from_dict(cls, d: dict) -> "DesiredState":
+    def from_dict(cls, d: dict) -> DesiredState:
         if not isinstance(d, dict):
             raise ValueError("desired record must be an object")
         kwargs_raw = d.get("kwargs")
@@ -142,13 +141,13 @@ class ObservedState:
     restarts: int = 0
     last_error: str | None = None
     heartbeat: float = field(default_factory=_now)
-    generation: int = 0                 # 该实例所观测到的 desired.generation
+    generation: int = 0  # 该实例所观测到的 desired.generation
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, d: dict) -> "ObservedState":
+    def from_dict(cls, d: dict) -> ObservedState:
         if not isinstance(d, dict):
             raise ValueError("observed record must be an object")
         pid_raw = d.get("pid")
@@ -177,7 +176,7 @@ class InstanceInfo:
     instance_id: str
     zone: str = "default"
     capacity: int = 10
-    version: str = ""                   # 引擎版本（用于滚动升级感知）
+    version: str = ""  # 引擎版本（用于滚动升级感知）
     last_seen: float = field(default_factory=_now)
     tasks: list[str] = field(default_factory=list)
     leader: bool = False
@@ -186,7 +185,7 @@ class InstanceInfo:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, d: dict) -> "InstanceInfo":
+    def from_dict(cls, d: dict) -> InstanceInfo:
         if not isinstance(d, dict):
             raise ValueError("instance record must be an object")
         return cls(

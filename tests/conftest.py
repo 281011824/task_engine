@@ -13,15 +13,15 @@
   cd /opt/stock_pro
   PYTHONPATH=. python -m pytest task_engine/tests/ -v
 """
+
 from __future__ import annotations
 
-import json
-import os
 import socket
 import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,7 +31,10 @@ if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 from task_engine import ThreadService
-from task_engine.core.task_manager import TaskManager, TaskStatus
+from task_engine.core.task_manager import TaskManager
+
+if TYPE_CHECKING:
+    from task_engine.core.health import HealthServer
 
 
 # ================================================================== helpers
@@ -90,11 +93,12 @@ def tmp_log_dir() -> str:
 
 
 @pytest.fixture
-def health_server() -> "HealthServer":
+def health_server() -> HealthServer:
     """启动一个 HealthServer (临时端口), yield 后自动 stop.
     yield 出来的对象带 _actual_port 属性 (port=0 自动分配后 OS 返回的真实端口).
     """
     from task_engine.core.health import HealthServer
+
     port = _free_port()
     svc = _FakeService(name="probe")
     hs = HealthServer(services=[svc], host="127.0.0.1", port=port)
@@ -108,11 +112,15 @@ def health_server() -> "HealthServer":
 def api_server(tmp_log_dir) -> ThreadService:
     """启动一个 APIServer (临时端口, 空 auth_token=免鉴权), yield 后 stop。"""
     from task_engine.core.api_server import APIServer
+
     port = _free_port()
     svc = _FakeService(name="probe")
     api = APIServer(
-        services=[svc], host="127.0.0.1", port=port,
-        preload_modules=["task_engine.tasks"], auth_token="",
+        services=[svc],
+        host="127.0.0.1",
+        port=port,
+        preload_modules=["task_engine.tasks"],
+        auth_token="",
     )
     api.start()
     yield api

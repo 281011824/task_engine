@@ -8,6 +8,7 @@
 
 注意：这是**故障隔离**，不是安全沙箱；子进程仍以同一 OS 用户运行。
 """
+
 from __future__ import annotations
 
 import importlib
@@ -78,7 +79,9 @@ def _sleep_responsive(conn, state: dict, seconds: float) -> bool:
             return True
         if time.time() >= next_hb:
             try:
-                conn.send({"type": "heartbeat", "paused": state["paused"], "ts": time.time()})
+                conn.send(
+                    {"type": "heartbeat", "paused": state["paused"], "ts": time.time()}
+                )
             except (BrokenPipeError, OSError):
                 return True
             next_hb = time.time() + 5.0
@@ -100,8 +103,10 @@ def _watch_parent(expected_ppid: int) -> None:
 
 def _child_main(conn, spec: dict, idle_default: float, log_level: int) -> None:
     threading.Thread(
-        target=_watch_parent, args=(os.getppid(),),
-        name="parent-watchdog", daemon=True,
+        target=_watch_parent,
+        args=(os.getppid(),),
+        name="parent-watchdog",
+        daemon=True,
     ).start()
     logging.basicConfig(
         level=log_level,
@@ -120,7 +125,9 @@ def _child_main(conn, spec: dict, idle_default: float, log_level: int) -> None:
 
     state = {"paused": False}
     try:
-        conn.send({"type": "ready", "pid": os.getpid(), "name": getattr(svc, "name", "")})
+        conn.send(
+            {"type": "ready", "pid": os.getpid(), "name": getattr(svc, "name", "")}
+        )
     except Exception:
         return
 
@@ -132,18 +139,24 @@ def _child_main(conn, spec: dict, idle_default: float, log_level: int) -> None:
             try:
                 svc.execute_once()
                 consecutive_errors = 0
-                conn.send({
-                    "type": "result", "inc_runs": 1,
-                    "result": getattr(svc, "last_result", None),
-                    "ts": time.time(),
-                })
+                conn.send(
+                    {
+                        "type": "result",
+                        "inc_runs": 1,
+                        "result": getattr(svc, "last_result", None),
+                        "ts": time.time(),
+                    }
+                )
             except Exception as exc:
                 consecutive_errors += 1
-                conn.send({
-                    "type": "error", "inc_errors": 1,
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "ts": time.time(),
-                })
+                conn.send(
+                    {
+                        "type": "error",
+                        "inc_errors": 1,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "ts": time.time(),
+                    }
+                )
                 backoff = min(30.0, 2 ** min(consecutive_errors, 5))
                 if _sleep_responsive(conn, state, backoff):
                     break
@@ -198,7 +211,8 @@ class ProcessService:
         self._max_restarts = max(0, int(max_restarts))
         self._start_timeout = float(start_timeout)
         self._heartbeat_timeout = float(
-            heartbeat_timeout if heartbeat_timeout is not None
+            heartbeat_timeout
+            if heartbeat_timeout is not None
             else max(30.0, self._idle_default * 3)
         )
         self._log_level = int(log_level)
@@ -229,7 +243,7 @@ class ProcessService:
         extra_deps: dict[str, Any] | None = None,
         name: str | None = None,
         **options,
-    ) -> "ProcessService":
+    ) -> ProcessService:
         kwargs = build_service_kwargs(descriptor.cls, extra_deps=extra_deps)
         class_path = f"{descriptor.module_path}.{descriptor.cls.__name__}"
         return cls(
@@ -240,7 +254,7 @@ class ProcessService:
         )
 
     @classmethod
-    def from_record(cls, record: Any, **options) -> "ProcessService":
+    def from_record(cls, record: Any, **options) -> ProcessService:
         """从 HotTaskRegistry 的版本记录创建（文件方式，支持热加载别名）。"""
         return cls(
             name=options.pop("name", None) or record.name,
@@ -253,7 +267,11 @@ class ProcessService:
     # ------------------------------------------------------------ 生命周期
     def start(self) -> bool:
         with self._lock:
-            if self._supervisor is not None and self._supervisor.is_alive() and self.alive:
+            if (
+                self._supervisor is not None
+                and self._supervisor.is_alive()
+                and self.alive
+            ):
                 logger.warning("%s already running", self.name)
                 return False
             self._stop_evt.clear()
@@ -268,7 +286,11 @@ class ProcessService:
             self._supervisor.start()
 
         if not self._ready_evt.wait(self._start_timeout):
-            logger.error("%s child failed to become ready in %.1fs", self.name, self._start_timeout)
+            logger.error(
+                "%s child failed to become ready in %.1fs",
+                self.name,
+                self._start_timeout,
+            )
             self.stop()
             return False
         logger.info("%s started (pid=%s, mode=process)", self.name, self.pid)
@@ -298,7 +320,10 @@ class ProcessService:
             self._conn = None
         logger.info(
             "%s stopped (runs=%d errors=%d restarts=%d)",
-            self.name, self._runs, self._errors, self._restarts,
+            self.name,
+            self._runs,
+            self._errors,
+            self._restarts,
         )
 
     def pause(self) -> bool:
@@ -430,10 +455,14 @@ class ProcessService:
                 return
 
             self._restarts += 1
-            delay = min(30.0, float(2 ** self._restarts))
+            delay = min(30.0, float(2**self._restarts))
             logger.warning(
                 "%s child exited (code=%s), restart %d/%d in %.0fs",
-                self.name, proc.exitcode, self._restarts, self._max_restarts, delay,
+                self.name,
+                proc.exitcode,
+                self._restarts,
+                self._max_restarts,
+                delay,
             )
             self._stop_evt.wait(delay)
 

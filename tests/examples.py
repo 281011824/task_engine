@@ -8,6 +8,7 @@
 
 共 7 个案例, 覆盖所有核心功能模块.
 """
+
 from __future__ import annotations
 
 import json
@@ -16,12 +17,10 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -32,27 +31,30 @@ if str(_PKG) not in sys.path:
 
 # ------------------------------------------------------------------ 日志配置（让 run_once 里的 self.logger.info 可见）
 logging.basicConfig(
-    level=logging.WARNING,      # 教程里用 print 为主，日志只打 WARNING 级别避免刷屏
+    level=logging.WARNING,  # 教程里用 print 为主，日志只打 WARNING 级别避免刷屏
     format="%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
 
 # 导入 task_engine 核心
 from task_engine import (
-    ThreadService, APIServer, HealthServer,
-    dispatch, RunRequest, RunResult,
-    TaskManager, TaskStatus, TaskEntry,
-    construct_service, discover_services,
-    ServiceDescriptor,
+    APIServer,
+    HealthServer,
+    RunRequest,
+    ThreadService,
+    discover_services,
+    dispatch,
 )
 from task_engine.tasks.counter_task import CounterTask
-
 
 # ======================================================================
 # 通用小工具（不是案例本身，各案例复用）
 # ======================================================================
 
-def _http_get(host: str, port: int, path: str, *, headers: dict | None = None) -> tuple[int, Any]:
+
+def _http_get(
+    host: str, port: int, path: str, *, headers: dict | None = None
+) -> tuple[int, Any]:
     """urllib GET → (status_code, json_body)。"""
     url = f"http://{host}:{port}{path}"
     try:
@@ -61,14 +63,22 @@ def _http_get(host: str, port: int, path: str, *, headers: dict | None = None) -
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def _http_post(host: str, port: int, path: str, payload: dict | None = None,
-               *, headers: dict | None = None) -> tuple[int, Any]:
+def _http_post(
+    host: str,
+    port: int,
+    path: str,
+    payload: dict | None = None,
+    *,
+    headers: dict | None = None,
+) -> tuple[int, Any]:
     """urllib POST → (status_code, json_body)。"""
     url = f"http://{host}:{port}{path}"
     h = {"Content-Type": "application/json"}
@@ -81,7 +91,9 @@ def _http_post(host: str, port: int, path: str, payload: dict | None = None,
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
@@ -90,6 +102,7 @@ def _http_post(host: str, port: int, path: str, payload: dict | None = None,
 # ======================================================================
 # 案例 1: 基础任务创建（ThreadService 最小模板）
 # ======================================================================
+
 
 def case_1_basic_thread_service() -> None:
     """演示 ThreadService 的完整生命周期：定义类 → start → snapshot → stop。
@@ -105,9 +118,9 @@ def case_1_basic_thread_service() -> None:
       - 指数退避（连续错误时 delay 递增）
       - snapshot() 线程安全读状态 + last_result deep copy
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 1: ThreadService 最小模板 — 定义 + 启动 + 监控 + 停止")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 1. 定义子类 -----
     class MyFirstTask(ThreadService):
@@ -116,7 +129,7 @@ def case_1_basic_thread_service() -> None:
         name = "my_first_task"  # ⚠️ 必须设置 name 类属性！（日志前缀 / 监控标识）
 
         def __init__(self, *, greeting: str = "hello", **kwargs):
-            super().__init__(**kwargs)   # 必须调父类 __init__
+            super().__init__(**kwargs)  # 必须调父类 __init__
             self.greeting = greeting
 
         def run_once(self) -> None:
@@ -133,9 +146,9 @@ def case_1_basic_thread_service() -> None:
 
     # ----- 2. 启动 -----
     task = MyFirstTask(greeting="hi", stop_timeout=2.0)
-    ok = task.start()   # 返回 bool：True=启动成功，False=已在跑（重复调用幂等）
+    ok = task.start()  # 返回 bool：True=启动成功，False=已在跑（重复调用幂等）
     assert ok, "start 应该返回 True"
-    print(f"✅ task.start() 返回 True，daemon 线程已拉起")
+    print("✅ task.start() 返回 True，daemon 线程已拉起")
 
     # ----- 3. 等几秒让它跑几轮 -----
     time.sleep(1.5)  # 0.5s × 3 轮 ≈ 1.5s
@@ -146,7 +159,7 @@ def case_1_basic_thread_service() -> None:
     # snapshot() 返回 dict: {"runs": int, "errors": int, "last_result": Any, "paused": bool}
     # ⚠️ 绝不能直接读 task.run_count —— 那是非线程安全字段！
     assert snap["runs"] >= 2, f"应该至少跑了 2 次，实际 runs={snap['runs']}"
-    assert snap["errors"] == 0, f"没有异常，error_count 应为 0"
+    assert snap["errors"] == 0, "没有异常，error_count 应为 0"
 
     # snapshot 的 last_result 是 deep copy —— 外部 mutate 不会影响内部
     external_mutation = snap["last_result"]
@@ -154,12 +167,14 @@ def case_1_basic_thread_service() -> None:
         external_mutation["hacked"] = True
     snap2 = task.snapshot()
     if isinstance(snap2["last_result"], dict):
-        assert "hacked" not in snap2["last_result"], "snapshot 的 last_result 应该不受外部 mutate 影响"
-    print(f"🔒 last_result deep copy 保护验证通过")
+        assert "hacked" not in snap2["last_result"], (
+            "snapshot 的 last_result 应该不受外部 mutate 影响"
+        )
+    print("🔒 last_result deep copy 保护验证通过")
 
     # ----- 5. stop -----
-    task.stop()   # 内部：_stop_event.set() → join 等最多 stop_timeout 秒 → 线程结束
-    print(f"✅ task.stop() 完成，线程已干净退出")
+    task.stop()  # 内部：_stop_event.set() → join 等最多 stop_timeout 秒 → 线程结束
+    print("✅ task.stop() 完成，线程已干净退出")
     assert not task.alive, "stop 后 alive 应为 False"
 
     print("✅ case_1_basic_thread_service PASS")
@@ -168,6 +183,7 @@ def case_1_basic_thread_service() -> None:
 # ======================================================================
 # 案例 2: 异步任务调度（APIServer POST /api/v1/run + polling）
 # ======================================================================
+
 
 def case_2_api_server_run_once() -> None:
     """演示 APIServer 的一次性任务执行流程：提交 → 拿 task_id → 轮询结果。
@@ -180,42 +196,45 @@ def case_2_api_server_run_once() -> None:
       POST /api/v1/services    —— 长期运行（注册后 daemon 线程一直跑）
       POST /api/v1/run         —— 一次性执行（跑完一次就结束，status=done/error）
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 2: APIServer 一次性任务 — POST /api/v1/run + 轮询")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 1. 启动 APIServer（临时端口 0 = 随机） -----
     services: list[ThreadService] = []  # 空列表 —— 一次性执行不需要注册长期服务
     api = APIServer(
         services,
         host="127.0.0.1",
-        port=0,         # 0 = 操作系统分配随机空闲端口
+        port=0,  # 0 = 操作系统分配随机空闲端口
         preload_modules=["task_engine.tasks"],  # 让它能发现 task_engine.tasks 下的类
-        auth_token="",   # 空串 = 开发态免鉴权（生产必须非空）
+        auth_token="",  # 空串 = 开发态免鉴权（生产必须非空）
     )
     api.start()
     assert api._httpd is not None, "APIServer 应该成功 bind"
-    api_port = api._actual_port   # 从 server_address 读实际端口
+    api_port = api._actual_port  # 从 server_address 读实际端口
     print(f"🛠  APIServer 启动于 http://127.0.0.1:{api_port}")
 
     # ----- 2. POST /api/v1/run 提交一次性任务 -----
     # 请求体：必须用 "class" 字段传完整路径
     status, body = _http_post(
-        "127.0.0.1", api_port,
+        "127.0.0.1",
+        api_port,
         "/api/v1/run",
         payload={
             "class": "task_engine.tasks.counter_task.CounterTask",
             "kwargs": {"counter_name": "one-shot-demo"},
         },
     )
-    print(f"📤 POST /api/v1/run → status={status}, body={json.dumps(body, ensure_ascii=False)}")
+    print(
+        f"📤 POST /api/v1/run → status={status}, body={json.dumps(body, ensure_ascii=False)}"
+    )
     assert status == 202, f"应该返回 202 Accepted，实际 {status}"
     task_id = body["task_id"]
     print(f"🆔 拿到 task_id = {task_id}")
 
     # ----- 3. 轮询 GET /api/v1/run/{task_id} 直到 status=done -----
     result_body = None
-    for attempt in range(20):    # 最多 20 × 0.1s = 2s
+    for _ in range(20):  # 最多 20 × 0.1s = 2s
         st, bd = _http_get("127.0.0.1", api_port, f"/api/v1/run/{task_id}")
         assert st == 200, f"查询失败 status={st}"
         result_body = bd
@@ -223,13 +242,15 @@ def case_2_api_server_run_once() -> None:
             break
         time.sleep(0.1)
     assert result_body is not None
-    print(f"📥 最终结果: status={result_body.get('status')}, "
-          f"result={result_body.get('result')}, error={result_body.get('error')}")
+    print(
+        f"📥 最终结果: status={result_body.get('status')}, "
+        f"result={result_body.get('result')}, error={result_body.get('error')}"
+    )
     assert result_body.get("status") == "done", "应该成功执行"
 
     # ----- 4. 清理 -----
     api.stop()
-    print(f"✅ APIServer 已停止")
+    print("✅ APIServer 已停止")
 
     print("✅ case_2_api_server_run_once PASS")
 
@@ -238,20 +259,21 @@ def case_2_api_server_run_once() -> None:
 # 案例 3: 任务状态监听（HealthServer /status + /ready + /metrics）
 # ======================================================================
 
+
 def case_3_health_server_monitoring() -> None:
     """演示 HealthServer 的 4 个端点：/health /status /ready /metrics。
 
     HealthServer 是零依赖手写的轻量 HTTP 服务，专门给外部监控系统（Prometheus / LB 探针）用。
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 3: HealthServer 监控 — /status /ready /metrics 全观察")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 1. 构造 2 个临时 ThreadService -----
     # idle_seconds 是方法不是 __init__ 参数 —— 需要子类化或在实例上覆盖方法
     svc1 = CounterTask(counter_name="monitor-1")
     svc2 = CounterTask(counter_name="monitor-2")
-    svc2.idle_seconds = lambda: 0.3   # 实例方法覆盖
+    svc2.idle_seconds = lambda: 0.3  # 实例方法覆盖
     services = [svc1, svc2]
 
     # ----- 2. 启动 HealthServer（临时端口） -----
@@ -265,7 +287,7 @@ def case_3_health_server_monitoring() -> None:
         s.start()
 
     # ----- 3. 连续观察 5 秒 -----
-    print(f"\n📊 连续 5 秒观察 (每秒采样 1 次):")
+    print("\n📊 连续 5 秒观察 (每秒采样 1 次):")
     for second in range(6):
         time.sleep(1.0)
 
@@ -280,12 +302,14 @@ def case_3_health_server_monitoring() -> None:
 
         # /ready —— 综合就绪性检查
         st2, bd2 = _http_get("127.0.0.1", health_port, "/ready")
-        print(f"               GET /ready  → status={st2}, body={json.dumps(bd2, ensure_ascii=False)}")
+        print(
+            f"               GET /ready  → status={st2}, body={json.dumps(bd2, ensure_ascii=False)}"
+        )
 
     # ----- 4. 读 /metrics（Prometheus exposition 格式） -----
     st, metrics_text = _http_get("127.0.0.1", health_port, "/metrics")
     print(f"\n📈 GET /metrics (status={st})：")
-    print(metrics_text)   # 直接打印
+    print(metrics_text)  # 直接打印
 
     # ----- 5. 解释 metrics 4 组指标 -----
     print("📖 Metrics 说明:")
@@ -306,6 +330,7 @@ def case_3_health_server_monitoring() -> None:
 # 案例 4: 错误重试 + 指数退避（idle_seconds + consecutive_errors）
 # ======================================================================
 
+
 def case_4_error_retry_and_backoff() -> None:
     """演示 ThreadService 遇到 run_once 连续异常时的自动指数退避行为。
 
@@ -322,9 +347,9 @@ def case_4_error_retry_and_backoff() -> None:
       → error_count++ + warning + delay 强制 clamp 到 0.1s
       （防止 tight loop 把 CPU 烧满）
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 4: 错误重试 + 指数退避 + 成功恢复")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 1. 定义一个 flaky task —— 前 4 次抛异常，第 5 次成功 -----
     # max_backoff_seconds=3.0 让退避快速封顶，总耗时约 11 秒内完成 4 次失败 + 1 次成功:
@@ -349,7 +374,7 @@ def case_4_error_retry_and_backoff() -> None:
             self.last_result = {"ok": True, "at": time.time()}
 
         def idle_seconds(self) -> float:
-            return 0.1   # 基础 delay —— 让我们快速看到退避生效
+            return 0.1  # 基础 delay —— 让我们快速看到退避生效
 
     flaky = FlakyTask(max_backoff_seconds=3.0, stop_timeout=15.0)
     flaky.start()
@@ -361,12 +386,14 @@ def case_4_error_retry_and_backoff() -> None:
     #   attempt 3 fail @ t=5s, wait 3s → attempt 4 @ t=8s
     #   attempt 4 fail @ t=8s, wait 3s → attempt 5 @ t=11s（成功！）
     # sleep(12.5) 留 1.5s 调度余量确保 attempt 5 执行完
-    print(f"⏳ 等待 12.5 秒让指数退避 + 成功恢复完整走完 ...")
+    print("⏳ 等待 12.5 秒让指数退避 + 成功恢复完整走完 ...")
     time.sleep(12.5)
 
     snap = flaky.snapshot()
-    print(f"📊 12.5 秒后 snapshot: runs={snap['runs']}, errors={snap['errors']}, "
-          f"last_result={snap['last_result']}")
+    print(
+        f"📊 12.5 秒后 snapshot: runs={snap['runs']}, errors={snap['errors']}, "
+        f"last_result={snap['last_result']}"
+    )
     # 前 4 次都失败 → error_count=4
     # 第 5 次成功 → run_count=1, consecutive_errors=0
     assert snap["errors"] >= 3, f"error_count 应该 ≥ 3，实际 = {snap['errors']}"
@@ -375,7 +402,7 @@ def case_4_error_retry_and_backoff() -> None:
     # ----- 3. 验证成功后 consecutive_errors 归零（外部看不到这个变量，但 succeeded=True 即可证明） -----
     assert flaky.succeeded, "FlakyTask 应该最终成功"
     assert snap["runs"] >= 1, "run_count 应该 ≥ 1（成功跑了至少一次）"
-    print(f"✅ 成功恢复 → consecutive_errors 内部归零，后续按正常 idle_seconds 继续")
+    print("✅ 成功恢复 → consecutive_errors 内部归零，后续按正常 idle_seconds 继续")
 
     # ----- 4. 验证 idle_seconds 返回负数的保护 -----
     class NegativeIdleTask(ThreadService):
@@ -385,7 +412,7 @@ def case_4_error_retry_and_backoff() -> None:
             self.last_result = {"ok": True}
 
         def idle_seconds(self) -> float:
-            return -0.5   # 负值 —— 触发 clamp
+            return -0.5  # 负值 —— 触发 clamp
 
     neg = NegativeIdleTask(stop_timeout=2.0)
     neg.start()
@@ -405,6 +432,7 @@ def case_4_error_retry_and_backoff() -> None:
 # 案例 5: 自定义处理器扩展（Transport dispatch + RunRequest）
 # ======================================================================
 
+
 def case_5_transport_dispatch() -> None:
     """演示 Transport 层的统一执行入口：dispatch(RunRequest) → RunResult。
 
@@ -423,9 +451,9 @@ def case_5_transport_dispatch() -> None:
         error:     str|None    错误消息
         error_type: str|None   错误类型（ClassNotFound / BadKwargs / ValueError ...）
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 5: Transport dispatch — RunRequest → dispatch() → RunResult")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 1. 正常请求 -----
     req = RunRequest(
@@ -467,12 +495,16 @@ def case_5_transport_dispatch() -> None:
     try:
         req3 = RunRequest(class_path="stock_services.services.base.ThreadService")
         res3 = dispatch(req3)
-        print(f"   stock_services.services.base.ThreadService → "
-              f"status={res3.status}, error_type={res3.error_type}")
+        print(
+            f"   stock_services.services.base.ThreadService → "
+            f"status={res3.status}, error_type={res3.error_type}"
+        )
         # 可能成功也可能 ClassNotFound（取决于 stock_services 在不在当前 PYTHONPATH 上）
         # 但关键是：如果是基类本身，dispatch 不会运行它（安全保护）
     except Exception as exc:
-        print(f"   stock_services.services.base 导入失败（正常 —— 当前环境没装 stock_services）: {exc}")
+        print(
+            f"   stock_services.services.base 导入失败（正常 —— 当前环境没装 stock_services）: {exc}"
+        )
 
     print("✅ case_5_transport_dispatch PASS")
 
@@ -480,6 +512,7 @@ def case_5_transport_dispatch() -> None:
 # ======================================================================
 # 案例 6: 批量任务处理（多 ThreadService 并发 + runner_new.py --once）
 # ======================================================================
+
 
 def case_6_batch_concurrent_services() -> None:
     """演示批量构造多个 ThreadService 并发运行，以及 discover_services 自动发现。
@@ -489,31 +522,36 @@ def case_6_batch_concurrent_services() -> None:
 
     批量启动/停止用 list comprehension 简洁优雅。
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 6: 批量并发 — discover + 构造 × 10 + 5 秒观测 + TPS 汇总")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 1. discover_services —— 扫描 task_engine.tasks 下所有 ThreadService 子类 -----
     descriptors = discover_services("task_engine.tasks")
-    print(f"🔍 discover_services('task_engine.tasks') → {len(descriptors)} 个任务类: "
-          f"{[d.name for d in descriptors]}")
-    assert len(descriptors) >= 7, f"task_engine.tasks 至少有 7 个任务类（实际 {len(descriptors)}）"
+    print(
+        f"🔍 discover_services('task_engine.tasks') → {len(descriptors)} 个任务类: "
+        f"{[d.name for d in descriptors]}"
+    )
+    assert len(descriptors) >= 7, (
+        f"task_engine.tasks 至少有 7 个任务类（实际 {len(descriptors)}）"
+    )
 
     # ----- 2. 自定义 10 个 CounterTask 子类并发 -----
     # 每个改 idle_seconds 让它们各有不同节奏
     class CustomCounter(CounterTask):
         """CounterTask 子类 —— 可以自定义 idle_seconds。"""
-        name = ""   # 实例化时通过 name= 参数覆盖
+
+        name = ""  # 实例化时通过 name= 参数覆盖
 
     NUM = 10
     services: list[ThreadService] = []
     for i in range(NUM):
         inst = CustomCounter(
             counter_name=f"batch-{i}",
-            name=f"batch_counter_{i}",   # 覆盖 name（ThreadService.__init__ 会用这个）
+            name=f"batch_counter_{i}",  # 覆盖 name（ThreadService.__init__ 会用这个）
         )
         # 直接覆盖实例方法 —— 给每个不同频率
-        base_interval = 0.5 + i * 0.05   # 0.5s ~ 0.95s 渐变
+        base_interval = 0.5 + i * 0.05  # 0.5s ~ 0.95s 渐变
         inst.idle_seconds = lambda _inst=inst, _interval=base_interval: _interval
         services.append(inst)
 
@@ -527,21 +565,25 @@ def case_6_batch_concurrent_services() -> None:
     time.sleep(5.0)
 
     # ----- 5. 汇总所有 snapshot -----
-    print(f"\n📊 5 秒后所有任务的 snapshot 汇总:")
+    print("\n📊 5 秒后所有任务的 snapshot 汇总:")
     total_runs = 0
     total_errors = 0
-    for i, s in enumerate(services):
+    for s in services:
         snap = s.snapshot()
         total_runs += snap["runs"]
         total_errors += snap["errors"]
-        print(f"  [{s.name:20s}] runs={snap['runs']:3d}, errors={snap['errors']}, "
-              f"last_result={snap['last_result']}")
+        print(
+            f"  [{s.name:20s}] runs={snap['runs']:3d}, errors={snap['errors']}, "
+            f"last_result={snap['last_result']}"
+        )
 
     # ----- 6. 计算 TPS -----
     elapsed = 5.0
     tps = total_runs / elapsed
-    print(f"\n📈 汇总: total_runs={total_runs}, total_errors={total_errors}, "
-          f"TPS={tps:.1f} runs/sec")
+    print(
+        f"\n📈 汇总: total_runs={total_runs}, total_errors={total_errors}, "
+        f"TPS={tps:.1f} runs/sec"
+    )
     assert total_errors == 0, "没有错误"
     assert tps > 0, "有跑就有 TPS"
     print(f"✅ TPS={tps:.1f}（10 个线程并发跑 5 秒）")
@@ -549,7 +591,7 @@ def case_6_batch_concurrent_services() -> None:
     # ----- 7. 全部停止 -----
     for s in services:
         s.stop()
-    print(f"🛑 全部 stop() 完成")
+    print("🛑 全部 stop() 完成")
 
     print("✅ case_6_batch_concurrent_services PASS")
 
@@ -557,6 +599,7 @@ def case_6_batch_concurrent_services() -> None:
 # ======================================================================
 # 案例 7: runner_new.py 完整组装（bridge.py 路径 B + auth_token 鉴权）
 # ======================================================================
+
 
 def case_7_runner_new_integration() -> None:
     """演示 subprocess 启动 stock_services.runner_new 并验证 HealthServer + APIServer + 鉴权。
@@ -578,15 +621,15 @@ def case_7_runner_new_integration() -> None:
       之后必须 nng_ctrl._task_manager = TaskManager(...) 反向注入，
       否则 NNG REP 命令返回 "TASK_MANAGER_NOT_SET"
     """
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("案例 7: runner_new.py 完整组装 — subprocess 启动 + HTTP + SIGTERM 优雅退出")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     # ----- 0. 前置检查 —— stock_services 能不能 import -----
     try:
         import stock_services  # noqa: F401
     except ImportError:
-        print(f"⚠️  stock_services 不可用 — 跳过案例 7（其他 6 个案例正常）")
+        print("⚠️  stock_services 不可用 — 跳过案例 7（其他 6 个案例正常）")
         return
 
     HEALTH_PORT = 28771
@@ -594,7 +637,7 @@ def case_7_runner_new_integration() -> None:
     AUTH_TOKEN = "demo-secret-token-123"
 
     # ----- 1. subprocess 启动 runner_new.py -----
-    print(f"🚀 subprocess 启动 runner_new.py:")
+    print("🚀 subprocess 启动 runner_new.py:")
     print(f"   --http-port={HEALTH_PORT}, --api-port={API_PORT}")
     print(f"   SS_CTRL_TOKEN={AUTH_TOKEN}")
 
@@ -603,13 +646,21 @@ def case_7_runner_new_integration() -> None:
 
     # 构建命令行
     cmd = [
-        sys.executable, "-m", "stock_services.runner_new",
-        "--http-host", "127.0.0.1",
-        "--http-port", str(HEALTH_PORT),
-        "--api-port", str(API_PORT),
-        "--nng-rep-url", f"tcp://*:{HEALTH_PORT + 1000}",   # 29771
-        "--nng-pub-url", f"tcp://*:{HEALTH_PORT + 1001}",   # 29772
-        "--auth-token", AUTH_TOKEN,
+        sys.executable,
+        "-m",
+        "stock_services.runner_new",
+        "--http-host",
+        "127.0.0.1",
+        "--http-port",
+        str(HEALTH_PORT),
+        "--api-port",
+        str(API_PORT),
+        "--nng-rep-url",
+        f"tcp://*:{HEALTH_PORT + 1000}",  # 29771
+        "--nng-pub-url",
+        f"tcp://*:{HEALTH_PORT + 1001}",  # 29772
+        "--auth-token",
+        AUTH_TOKEN,
     ]
     print(f"   CMD: {' '.join(cmd)}")
 
@@ -627,7 +678,7 @@ def case_7_runner_new_integration() -> None:
         return
 
     # ----- 2. 等启动 —— 轮询 /health -----
-    print(f"\n⏳ 等待 HealthServer 就绪（最多 15 秒）...")
+    print("\n⏳ 等待 HealthServer 就绪（最多 15 秒）...")
     started = False
     for _ in range(150):  # 150 × 0.1s = 15s
         time.sleep(0.1)
@@ -639,9 +690,11 @@ def case_7_runner_new_integration() -> None:
                 output = "(无法读取输出)"
             print(f"⚠️  runner_new.py 提前退出 (exit={proc.returncode})")
             # 只打印最后几行避免刷屏
-            tail = "\n".join(output.strip().splitlines()[-10:]) if output else "(空输出)"
+            tail = (
+                "\n".join(output.strip().splitlines()[-10:]) if output else "(空输出)"
+            )
             print(f"   输出尾部:\n{tail}")
-            print(f"   跳过案例 7")
+            print("   跳过案例 7")
             return
 
         st, bd = _http_get("127.0.0.1", HEALTH_PORT, "/health")
@@ -651,7 +704,7 @@ def case_7_runner_new_integration() -> None:
             break
 
     if not started:
-        print(f"⚠️ 15 秒内 HealthServer 没起来 — 跳过案例 7")
+        print("⚠️ 15 秒内 HealthServer 没起来 — 跳过案例 7")
         try:
             proc.kill()
         except Exception:
@@ -659,9 +712,11 @@ def case_7_runner_new_integration() -> None:
         return
 
     # ----- 3. 验证 /status /ready /metrics -----
-    print(f"\n📡 验证 4 个 HealthServer 端点:")
+    print("\n📡 验证 4 个 HealthServer 端点:")
     st, bd = _http_get("127.0.0.1", HEALTH_PORT, "/status")
-    print(f"  GET  /status  → {st} count={bd.get('count') if isinstance(bd, dict) else 'N/A'}")
+    print(
+        f"  GET  /status  → {st} count={bd.get('count') if isinstance(bd, dict) else 'N/A'}"
+    )
 
     st, bd = _http_get("127.0.0.1", HEALTH_PORT, "/ready")
     print(f"  GET  /ready   → {st} body={json.dumps(bd)[:100]}")
@@ -671,32 +726,46 @@ def case_7_runner_new_integration() -> None:
     print(f"  GET  /metrics → {st} {len(lines)} 行")
 
     # ----- 4. 验证 auth_token 生效: APIServer POST 无 auth → 401 -----
-    print(f"\n🔒 验证 auth_token 鉴权:")
-    st, _ = _http_post("127.0.0.1", API_PORT, "/api/v1/run", {
-        "class": "task_engine.tasks.counter_task.CounterTask",
-        "kwargs": {},
-    }, headers={})   # 不带 auth header
+    print("\n🔒 验证 auth_token 鉴权:")
+    st, _ = _http_post(
+        "127.0.0.1",
+        API_PORT,
+        "/api/v1/run",
+        {
+            "class": "task_engine.tasks.counter_task.CounterTask",
+            "kwargs": {},
+        },
+        headers={},
+    )  # 不带 auth header
     print(f"  POST /api/v1/run (无 auth) → status={st}")
     assert st == 401, f"无鉴权 POST 应该返回 401，实际 {st}"
-    print(f"  ✅ 401 鉴权拒绝生效")
+    print("  ✅ 401 鉴权拒绝生效")
 
     # 带正确 token → 202
-    st, body = _http_post("127.0.0.1", API_PORT, "/api/v1/run", {
-        "class": "task_engine.tasks.counter_task.CounterTask",
-        "kwargs": {"counter_name": "auth-ok"},
-    }, headers={"X-API-Token": AUTH_TOKEN})
-    print(f"  POST /api/v1/run (有 auth)  → status={st}, task_id={body.get('task_id') if isinstance(body, dict) else 'N/A'}")
+    st, body = _http_post(
+        "127.0.0.1",
+        API_PORT,
+        "/api/v1/run",
+        {
+            "class": "task_engine.tasks.counter_task.CounterTask",
+            "kwargs": {"counter_name": "auth-ok"},
+        },
+        headers={"X-API-Token": AUTH_TOKEN},
+    )
+    print(
+        f"  POST /api/v1/run (有 auth)  → status={st}, task_id={body.get('task_id') if isinstance(body, dict) else 'N/A'}"
+    )
     assert st == 202, f"带正确 token 应该返回 202，实际 {st}"
-    print(f"  ✅ 202 鉴权通过")
+    print("  ✅ 202 鉴权通过")
 
     # ----- 5. SIGTERM 优雅退出 -----
-    print(f"\n🛑 SIGTERM 触发 runner_new.py 优雅退出 ...")
+    print("\n🛑 SIGTERM 触发 runner_new.py 优雅退出 ...")
     t0 = time.time()
     proc.send_signal(signal.SIGTERM)
     try:
         proc.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
-        print(f"⚠️ 5 秒内没退出 — kill")
+        print("⚠️ 5 秒内没退出 — kill")
         proc.kill()
     elapsed = time.time() - t0
     print(f"✅ runner_new.py 退出，耗时 {elapsed:.2f}s")
@@ -706,7 +775,7 @@ def case_7_runner_new_integration() -> None:
         output = proc.stdout.read() or ""
         tail = "\n".join(output.strip().splitlines()[-5:])
         if tail:
-            print(f"   退出日志尾部:\n   " + "\n   ".join(tail.splitlines()))
+            print("   退出日志尾部:\n   " + "\n   ".join(tail.splitlines()))
     except Exception:
         pass
 
@@ -737,22 +806,25 @@ if __name__ == "__main__":
             results.append((name, True, "OK"))
         except Exception as exc:
             import traceback
+
             tb = traceback.format_exc()
             print(f"\n❌ {name} FAILED: {type(exc).__name__}: {exc}")
             print(tb)
             results.append((name, False, f"{type(exc).__name__}: {exc}"))
 
     # 汇总
-    print(f"\n{'='*60}")
-    print(f"  📋 案例执行汇总")
-    print(f"{'='*60}")
+    print(f"\n{'=' * 60}")
+    print("  📋 案例执行汇总")
+    print(f"{'=' * 60}")
     for name, ok, detail in results:
         mark = "✅" if ok else "❌"
         print(f"  {mark} {name:40s} → {detail}")
 
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
-    print(f"\n  {passed}/{total} passed  →  "
-          f"{'🎉 ALL PASS' if passed == total else f'⚠️ {total - passed} FAILED'}")
+    print(
+        f"\n  {passed}/{total} passed  →  "
+        f"{'🎉 ALL PASS' if passed == total else f'⚠️ {total - passed} FAILED'}"
+    )
 
     sys.exit(0 if passed == total else 1)

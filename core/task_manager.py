@@ -8,6 +8,7 @@
 
 线程安全：per-task threading.Lock（细粒度）+ 全局 threading.RLock（保护 _tasks dict）。
 """
+
 from __future__ import annotations
 
 import json
@@ -17,7 +18,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 from task_engine import ThreadService
 
@@ -30,11 +31,11 @@ MAX_TASK_ENTRIES = 10_000
 class TaskStatus(str, Enum):
     """一次性任务状态机。"""
 
-    PENDING    = "pending"
-    RUNNING    = "running"
-    PAUSED     = "paused"
-    DONE       = "done"
-    ERROR      = "error"
+    PENDING = "pending"
+    RUNNING = "running"
+    PAUSED = "paused"
+    DONE = "done"
+    ERROR = "error"
     TERMINATED = "terminated"
 
     def is_terminal(self) -> bool:
@@ -47,12 +48,12 @@ class TaskEntry:
     """一个 task_id 的完整运行记录。"""
 
     task_id: str
-    service_name: str                             # 服务名（"basket"）或 "class:pkg.mod.Class"
+    service_name: str  # 服务名（"basket"）或 "class:pkg.mod.Class"
     status: TaskStatus = TaskStatus.PENDING
-    result: Optional[dict] = None                 # 最终执行结果（done 时填）
-    error: Optional[str] = None                    # 错误信息（error 时填）
-    started_at: Optional[float] = None             # unix ts
-    finished_at: Optional[float] = None
+    result: dict | None = None  # 最终执行结果（done 时填）
+    error: str | None = None  # 错误信息（error 时填）
+    started_at: float | None = None  # unix ts
+    finished_at: float | None = None
     last_heartbeat: float = field(default_factory=time.time)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -71,17 +72,17 @@ class TaskManager:
         *,
         services: list[ThreadService],
         heartbeat_interval: float = 10.0,
-        redis_client: Any = None,          # 🗑️ v2 已弃用：Redis 不对外，仅保留前向兼容
+        redis_client: Any = None,  # 🗑️ v2 已弃用：Redis 不对外，仅保留前向兼容
         nng_pub_socket: Any = None,
     ) -> None:
         self._services = services
         self._heartbeat_interval = heartbeat_interval
-        self._redis = redis_client          # 保留但不再 _publish() 里使用
+        self._redis = redis_client  # 保留但不再 _publish() 里使用
         self._nng_pub = nng_pub_socket
 
         self._tasks: dict[str, TaskEntry] = {}
-        self._lock = threading.RLock()          # manager 全局锁（保护 _tasks dict 结构）
-        self._metrics_lock = threading.Lock()   # 计数器锁
+        self._lock = threading.RLock()  # manager 全局锁（保护 _tasks dict 结构）
+        self._metrics_lock = threading.Lock()  # 计数器锁
 
         # 内部指标（HealthServer / /metrics 端点可用）
         # 语义统一（L-8）：
@@ -89,22 +90,22 @@ class TaskManager:
         #   - tasks_registered_total : 累计注册数（counter，只增不减）
         #   - tasks_<status>         : 当前处于该状态的任务数（gauge）
         self._metrics = {
-            "tasks_total":            0,
+            "tasks_total": 0,
             "tasks_registered_total": 0,
-            "tasks_pending":          0,
-            "tasks_running":          0,
-            "tasks_paused":           0,
-            "tasks_done":             0,
-            "tasks_error":            0,
-            "tasks_terminated":       0,
-            "state_notify_ok":        0,
-            "state_notify_fail":      0,
+            "tasks_pending": 0,
+            "tasks_running": 0,
+            "tasks_paused": 0,
+            "tasks_done": 0,
+            "tasks_error": 0,
+            "tasks_terminated": 0,
+            "state_notify_ok": 0,
+            "state_notify_fail": 0,
         }
 
     # ================================================================== 一次性任务
     # ==================================================================
 
-    def register_task(self, service_name: str, task_id: Optional[str] = None) -> TaskEntry:
+    def register_task(self, service_name: str, task_id: str | None = None) -> TaskEntry:
         """登记一个新任务，返回 TaskEntry。task_id 不传则自动生成 uuid。
 
         🔒 唯一性约束（AF-17 修复，P1-3 子根因）：
@@ -138,14 +139,17 @@ class TaskManager:
                 removed = self.cleanup_old_tasks(max_age=60)
                 logger.warning(
                     "TaskManager 超限（%d），一级清理终态 60s 过期 → 移除 %d",
-                    MAX_TASK_ENTRIES, removed,
+                    MAX_TASK_ENTRIES,
+                    removed,
                 )
             if len(self._tasks) >= MAX_TASK_ENTRIES:
                 removed, reasons = self._overflow_cleanup()
                 logger.warning(
                     "TaskManager 超限（%d），二级清理 → 移除 %d（terminal=%d idle_running=%d）",
-                    MAX_TASK_ENTRIES, removed,
-                    reasons.get("terminal", 0), reasons.get("idle_running", 0),
+                    MAX_TASK_ENTRIES,
+                    removed,
+                    reasons.get("terminal", 0),
+                    reasons.get("idle_running", 0),
                 )
             if len(self._tasks) >= MAX_TASK_ENTRIES:
                 raise RuntimeError(
@@ -170,23 +174,40 @@ class TaskManager:
     def mark_resumed(self, task_id: str) -> bool:
         return self._transition(task_id, TaskStatus.RUNNING)  #  resumed → running
 
-    def mark_done(self, task_id: str, result: Optional[dict] = None) -> bool:
+    def mark_done(self, task_id: str, result: dict | None = None) -> bool:
         return self._transition(task_id, TaskStatus.DONE, result=result)
 
-    def mark_error(self, task_id: str, error: Optional[str] = None) -> bool:
+    def mark_error(self, task_id: str, error: str | None = None) -> bool:
         return self._transition(task_id, TaskStatus.ERROR, error=error)
 
-    def mark_terminated(self, task_id: str, error: str = "terminated by control") -> bool:
+    def mark_terminated(
+        self, task_id: str, error: str = "terminated by control"
+    ) -> bool:
         return self._transition(task_id, TaskStatus.TERMINATED, error=error)
 
     # 合法迁移表: old_status → {允许的 new_status}
     _VALID_TRANSITIONS: dict[TaskStatus, set[TaskStatus]] = {
-        TaskStatus.PENDING:    {TaskStatus.RUNNING, TaskStatus.DONE, TaskStatus.ERROR, TaskStatus.TERMINATED},
-        TaskStatus.RUNNING:    {TaskStatus.PAUSED, TaskStatus.DONE, TaskStatus.ERROR, TaskStatus.TERMINATED},
-        TaskStatus.PAUSED:     {TaskStatus.RUNNING, TaskStatus.DONE, TaskStatus.ERROR, TaskStatus.TERMINATED},
-        TaskStatus.DONE:       set(),   # 终态, 不可逆
-        TaskStatus.ERROR:      set(),   # 终态, 不可逆
-        TaskStatus.TERMINATED: set(),   # 终态, 不可逆
+        TaskStatus.PENDING: {
+            TaskStatus.RUNNING,
+            TaskStatus.DONE,
+            TaskStatus.ERROR,
+            TaskStatus.TERMINATED,
+        },
+        TaskStatus.RUNNING: {
+            TaskStatus.PAUSED,
+            TaskStatus.DONE,
+            TaskStatus.ERROR,
+            TaskStatus.TERMINATED,
+        },
+        TaskStatus.PAUSED: {
+            TaskStatus.RUNNING,
+            TaskStatus.DONE,
+            TaskStatus.ERROR,
+            TaskStatus.TERMINATED,
+        },
+        TaskStatus.DONE: set(),  # 终态, 不可逆
+        TaskStatus.ERROR: set(),  # 终态, 不可逆
+        TaskStatus.TERMINATED: set(),  # 终态, 不可逆
     }
 
     def _transition(
@@ -194,8 +215,8 @@ class TaskManager:
         task_id: str,
         new_status: TaskStatus,
         *,
-        result: Optional[dict] = None,
-        error: Optional[str] = None,
+        result: dict | None = None,
+        error: str | None = None,
     ) -> bool:
         """状态迁移（内部）。per-task lock 保护原子性。
 
@@ -218,7 +239,11 @@ class TaskManager:
 
             # 幂等: 同状态重复 mark
             if old_status == new_status:
-                logger.debug("TaskManager.transition → %s already %s (no-op)", task_id, old_status.value)
+                logger.debug(
+                    "TaskManager.transition → %s already %s (no-op)",
+                    task_id,
+                    old_status.value,
+                )
                 return True
 
             # 迁移合法性检查
@@ -226,7 +251,9 @@ class TaskManager:
             if new_status not in allowed:
                 logger.warning(
                     "TaskManager: illegal transition %s → %s for %s",
-                    old_status.value, new_status.value, task_id,
+                    old_status.value,
+                    new_status.value,
+                    task_id,
                 )
                 return False
 
@@ -245,10 +272,15 @@ class TaskManager:
         self._inc_metrics(f"tasks_{new_status.value}")
 
         self._notify_state_change(entry)
-        logger.info("TaskManager.transition → %s %s → %s", task_id, old_status.value, new_status.value)
+        logger.info(
+            "TaskManager.transition → %s %s → %s",
+            task_id,
+            old_status.value,
+            new_status.value,
+        )
         return True
 
-    def get_task(self, task_id: str) -> Optional[dict]:
+    def get_task(self, task_id: str) -> dict | None:
         """查询单个 task_id 状态（线程安全）。"""
         with self._lock:
             entry = self._tasks.get(task_id)
@@ -256,7 +288,9 @@ class TaskManager:
             return None
         return self._entry_to_dict(entry)
 
-    def list_tasks(self, *, limit: int = 100, include_terminal: bool = False) -> list[dict]:
+    def list_tasks(
+        self, *, limit: int = 100, include_terminal: bool = False
+    ) -> list[dict]:
         """列出所有 task_id 的当前状态。"""
         with self._lock:
             entries = list(self._tasks.values())
@@ -308,7 +342,7 @@ class TaskManager:
             logger.error("TaskManager.terminate_service(%s) failed: %s", name, exc)
             return False
 
-    def query_service(self, name: str) -> Optional[dict]:
+    def query_service(self, name: str) -> dict | None:
         """查询单个长期服务状态（含 snapshot）。"""
         svc = self._find_service(name)
         if svc is None:
@@ -331,7 +365,7 @@ class TaskManager:
             result.append(self.query_service(svc.name))
         return [s for s in result if s is not None]
 
-    def _find_service(self, name: str) -> Optional[ThreadService]:
+    def _find_service(self, name: str) -> ThreadService | None:
         for svc in list(self._services):
             if svc.name == name:
                 return svc
@@ -340,29 +374,33 @@ class TaskManager:
     def _broadcast_service_state(self, svc: ThreadService, event: str) -> None:
         """长期服务状态变更 → 通知。"""
         snap = svc.snapshot()
-        self._publish({
-            "event": "service_state_change",
-            "service": svc.name,
-            "action": event,                      # "paused" / "running" / "terminated"
-            "alive": svc.alive,
-            "paused": snap.get("paused", False),
-            "runs": snap.get("runs", 0),
-            "errors": snap.get("errors", 0),
-            "ts": time.time(),
-        })
+        self._publish(
+            {
+                "event": "service_state_change",
+                "service": svc.name,
+                "action": event,  # "paused" / "running" / "terminated"
+                "alive": svc.alive,
+                "paused": snap.get("paused", False),
+                "runs": snap.get("runs", 0),
+                "errors": snap.get("errors", 0),
+                "ts": time.time(),
+            }
+        )
 
     # ================================================================== 通知（fire-and-forget）
     # ==================================================================
 
     def _notify_state_change(self, entry: TaskEntry) -> None:
         """一次性任务状态变更 → 通知。"""
-        self._publish({
-            "event": "state_change",
-            "task_id": entry.task_id,
-            "service": entry.service_name,
-            "status": entry.status.value,
-            "ts": time.time(),
-        })
+        self._publish(
+            {
+                "event": "state_change",
+                "task_id": entry.task_id,
+                "service": entry.service_name,
+                "status": entry.status.value,
+                "ts": time.time(),
+            }
+        )
 
     def _publish(self, payload: dict) -> None:
         """统一通知入口 — NNG PUB only（Redis 已内部化，不对外暴露）。
@@ -391,7 +429,8 @@ class TaskManager:
         with self._lock:
             # 先标记要删的 task_id（避免迭代中改 dict）
             dead_ids = [
-                tid for tid, entry in self._tasks.items()
+                tid
+                for tid, entry in self._tasks.items()
                 if entry.status.is_terminal()
                 and entry.finished_at is not None
                 and entry.finished_at < cutoff
@@ -453,7 +492,9 @@ class TaskManager:
         if removed:
             logger.warning(
                 "TaskManager._overflow_cleanup → 移除 %d（terminal=%d idle_running=%d）",
-                removed, reasons["terminal"], reasons["idle_running"],
+                removed,
+                reasons["terminal"],
+                reasons["idle_running"],
             )
         return removed, reasons
 
@@ -467,9 +508,7 @@ class TaskManager:
             total = dict(self._metrics)
         with self._lock:
             total["entry_count"] = len(self._tasks)
-        total["status_sum"] = sum(
-            total[f"tasks_{s.value}"] for s in TaskStatus
-        )
+        total["status_sum"] = sum(total[f"tasks_{s.value}"] for s in TaskStatus)
         return total
 
     # ================================================================== 内部辅助
@@ -484,7 +523,7 @@ class TaskManager:
             "finished_at": entry.finished_at,
             "last_heartbeat": entry.last_heartbeat,
             "error": entry.error,
-            "result": entry.result,                 # L-8：一次性任务结果可直接读取
+            "result": entry.result,  # L-8：一次性任务结果可直接读取
             "has_result": entry.result is not None,
         }
 

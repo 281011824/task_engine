@@ -23,13 +23,13 @@ Case 覆盖矩阵（全部零外部依赖，除 case_7 需要外部 runner_new.p
   demo_auth_gate                   APIServer auth_token 开关：空 token 非回环 → /metrics 401
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import sys
 import time
-import uuid
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -47,19 +47,23 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 
-from task_engine import (                                           # noqa: E402
-    ThreadService, APIServer, HealthServer,
-    dispatch, RunRequest, RunResult,
-    TaskManager, TaskStatus,
-    construct_service, discover_services,
+from task_engine import (  # noqa: E402
+    APIServer,
+    HealthServer,
+    RunRequest,
+    ThreadService,
+    discover_services,
+    dispatch,
 )
-
 
 # ======================================================================
 # 辅助小工具（各 case 复用）
 # ======================================================================
 
-def _http_get(host: str, port: int, path: str, *, headers: dict | None = None) -> tuple[int, Any]:
+
+def _http_get(
+    host: str, port: int, path: str, *, headers: dict | None = None
+) -> tuple[int, Any]:
     """urllib GET → (status_code, json_body)。404/401/500 都返回错误 body。"""
     url = f"http://{host}:{port}{path}"
     try:
@@ -67,13 +71,22 @@ def _http_get(host: str, port: int, path: str, *, headers: dict | None = None) -
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def _http_post(host: str, port: int, path: str, payload: dict | None = None, *, headers: dict | None = None) -> tuple[int, Any]:
+def _http_post(
+    host: str,
+    port: int,
+    path: str,
+    payload: dict | None = None,
+    *,
+    headers: dict | None = None,
+) -> tuple[int, Any]:
     """urllib POST → (status_code, json_body)。"""
     url = f"http://{host}:{port}{path}"
     h = {"Content-Type": "application/json"}
@@ -85,7 +98,9 @@ def _http_post(host: str, port: int, path: str, payload: dict | None = None, *, 
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
@@ -99,7 +114,9 @@ def _http_delete(host: str, port: int, path: str) -> tuple[int, Any]:
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
@@ -108,6 +125,7 @@ def _http_delete(host: str, port: int, path: str) -> tuple[int, Any]:
 # ======================================================================
 # case_1 · ThreadService 基本形态
 # ======================================================================
+
 
 class _CounterSvc(ThreadService):
     name = "usecase_counter"
@@ -149,6 +167,7 @@ def case_1_basic_thread_service() -> None:
 # case_2 · APIServer /api/v1/run 一次性执行
 # ======================================================================
 
+
 def case_2_api_server_run_once() -> None:
     """APIServer 启动 + HTTP POST /api/v1/run + 轮询 GET。
 
@@ -159,18 +178,27 @@ def case_2_api_server_run_once() -> None:
       - POST /api/v1/run 返回 202 + task_id
       - GET /api/v1/run/{id} 能拿到 pending → done 的完整状态转换
     """
-    from task_engine.core.api_server import APIServer
     svc = _CounterSvc()
-    api = APIServer(services=[svc], host="127.0.0.1", port=0,
-                    preload_modules=["task_engine.tasks"], auth_token="")
+    api = APIServer(
+        services=[svc],
+        host="127.0.0.1",
+        port=0,
+        preload_modules=["task_engine.tasks"],
+        auth_token="",
+    )
     api.start()
     port = api._actual_port
 
     # 提交：用 class_path 临时构造（不需要预注册到 services 列表）
-    st, body = _http_post("127.0.0.1", port, "/api/v1/run", {
-        "class": "task_engine.tasks.counter_task.CounterTask",
-        "kwargs": {"counter_name": "usecase-case2"},
-    })
+    st, body = _http_post(
+        "127.0.0.1",
+        port,
+        "/api/v1/run",
+        {
+            "class": "task_engine.tasks.counter_task.CounterTask",
+            "kwargs": {"counter_name": "usecase-case2"},
+        },
+    )
     assert st == 202, f"POST /api/v1/run 应返回 202, 得到 {st} body={body}"
     task_id = body.get("task_id")
     assert task_id, f"响应缺少 task_id: {body}"
@@ -186,8 +214,12 @@ def case_2_api_server_run_once() -> None:
         time.sleep(0.1)
 
     assert final, "10s 内任务未进入终态"
-    assert final["status"] == "done", f"预期 done, 得到 {final['status']} err={final.get('error')}"
-    print(f"  ✅ case_2: task_id={task_id[:8]}..., status=done, result={final.get('result')}")
+    assert final["status"] == "done", (
+        f"预期 done, 得到 {final['status']} err={final.get('error')}"
+    )
+    print(
+        f"  ✅ case_2: task_id={task_id[:8]}..., status=done, result={final.get('result')}"
+    )
 
     api.stop()
 
@@ -195,6 +227,7 @@ def case_2_api_server_run_once() -> None:
 # ======================================================================
 # case_3 · HealthServer 四端点
 # ======================================================================
+
 
 def case_3_health_server_monitoring() -> None:
     """HealthServer /health /status /ready /metrics 四端点。
@@ -206,13 +239,12 @@ def case_3_health_server_monitoring() -> None:
       - /ready → alive svc 存在时返回 200，否则 503；始终包含 checks 结构
       - /metrics → Prometheus exposition 格式，含 task_run_total / nng_control_connected
     """
-    from task_engine.core.health import HealthServer
     svc = _CounterSvc()
-    svc.start()                               # 确保至少一个 alive svc → /ready 返回 200
+    svc.start()  # 确保至少一个 alive svc → /ready 返回 200
     hs = HealthServer(services=[svc], host="127.0.0.1", port=0)
     hs.start()
     port = hs._actual_port
-    time.sleep(0.2)                           # 等 svc 真正进入 alive 状态
+    time.sleep(0.2)  # 等 svc 真正进入 alive 状态
 
     st, body = _http_get("127.0.0.1", port, "/health")
     assert st == 200 and body.get("status") == "ok"
@@ -230,13 +262,15 @@ def case_3_health_server_monitoring() -> None:
     assert "task_run_total" in text
     assert "nng_control_connected" in text
 
-    svc.stop(); hs.stop()
+    svc.stop()
+    hs.stop()
     print(f"  ✅ case_3: /health /status /ready({st}) /metrics 全 OK")
 
 
 # ======================================================================
 # case_4 · 指数退避
 # ======================================================================
+
 
 class _FlakySvc(ThreadService):
     name = "usecase_flaky"
@@ -275,19 +309,23 @@ def case_4_error_retry_and_backoff() -> None:
     """
     svc = _FlakySvc(ok_at_attempt=3)
     svc.start()
-    time.sleep(8.0)   # 0.05s idle → clamp 0.1s，8s 内可跑 ~80 次
+    time.sleep(8.0)  # 0.05s idle → clamp 0.1s，8s 内可跑 ~80 次
     svc.stop()
     snap = svc.snapshot()
     assert snap["errors"] >= 2, f"预期 errors ≥ 2, 得到 {snap['errors']}"
     assert snap["runs"] >= 1, f"预期 runs ≥ 1（成功过）, 得到 {snap['runs']}"
-    assert snap.get("last_result", {}).get("recovered") is True, \
+    assert snap.get("last_result", {}).get("recovered") is True, (
         f"预期 recovered=True, 得到 {snap.get('last_result')}"
-    print(f"  ✅ case_4: errors={snap['errors']}, runs={snap['runs']}, last_result={snap['last_result']}")
+    )
+    print(
+        f"  ✅ case_4: errors={snap['errors']}, runs={snap['runs']}, last_result={snap['last_result']}"
+    )
 
 
 # ======================================================================
 # case_5 · Transport 统一入口
 # ======================================================================
+
 
 def case_5_transport_dispatch() -> None:
     """RunRequest / RunResult / dispatch() 统一入口。
@@ -301,22 +339,31 @@ def case_5_transport_dispatch() -> None:
       - 异常（未知 class_path）走 error 分支
     """
     # 正常路径
-    req = RunRequest.from_dict({
-        "class_path": "task_engine.tasks.counter_task.CounterTask",
-        "kwargs": {"counter_name": "usecase"},
-    })
+    req = RunRequest.from_dict(
+        {
+            "class_path": "task_engine.tasks.counter_task.CounterTask",
+            "kwargs": {"counter_name": "usecase"},
+        }
+    )
     result = dispatch(req)
-    assert result.status == "done", f"预期 done, 得到 {result.status} err={result.error}"
-    assert "counter" in str(result.result), f"预期 result 包含 counter, 得到 {result.result}"
+    assert result.status == "done", (
+        f"预期 done, 得到 {result.status} err={result.error}"
+    )
+    assert "counter" in str(result.result), (
+        f"预期 result 包含 counter, 得到 {result.result}"
+    )
 
     # 异常路径
-    bad_req = RunRequest.from_dict({
-        "class_path": "task_engine.tasks.nonexistent.X",
-        "kwargs": {},
-    })
+    bad_req = RunRequest.from_dict(
+        {
+            "class_path": "task_engine.tasks.nonexistent.X",
+            "kwargs": {},
+        }
+    )
     bad = dispatch(bad_req)
-    assert bad.status in ("error", "not_found"), \
+    assert bad.status in ("error", "not_found"), (
         f"未知 class_path 应返回 error/not_found, 得到 {bad.status}"
+    )
 
     print(f"  ✅ case_5: result={result.result}, bad.status={bad.status}")
 
@@ -324,6 +371,7 @@ def case_5_transport_dispatch() -> None:
 # ======================================================================
 # case_6 · 批量并发服务
 # ======================================================================
+
 
 def case_6_batch_concurrent_services() -> None:
     """10 个 ThreadService 并发启动 + APIServer 动态注册新服务。
@@ -336,7 +384,6 @@ def case_6_batch_concurrent_services() -> None:
       - 10 个并发服务全部 alive
       - 动态注册的新服务能在 task-types 清单里找到
     """
-    from task_engine.core.api_server import APIServer
 
     classes = discover_services()
     assert len(classes) >= 8, f"预期 ≥ 8 个自动发现类, 得到 {len(classes)}"
@@ -354,15 +401,25 @@ def case_6_batch_concurrent_services() -> None:
     dead = [s for s in services if not s.alive]
     assert not dead, f"有 {len(dead)} 个服务没起来"
 
-    api = APIServer(services=services, host="127.0.0.1", port=0,
-                    preload_modules=["task_engine.tasks"], auth_token="")
+    api = APIServer(
+        services=services,
+        host="127.0.0.1",
+        port=0,
+        preload_modules=["task_engine.tasks"],
+        auth_token="",
+    )
     api.start()
     port = api._actual_port
 
-    st, body = _http_post("127.0.0.1", port, "/api/v1/services", {
-        "class": "task_engine.tasks.counter_task.CounterTask",
-        "name": "usecase-dynamic",
-    })
+    st, body = _http_post(
+        "127.0.0.1",
+        port,
+        "/api/v1/services",
+        {
+            "class": "task_engine.tasks.counter_task.CounterTask",
+            "name": "usecase-dynamic",
+        },
+    )
     assert st in (200, 201), f"预期 200/201, 得到 {st}"
 
     st, body = _http_get("127.0.0.1", port, "/api/v1/task-types")
@@ -370,13 +427,15 @@ def case_6_batch_concurrent_services() -> None:
     assert "counter" in names, f"预期 counter 在 task-types, 清单={names}"
 
     api.stop()
-    for s in services: s.stop()
+    for s in services:
+        s.stop()
     print(f"  ✅ case_6: 10 并发服务全 alive, task-types count={len(names)}")
 
 
 # ======================================================================
 # case_7 · 跨进程集成（默认 skip）
 # ======================================================================
+
 
 def case_7_runner_new_integration() -> None:
     """跨进程 NNG REP + PUB + PULL 集成。
@@ -385,6 +444,7 @@ def case_7_runner_new_integration() -> None:
     默认跳过；设置环境变量 USECASE_RUNNER=1 才真正执行。
     """
     import os
+
     if not os.environ.get("USECASE_RUNNER"):
         print("  ⏭  跳过（需要外部 runner_new.py + pynng，设 USECASE_RUNNER=1 启用）")
         return
@@ -395,24 +455,34 @@ def case_7_runner_new_integration() -> None:
 # demo_http_submit / demo_direct_dispatch / demo_auth_gate
 # ======================================================================
 
+
 def demo_http_submit() -> None:
     """同进程 HTTP POST /api/v1/run 一次性任务。
 
     对比 demo_direct_dispatch：多了 HTTP 开销但走完整 APIServer 链路
     （包括 TaskManager 状态机 + 通知广播）。
     """
-    from task_engine.core.api_server import APIServer
 
     svc = _CounterSvc()
-    api = APIServer(services=[svc], host="127.0.0.1", port=0,
-                    preload_modules=["task_engine.tasks"], auth_token="")
+    api = APIServer(
+        services=[svc],
+        host="127.0.0.1",
+        port=0,
+        preload_modules=["task_engine.tasks"],
+        auth_token="",
+    )
     api.start()
     port = api._actual_port
 
-    st, body = _http_post("127.0.0.1", port, "/api/v1/run", {
-        "class": "task_engine.tasks.counter_task.CounterTask",
-        "kwargs": {"counter_name": "usecase-http"},
-    })
+    st, body = _http_post(
+        "127.0.0.1",
+        port,
+        "/api/v1/run",
+        {
+            "class": "task_engine.tasks.counter_task.CounterTask",
+            "kwargs": {"counter_name": "usecase-http"},
+        },
+    )
     assert st == 202, f"预期 202, 得到 {st} body={body}"
     tid = body["task_id"]
 
@@ -434,10 +504,12 @@ def demo_direct_dispatch() -> None:
 
     最干净的一次性执行，适合单测验证任务类本身逻辑。
     """
-    req = RunRequest.from_dict({
-        "class_path": "task_engine.tasks.counter_task.CounterTask",
-        "kwargs": {"counter_name": "usecase-direct"},
-    })
+    req = RunRequest.from_dict(
+        {
+            "class_path": "task_engine.tasks.counter_task.CounterTask",
+            "kwargs": {"counter_name": "usecase-direct"},
+        }
+    )
     result = dispatch(req)
     assert result.status == "done"
     assert "counter" in str(result.result)
@@ -451,17 +523,18 @@ def demo_auth_gate() -> None:
     auth_token="" + host="0.0.0.0"（非回环）→ /metrics 401。
     auth_token="secret"（非回环）+ header 带 Bearer → /metrics 正常。
     """
-    from task_engine.core.health import HealthServer
 
-    def _metrics_status(port: int, *, auth: str | None = None,
-                        timeout: float = 2.0) -> int:
+    def _metrics_status(
+        port: int, *, auth: str | None = None, timeout: float = 2.0
+    ) -> int:
         """urllib GET /metrics（纯文本，不走 _http_get 的 json.loads 假设）。"""
         deadline = time.time() + timeout
         headers = {"Authorization": f"Bearer {auth}"} if auth else {}
         while time.time() < deadline:
             try:
                 req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/metrics", headers=headers)
+                    f"http://127.0.0.1:{port}/metrics", headers=headers
+                )
                 with urllib.request.urlopen(req, timeout=2) as resp:
                     return resp.status
             except urllib.error.HTTPError as exc:
@@ -474,13 +547,15 @@ def demo_auth_gate() -> None:
     hs = HealthServer(services=[], host="127.0.0.1", port=0)
     hs.start()
     assert _metrics_status(hs._actual_port) == 200
-    hs.stop(); time.sleep(0.1)
+    hs.stop()
+    time.sleep(0.1)
 
     # 非回环 + 空 token → /metrics 401
     hs2 = HealthServer(services=[], host="0.0.0.0", port=0)
     hs2.start()
     assert _metrics_status(hs2._actual_port) == 401
-    hs2.stop(); time.sleep(0.1)
+    hs2.stop()
+    time.sleep(0.1)
 
     # 非回环 + Bearer token → 200
     hs3 = HealthServer(services=[], host="0.0.0.0", port=0, auth_token="usecase-token")
@@ -488,12 +563,13 @@ def demo_auth_gate() -> None:
     assert _metrics_status(hs3._actual_port, auth="usecase-token") == 200
     hs3.stop()
 
-    print(f"  ✅ demo_auth_gate: 200(loop) / 401(no-token) / 200(Bearer)")
+    print("  ✅ demo_auth_gate: 200(loop) / 401(no-token) / 200(Bearer)")
 
 
 # ======================================================================
 # main：逐个跑 + 汇总
 # ======================================================================
+
 
 def main() -> int:
     cases = [

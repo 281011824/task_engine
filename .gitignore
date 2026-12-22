@@ -12,10 +12,16 @@ task_io_logs/
 *.log
 *.pid
 
+# 编辑器 / 系统临时与备份文件
+*.bak
+*.orig
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
 # 本地虚拟环境
 .venv/
 venv/
 env/
-
-# 系统文件
-.DS_Store

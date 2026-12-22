@@ -32,6 +32,7 @@
     GET    /api/v1/task-types          列出引擎里可用的任务类（"我能提交什么"）
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
+
 from __future__ import annotations
 
 import importlib
@@ -40,7 +41,8 @@ import json
 import logging
 import threading
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -77,9 +79,7 @@ def _is_loopback_host(host: str) -> bool:
     return h in ("localhost", "::1", "127.0.0.1") or h.startswith("127.")
 
 
-def _resolve_task_level(
-    payload: dict, *, required: bool = False
-) -> tuple[str, int]:
+def _resolve_task_level(payload: dict, *, required: bool = False) -> tuple[str, int]:
     """把 level 或 priority 统一解析为 (level, priority)。
 
     level 是业务语义，priority 是内部排序值；二者同时出现时拒绝，避免歧义。
@@ -128,9 +128,9 @@ class APIServer:
         job_max_attempts: int = 3,
         extension_routes: Any = None,
     ) -> None:
-        self._services = services            # 共享引用（与 HealthServer 共用同一份 list）
+        self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
         self._list_lock = threading.RLock()  # AF-01 fix: 保护 append/remove + 迭代快照
-        self._worker = worker                # 🆕 Manager+Worker 模式：任务操作转发给 Worker
+        self._worker = worker  # 🆕 Manager+Worker 模式：任务操作转发给 Worker
         # 🆕 业务扩展路由表（由 Extension 在启动前注册）
         self._extension_routes = extension_routes
         # 🆕 Phase 3：一次性任务持久队列（SQLite 租约 + 重试 + 死信）
@@ -144,16 +144,17 @@ class APIServer:
                 lease_seconds=job_lease_seconds,
                 max_attempts=job_max_attempts,
             )
-            if job_store is not None else None
+            if job_store is not None
+            else None
         )
         self._host = host
         self._port = port
         self._actual_port = 0
         self._thread: threading.Thread | None = None
         self._preload_modules = preload_modules or ["task_engine.tasks"]
-        self._task_manager = task_manager    # 可选 — 运行时任务状态管理
-        self._auth_token = auth_token        # 🔒 鉴权 token：空串 = 禁用（开发态兼容）
-        self._registry = registry            # 可选 — 热发现注册表（动态任务类型）
+        self._task_manager = task_manager  # 可选 — 运行时任务状态管理
+        self._auth_token = auth_token  # 🔒 鉴权 token：空串 = 禁用（开发态兼容）
+        self._registry = registry  # 可选 — 热发现注册表（动态任务类型）
         # 🆕 多实例协调：store 非空即进入"期望状态"模式，写操作走 CAS desired
         self._store = store
         self._instance_id = instance_id
@@ -161,25 +162,28 @@ class APIServer:
 
         # 一次性任务执行器
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="api-run")
-        self._task_results: dict[str, dict] = {}   # task_id → {status, result, error, ...}
-        self._task_seq = itertools.count(1)        # 进程内全局任务序号（单调递增）
+        self._task_results: dict[
+            str, dict
+        ] = {}  # task_id → {status, result, error, ...}
+        self._task_seq = itertools.count(1)  # 进程内全局任务序号（单调递增）
         self._task_lock = threading.Lock()
         # SSE 等长连接的生命周期开关（业务扩展复用）
         self._stop_event = threading.Event()
-        self._MAX_TASK_RESULTS = 5000              # AF-02 fix: 上限，避免一次性任务结果无限增长
-        self._TASK_RESULTS_KEEP = 2000             # AF-02 fix: cleanup 后保留终态条目数
+        self._MAX_TASK_RESULTS = 5000  # AF-02 fix: 上限，避免一次性任务结果无限增长
+        self._TASK_RESULTS_KEEP = 2000  # AF-02 fix: cleanup 后保留终态条目数
 
         # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），防止提交风暴堆爆内存
         self._max_pending_runs = 32
         self._run_slots = threading.BoundedSemaphore(self._max_pending_runs)
-        self._futures: set[Future] = set()          # M-2: 停机时有界等待在跑任务
+        self._futures: set[Future] = set()  # M-2: 停机时有界等待在跑任务
         self._inflight_lock = threading.Lock()
 
         # 🔒 H-1 修复：空 token 只允许绑定回环地址，避免控制面裸奔
         if not auth_token and not _is_loopback_host(host):
             logger.critical(
                 "APIServer 拒绝启动：auth_token 为空且监听地址 %r 非回环地址。"
-                "请设置 auth_token，或改用 127.0.0.1/localhost。", host,
+                "请设置 auth_token，或改用 127.0.0.1/localhost。",
+                host,
             )
             self._httpd = None
             return
@@ -225,7 +229,9 @@ class APIServer:
                 if length == 0:
                     return False, {"error": "empty body"}
                 if length > _MAX_PAYLOAD:
-                    return False, {"error": f"payload too large ({length}>{_MAX_PAYLOAD})"}
+                    return False, {
+                        "error": f"payload too large ({length}>{_MAX_PAYLOAD})"
+                    }
                 raw = self.rfile.read(length)
                 try:
                     return True, json.loads(raw.decode("utf-8"))
@@ -244,7 +250,11 @@ class APIServer:
 
                 # 🔒 H-2 修复：读接口同样需要鉴权（防止 last_result / 任务结果泄露）
                 #    仅保留 /api /api/v1 /api/v1/ 三个无数据的发现入口公开
-                if path.startswith("/api/v1/") and path != "/api/v1/" and not self._is_authenticated():
+                if (
+                    path.startswith("/api/v1/")
+                    and path != "/api/v1/"
+                    and not self._is_authenticated()
+                ):
                     self._send_auth_required()
                     return
 
@@ -270,38 +280,51 @@ class APIServer:
                         services_snapshot = list(server_ref._services)
                     for svc in services_snapshot:
                         snap = svc.snapshot()
-                        items.append({
-                            "name": svc.name,
-                            "alive": svc.alive,
-                            "snapshot": snap,
-                            "last_result": snap.get("last_result"),  # 从 snapshot 安全取
-                        })
+                        items.append(
+                            {
+                                "name": svc.name,
+                                "alive": svc.alive,
+                                "snapshot": snap,
+                                "last_result": snap.get(
+                                    "last_result"
+                                ),  # 从 snapshot 安全取
+                            }
+                        )
                     self._send_json(200, {"services": items, "count": len(items)})
 
                 elif path.startswith("/api/v1/services/"):
-                    name = path[len("/api/v1/services/"):]
+                    name = path[len("/api/v1/services/") :]
                     if server_ref._coordination:
                         view = server_ref._coord_detail_view(name)
                         if view is None:
-                            self._send_json(404, {"error": "desired not found", "name": name})
+                            self._send_json(
+                                404, {"error": "desired not found", "name": name}
+                            )
                         else:
                             self._send_json(200, view)
                         return
                     svc = server_ref._find_service(name)
                     if svc is None:
-                        self._send_json(404, {"error": "service not found", "name": name})
+                        self._send_json(
+                            404, {"error": "service not found", "name": name}
+                        )
                     else:
                         snap = svc.snapshot()
-                        self._send_json(200, {
-                            "name": svc.name,
-                            "alive": svc.alive,
-                            "snapshot": snap,
-                            "last_result": snap.get("last_result"),  # 从 snapshot 安全取
-                        })
+                        self._send_json(
+                            200,
+                            {
+                                "name": svc.name,
+                                "alive": svc.alive,
+                                "snapshot": snap,
+                                "last_result": snap.get(
+                                    "last_result"
+                                ),  # 从 snapshot 安全取
+                            },
+                        )
 
                 # /api/v1/run/{task_id}     → 查一次性任务结果
                 elif path.startswith("/api/v1/run/"):
-                    task_id = path[len("/api/v1/run/"):]
+                    task_id = path[len("/api/v1/run/") :]
                     entry = None
                     if server_ref._job_store is not None:
                         entry = server_ref._job_store.get(task_id)
@@ -309,7 +332,9 @@ class APIServer:
                         with server_ref._task_lock:
                             entry = server_ref._task_results.get(task_id)
                     if entry is None:
-                        self._send_json(404, {"error": "task not found", "task_id": task_id})
+                        self._send_json(
+                            404, {"error": "task not found", "task_id": task_id}
+                        )
                     else:
                         self._send_json(200, entry)
 
@@ -326,25 +351,37 @@ class APIServer:
                         except (ValueError, TypeError) as exc:
                             self._send_json(400, {"error": str(exc)})
                         else:
-                            self._send_json(200, {
-                                "jobs": jobs, "count": len(jobs),
-                                "pending": server_ref._job_store.pending_count(),
-                            })
+                            self._send_json(
+                                200,
+                                {
+                                    "jobs": jobs,
+                                    "count": len(jobs),
+                                    "pending": server_ref._job_store.pending_count(),
+                                },
+                            )
 
                 # /api/v1/task-types        → 列出可用的任务类
                 elif path == "/api/v1/task-types":
                     if server_ref._registry is not None:
-                        self._send_json(200, {
-                            "task_types": server_ref._registry.list(include_history=True),
-                            "stats": server_ref._registry.stats(),
-                            "source": "hot_registry",
-                        })
+                        self._send_json(
+                            200,
+                            {
+                                "task_types": server_ref._registry.list(
+                                    include_history=True
+                                ),
+                                "stats": server_ref._registry.stats(),
+                                "source": "hot_registry",
+                            },
+                        )
                     else:
-                        self._send_json(200, {
-                            "task_types": server_ref._list_task_types(),
-                            "modules": server_ref._preload_modules,
-                            "source": "reflection",
-                        })
+                        self._send_json(
+                            200,
+                            {
+                                "task_types": server_ref._list_task_types(),
+                                "modules": server_ref._preload_modules,
+                                "source": "reflection",
+                            },
+                        )
 
                 # 🆕 /api/v1/tasks           → TaskManager 列出运行中 task_id（可选）
                 elif path == "/api/v1/tasks":
@@ -356,30 +393,63 @@ class APIServer:
 
                 # 🆕 /api/v1/tasks/{id}      → TaskManager 查询单个 task（可选）
                 elif path.startswith("/api/v1/tasks/"):
-                    task_id = path[len("/api/v1/tasks/"):]
+                    task_id = path[len("/api/v1/tasks/") :]
                     if server_ref._task_manager is None:
                         self._send_json(404, {"error": "task_manager not configured"})
                     else:
                         t = server_ref._task_manager.get_task(task_id)
                         if t is None:
-                            self._send_json(404, {"error": "task not found", "task_id": task_id})
+                            self._send_json(
+                                404, {"error": "task not found", "task_id": task_id}
+                            )
                         else:
                             self._send_json(200, t)
 
                 # 根路径：发现入口
                 elif path in ("/api", "/api/v1", "/api/v1/"):
-                    self._send_json(200, {
-                        "version": "v1",
-                        "endpoints": [
-                            {"method": "GET", "path": "/api/v1/services", "desc": "List running services"},
-                            {"method": "GET", "path": "/api/v1/services/{name}", "desc": "Get service status + last_result"},
-                            {"method": "POST", "path": "/api/v1/services", "desc": "Register + start a new service"},
-                            {"method": "DELETE", "path": "/api/v1/services/{name}", "desc": "Stop + remove a service"},
-                            {"method": "GET", "path": "/api/v1/run/{task_id}", "desc": "Query one-shot task result"},
-                            {"method": "POST", "path": "/api/v1/run", "desc": "Execute one-shot task immediately"},
-                            {"method": "GET", "path": "/api/v1/task-types", "desc": "List available task class names"},
-                        ],
-                    })
+                    self._send_json(
+                        200,
+                        {
+                            "version": "v1",
+                            "endpoints": [
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/services",
+                                    "desc": "List running services",
+                                },
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/services/{name}",
+                                    "desc": "Get service status + last_result",
+                                },
+                                {
+                                    "method": "POST",
+                                    "path": "/api/v1/services",
+                                    "desc": "Register + start a new service",
+                                },
+                                {
+                                    "method": "DELETE",
+                                    "path": "/api/v1/services/{name}",
+                                    "desc": "Stop + remove a service",
+                                },
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/run/{task_id}",
+                                    "desc": "Query one-shot task result",
+                                },
+                                {
+                                    "method": "POST",
+                                    "path": "/api/v1/run",
+                                    "desc": "Execute one-shot task immediately",
+                                },
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/task-types",
+                                    "desc": "List available task class names",
+                                },
+                            ],
+                        },
+                    )
                 elif server_ref._dispatch_extension(self, path):
                     return
                 else:
@@ -401,59 +471,96 @@ class APIServer:
                 # 🆕 POST /api/v1/services/{name}/pause|resume|terminate 允许空 body
                 #    先处理这些路由（不需要 JSON body）
                 if path.startswith("/api/v1/services/"):
-                    rest = path[len("/api/v1/services/"):]
+                    rest = path[len("/api/v1/services/") :]
                     # 协调模式：pause/resume 仅作用于本机实例；terminate 写全局 stopped
                     if server_ref._coordination:
                         for _act in ("/terminate", "/pause", "/resume"):
                             if rest.endswith(_act):
-                                _name = rest[:-len(_act)]
+                                _name = rest[: -len(_act)]
                                 if _act == "/terminate":
                                     server_ref._handle_delete_service_coord(self, _name)
                                     return
                                 _agent = server_ref._agent
                                 if _agent is None:
-                                    self._send_json(501, {"error": "agent not available on this instance"})
+                                    self._send_json(
+                                        501,
+                                        {
+                                            "error": "agent not available on this instance"
+                                        },
+                                    )
                                     return
-                                _ok = _agent.pause_task(_name) if _act == "/pause" else _agent.resume_task(_name)
+                                _ok = (
+                                    _agent.pause_task(_name)
+                                    if _act == "/pause"
+                                    else _agent.resume_task(_name)
+                                )
                                 if not _ok:
-                                    self._send_json(404, {
-                                        "error": "task not running on this instance",
-                                        "name": _name,
-                                        "hint": "it may be assigned to another instance; check GET /api/v1/services/{name}",
-                                    })
+                                    self._send_json(
+                                        404,
+                                        {
+                                            "error": "task not running on this instance",
+                                            "name": _name,
+                                            "hint": "it may be assigned to another instance; check GET /api/v1/services/{name}",
+                                        },
+                                    )
                                 else:
-                                    self._send_json(200, {
-                                        "status": "paused" if _act == "/pause" else "running",
-                                        "name": _name,
-                                        "instance_id": server_ref._instance_id,
-                                    })
+                                    self._send_json(
+                                        200,
+                                        {
+                                            "status": "paused"
+                                            if _act == "/pause"
+                                            else "running",
+                                            "name": _name,
+                                            "instance_id": server_ref._instance_id,
+                                        },
+                                    )
                                 return
                     if rest.endswith("/pause"):
-                        name = rest[:-len("/pause")]
+                        name = rest[: -len("/pause")]
                         svc = server_ref._find_service(name)
                         if svc is None:
-                            self._send_json(404, {"error": "service not found", "name": name})
+                            self._send_json(
+                                404, {"error": "service not found", "name": name}
+                            )
                         else:
                             svc.pause()
-                            self._send_json(200, {"status": "paused", "name": name, "snapshot": svc.snapshot()})
+                            self._send_json(
+                                200,
+                                {
+                                    "status": "paused",
+                                    "name": name,
+                                    "snapshot": svc.snapshot(),
+                                },
+                            )
                         return
                     elif rest.endswith("/resume"):
-                        name = rest[:-len("/resume")]
+                        name = rest[: -len("/resume")]
                         svc = server_ref._find_service(name)
                         if svc is None:
-                            self._send_json(404, {"error": "service not found", "name": name})
+                            self._send_json(
+                                404, {"error": "service not found", "name": name}
+                            )
                         else:
                             svc.resume()
-                            self._send_json(200, {"status": "running", "name": name, "snapshot": svc.snapshot()})
+                            self._send_json(
+                                200,
+                                {
+                                    "status": "running",
+                                    "name": name,
+                                    "snapshot": svc.snapshot(),
+                                },
+                            )
                         return
                     elif rest.endswith("/terminate"):
-                        name = rest[:-len("/terminate")]
+                        name = rest[: -len("/terminate")]
                         svc = server_ref._find_service(name)
                         if svc is None:
-                            self._send_json(404, {"error": "service not found", "name": name})
+                            self._send_json(
+                                404, {"error": "service not found", "name": name}
+                            )
                         else:
                             svc.stop()
-                            with server_ref._list_lock:          # AF-01 fix
+                            with server_ref._list_lock:  # AF-01 fix
                                 server_ref._services.remove(svc)
                             self._send_json(200, {"status": "terminated", "name": name})
                         return
@@ -464,11 +571,14 @@ class APIServer:
                         self._send_json(501, {"error": "hot registry not enabled"})
                     else:
                         diff = server_ref._registry.refresh()
-                        self._send_json(200, {
-                            "status": "ok",
-                            "diff": diff,
-                            "stats": server_ref._registry.stats(),
-                        })
+                        self._send_json(
+                            200,
+                            {
+                                "status": "ok",
+                                "diff": diff,
+                                "stats": server_ref._registry.stats(),
+                            },
+                        )
                     return
 
                 # 其余 POST 路由需要 JSON body
@@ -485,17 +595,23 @@ class APIServer:
                         # 统一把 ValueError 转 400，而不是让 stdlib 直接断连
                         err_msg = str(exc)
                         if "already registered" in err_msg.lower():
-                            self._send_json(409, {
-                                "error": "task_id conflict",
-                                "detail": err_msg,
-                                "hint": "provide a unique task_id or use POST /api/v1/run",
-                            })
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "task_id conflict",
+                                    "detail": err_msg,
+                                    "hint": "provide a unique task_id or use POST /api/v1/run",
+                                },
+                            )
                         else:
-                            self._send_json(400, {
-                                "error": "invalid field value",
-                                "detail": err_msg,
-                                "hint": "check replicas/generation/isolation/range values",
-                            })
+                            self._send_json(
+                                400,
+                                {
+                                    "error": "invalid field value",
+                                    "detail": err_msg,
+                                    "hint": "check replicas/generation/isolation/range values",
+                                },
+                            )
                     return
 
                 # POST /api/v1/run → 一次性执行
@@ -503,10 +619,13 @@ class APIServer:
                     try:
                         server_ref._handle_run_once(self, payload)
                     except ValueError as exc:
-                        self._send_json(400, {
-                            "error": "invalid field value",
-                            "detail": str(exc),
-                        })
+                        self._send_json(
+                            400,
+                            {
+                                "error": "invalid field value",
+                                "detail": str(exc),
+                            },
+                        )
                     return
 
                 # POST /api/v1/jobs/{id}/retry   → 死信重新入队
@@ -515,48 +634,67 @@ class APIServer:
                     if server_ref._job_store is None:
                         self._send_json(404, {"error": "job queue not enabled"})
                         return
-                    rest = path[len("/api/v1/jobs/"):]
+                    rest = path[len("/api/v1/jobs/") :]
                     if rest.endswith("/retry"):
-                        job_id = rest[:-len("/retry")]
+                        job_id = rest[: -len("/retry")]
                         if not job_id:
                             self._send_json(400, {"error": "job id required"})
                             return
                         if not server_ref._job_store.requeue(job_id):
-                            self._send_json(409, {
-                                "error": "job is not in dead state",
-                                "task_id": job_id,
-                            })
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "job is not in dead state",
+                                    "task_id": job_id,
+                                },
+                            )
                             return
                         if server_ref._job_runner is not None:
                             server_ref._job_runner.wake()
-                        self._send_json(200, {
-                            "task_id": job_id, "status": "pending", "requeued": True,
-                        })
+                        self._send_json(
+                            200,
+                            {
+                                "task_id": job_id,
+                                "status": "pending",
+                                "requeued": True,
+                            },
+                        )
                         return
                     if rest.endswith("/priority"):
-                        job_id = rest[:-len("/priority")]
+                        job_id = rest[: -len("/priority")]
                         if not job_id:
                             self._send_json(400, {"error": "job id required"})
                             return
                         try:
-                            level, priority = _resolve_task_level(payload, required=True)
+                            level, priority = _resolve_task_level(
+                                payload, required=True
+                            )
                         except ValueError as exc:
                             self._send_json(400, {"error": str(exc)})
                             return
                         if not server_ref._job_store.reprioritize(
                             job_id, priority, level=level
                         ):
-                            self._send_json(409, {
-                                "error": "job is not pending",
-                                "task_id": job_id,
-                            })
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "job is not pending",
+                                    "task_id": job_id,
+                                },
+                            )
                             return
                         if server_ref._job_runner is not None:
                             server_ref._job_runner.wake()
-                        self._send_json(200, {
-                            "task_id": job_id, "status": "pending",
-                            "level": level, "priority": priority, "updated": True,
-                        })
+                        self._send_json(
+                            200,
+                            {
+                                "task_id": job_id,
+                                "status": "pending",
+                                "level": level,
+                                "priority": priority,
+                                "updated": True,
+                            },
+                        )
                         return
                     self._send_json(404, {"error": "not found", "path": path})
                     return
@@ -574,7 +712,7 @@ class APIServer:
                     return
 
                 if path.startswith("/api/v1/services/"):
-                    name = path[len("/api/v1/services/"):]
+                    name = path[len("/api/v1/services/") :]
                     server_ref._handle_delete_service(self, name)
                 elif server_ref._dispatch_extension(self, path):
                     return
@@ -611,14 +749,15 @@ class APIServer:
             self._job_runner.start()
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
-            name="api-httpd", daemon=True,
+            name="api-httpd",
+            daemon=True,
         )
         self._thread.start()
         logger.info("APIServer on http://%s/api/v1", self.address)
 
     def stop(self) -> None:
         """M-2：有界等待在跑任务，取消排队任务，未完成统一标记 error，避免挂死退出。"""
-        self._stop_event.set()   # 让 SSE 连接在 1s 内退出循环
+        self._stop_event.set()  # 让 SSE 连接在 1s 内退出循环
         # Phase 3：停止领取新任务；在跑任务保留租约，重启后按 at-least-once 恢复
         if self._job_runner is not None:
             self._job_runner.stop()
@@ -627,7 +766,7 @@ class APIServer:
         with self._inflight_lock:
             pending = list(self._futures)
         if pending:
-            futures_wait(pending, timeout=5.0)   # 有界等待，最多 5s
+            futures_wait(pending, timeout=5.0)  # 有界等待，最多 5s
         self._mark_unfinished_as_error("server shutting down")
         # ThreadingHTTPServer.shutdown() 必须在 serve_forever 运行时才返回 —— 未 start 时跳过
         if self._httpd is not None and self._thread is not None:
@@ -657,6 +796,7 @@ class APIServer:
     def _mark_unfinished_as_error(self, reason: str) -> None:
         """M-2：停机时把仍未完成的一次性任务标记为 error，避免永久 pending。"""
         import datetime as _dt
+
         now = _dt.datetime.utcnow().isoformat() + "Z"
         with self._task_lock:
             for entry in self._task_results.values():
@@ -678,17 +818,19 @@ class APIServer:
             return
         # 分离终态和进行中
         terminal = [
-            (tid, entry) for tid, entry in self._task_results.items()
+            (tid, entry)
+            for tid, entry in self._task_results.items()
             if entry.get("status") in ("done", "error")
         ]
         in_progress = [
-            (tid, entry) for tid, entry in self._task_results.items()
+            (tid, entry)
+            for tid, entry in self._task_results.items()
             if entry.get("status") not in ("done", "error")
         ]
         # 按 finished_at 升序（最老的排前）
         terminal.sort(key=lambda x: x[1].get("finished_at") or "")
         # 保留最新的 _TASK_RESULTS_KEEP 条终态，其余丢弃
-        terminal = terminal[-self._TASK_RESULTS_KEEP:]
+        terminal = terminal[-self._TASK_RESULTS_KEEP :]
         self._task_results.clear()
         for tid, entry in in_progress:
             self._task_results[tid] = entry
@@ -718,6 +860,7 @@ class APIServer:
         用 pkgutil.walk_packages 递归扫描子模块，解决 "import package 只加载 __init__.py" 的问题。
         """
         import pkgutil
+
         result = []
         seen = set()  # 防重复
 
@@ -734,19 +877,31 @@ class APIServer:
                 cls_path = f"{mod_name}.{attr_name}"
                 if cls_path in seen:
                     continue
-                if (isinstance(attr, type)
-                        and issubclass(attr, ThreadService)
-                        and attr is not ThreadService
-                        and getattr(attr, "name", "") != ""):
-                    result.append({"class": cls_path, "name": attr.name, "module": mod_name,
-                                   "remote_invocable": bool(getattr(attr, "remote_invocable", False))})
+                if (
+                    isinstance(attr, type)
+                    and issubclass(attr, ThreadService)
+                    and attr is not ThreadService
+                    and getattr(attr, "name", "") != ""
+                ):
+                    result.append(
+                        {
+                            "class": cls_path,
+                            "name": attr.name,
+                            "module": mod_name,
+                            "remote_invocable": bool(
+                                getattr(attr, "remote_invocable", False)
+                            ),
+                        }
+                    )
                     seen.add(cls_path)
 
             # 再扫所有子模块
             pkg_path = getattr(pkg, "__path__", None)
             if pkg_path is None:
                 continue
-            for _, sub_name, is_pkg in pkgutil.walk_packages(pkg_path, prefix=mod_name + "."):
+            for _, sub_name, is_pkg in pkgutil.walk_packages(
+                pkg_path, prefix=mod_name + "."
+            ):
                 if is_pkg:
                     continue
                 try:
@@ -759,12 +914,22 @@ class APIServer:
                     cls_path = f"{sub_name}.{attr_name}"
                     if cls_path in seen:
                         continue
-                    if (isinstance(attr, type)
-                            and issubclass(attr, ThreadService)
-                            and attr is not ThreadService
-                            and getattr(attr, "name", "") != ""):
-                        result.append({"class": cls_path, "name": attr.name, "module": sub_name,
-                                       "remote_invocable": bool(getattr(attr, "remote_invocable", False))})
+                    if (
+                        isinstance(attr, type)
+                        and issubclass(attr, ThreadService)
+                        and attr is not ThreadService
+                        and getattr(attr, "name", "") != ""
+                    ):
+                        result.append(
+                            {
+                                "class": cls_path,
+                                "name": attr.name,
+                                "module": sub_name,
+                                "remote_invocable": bool(
+                                    getattr(attr, "remote_invocable", False)
+                                ),
+                            }
+                        )
                         seen.add(cls_path)
 
         return sorted(result, key=lambda x: x["name"])
@@ -781,9 +946,13 @@ class APIServer:
             return None
         cls = getattr(mod, cls_name, None)
         # 🔒 H-1：仅允许显式声明 remote_invocable=True 的子类被 API 实例化/执行
-        if (cls is None or not isinstance(cls, type)
-                or not issubclass(cls, ThreadService) or cls is ThreadService
-                or not getattr(cls, "remote_invocable", False)):
+        if (
+            cls is None
+            or not isinstance(cls, type)
+            or not issubclass(cls, ThreadService)
+            or cls is ThreadService
+            or not getattr(cls, "remote_invocable", False)
+        ):
             return None
         return cls
 
@@ -793,7 +962,8 @@ class APIServer:
 
     @staticmethod
     def _parse_query(handler) -> dict:
-        from urllib.parse import urlparse, parse_qs
+        from urllib.parse import parse_qs, urlparse
+
         return {k: v[0] for k, v in parse_qs(urlparse(handler.path).query).items()}
 
     def _dispatch_extension(self, handler, path: str) -> bool:
@@ -805,12 +975,15 @@ class APIServer:
     def _handle_workers(self, handler) -> None:
         """GET /api/v1/workers — Worker 池视图。"""
         if self._worker is None or not hasattr(self._worker, "worker_view"):
-            handler._send_json(200, {
-                "enabled": False,
-                "count": 0,
-                "workers": [],
-                "hint": "start engine with --worker-process",
-            })
+            handler._send_json(
+                200,
+                {
+                    "enabled": False,
+                    "count": 0,
+                    "workers": [],
+                    "hint": "start engine with --worker-process",
+                },
+            )
             return
         handler._send_json(200, {"enabled": True, **self._worker.worker_view()})
 
@@ -821,44 +994,59 @@ class APIServer:
         try:
             limit = int(query.get("limit", "20"))
         except (TypeError, ValueError):
-            handler._send_json(400, {
-                "error": "limit must be integer",
-                "limit": query.get("limit"),
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "limit must be integer",
+                    "limit": query.get("limit"),
+                },
+            )
             return
         if not 1 <= limit <= 500:
-            handler._send_json(400, {
-                "error": "limit out of range [1, 500]",
-                "limit": limit,
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "limit out of range [1, 500]",
+                    "limit": limit,
+                },
+            )
             return
 
         store = RunHistoryStore.from_env()
         if store is None:
-            handler._send_json(200, {
-                "enabled": False,
-                "service": service,
-                "runs": [],
-                "hint": "start engine with --history-db <path> to enable history",
-            })
+            handler._send_json(
+                200,
+                {
+                    "enabled": False,
+                    "service": service,
+                    "runs": [],
+                    "hint": "start engine with --history-db <path> to enable history",
+                },
+            )
             return
         try:
             runs = store.recent(service=service, limit=limit)
             stats = store.stats(service=service)
         except Exception as exc:
             logger.exception("history query failed")
-            handler._send_json(503, {
-                "error": "history unavailable",
-                "detail": type(exc).__name__,
-            })
+            handler._send_json(
+                503,
+                {
+                    "error": "history unavailable",
+                    "detail": type(exc).__name__,
+                },
+            )
             return
-        handler._send_json(200, {
-            "enabled": True,
-            "service": service,
-            "count": len(runs),
-            "stats": stats,
-            "runs": runs,
-        })
+        handler._send_json(
+            200,
+            {
+                "enabled": True,
+                "service": service,
+                "count": len(runs),
+                "stats": stats,
+                "runs": runs,
+            },
+        )
 
     def _resolve_task_spec(self, payload: dict):
         """解析 payload + registry → (task_name, class_path, file_path, class_name, version)。"""
@@ -869,7 +1057,13 @@ class APIServer:
         version = payload.get("version")
 
         if file_path and class_name:
-            return (svc_name or class_name), class_path, file_path, class_name, (version or "")
+            return (
+                (svc_name or class_name),
+                class_path,
+                file_path,
+                class_name,
+                (version or ""),
+            )
 
         rec = None
         if self._registry is not None:
@@ -878,7 +1072,13 @@ class APIServer:
                 rec = self._registry.resolve(key)
         if rec is not None:
             name = svc_name or rec.name
-            return name, rec.class_path, rec.file, rec.class_name, (version or rec.version)
+            return (
+                name,
+                rec.class_path,
+                rec.file,
+                rec.class_name,
+                (version or rec.version),
+            )
 
         if class_path:
             default_name = class_path.rsplit(".", 1)[-1]
@@ -909,22 +1109,30 @@ class APIServer:
         rec = self._registry.resolve(class_path) if self._registry is not None else None
         cls = rec.cls if rec is not None else self._load_task_class(class_path)
         if cls is None:
-            handler._send_json(400, {
-                "error": "unknown task class",
-                "class": original_class_path,
-                "hint": "GET /api/v1/task-types for available classes",
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "unknown task class",
+                    "class": original_class_path,
+                    "hint": "GET /api/v1/task-types for available classes",
+                },
+            )
             return
 
         # 用 payload.name 或类默认 name
-        resolved_name = svc_name or (rec.name if rec is not None else getattr(cls, "name", ""))
+        resolved_name = svc_name or (
+            rec.name if rec is not None else getattr(cls, "name", "")
+        )
         existing = self._find_service(resolved_name)
         if existing is not None:
-            handler._send_json(409, {
-                "error": "service already exists",
-                "name": resolved_name,
-                "hint": "DELETE /api/v1/services/{name} first, or use different name",
-            })
+            handler._send_json(
+                409,
+                {
+                    "error": "service already exists",
+                    "name": resolved_name,
+                    "hint": "DELETE /api/v1/services/{name} first, or use different name",
+                },
+            )
             return
 
         isolation = payload.get("isolation")
@@ -937,9 +1145,12 @@ class APIServer:
         # 🆕 Manager+Worker 模式：构造/启动全部转发给 Worker，Manager 只持有代理
         if self._worker is not None:
             if isolation:
-                handler._send_json(400, {
-                    "error": "isolation is not supported with --worker-process",
-                })
+                handler._send_json(
+                    400,
+                    {
+                        "error": "isolation is not supported with --worker-process",
+                    },
+                )
                 return
             worker_class_path = original_class_path
             try:
@@ -947,7 +1158,11 @@ class APIServer:
                     class_path=worker_class_path,
                     name=resolved_name,
                     kwargs=kwargs,
-                    **({"file": rec.file, "class_name": rec.class_name} if rec is not None else {}),
+                    **(
+                        {"file": rec.file, "class_name": rec.class_name}
+                        if rec is not None
+                        else {}
+                    ),
                 )
             except (TypeError, ValueError) as exc:
                 logger.error("api: bad kwargs for %s: %s", worker_class_path, exc)
@@ -955,22 +1170,28 @@ class APIServer:
                 return
             except Exception as exc:
                 logger.exception("api: worker create %s failed", worker_class_path)
-                handler._send_json(502, {
-                    "error": "worker create failed",
-                    "detail": f"{type(exc).__name__}: {exc}",
-                })
+                handler._send_json(
+                    502,
+                    {
+                        "error": "worker create failed",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    },
+                )
                 return
             with self._list_lock:
                 self._services.append(svc)
-            handler._send_json(201, {
-                "status": "started",
-                "name": resolved_name,
-                "class": worker_class_path,
-                "source": "worker",
-                "version": getattr(rec, "version", "") if rec is not None else "",
-                "isolation": False,
-                "services_count": len(self._services),
-            })
+            handler._send_json(
+                201,
+                {
+                    "status": "started",
+                    "name": resolved_name,
+                    "class": worker_class_path,
+                    "source": "worker",
+                    "version": getattr(rec, "version", "") if rec is not None else "",
+                    "isolation": False,
+                    "services_count": len(self._services),
+                },
+            )
             return
 
         # ✅ replicas / generation：即使单机模式下这些字段语义上归 coordination，
@@ -978,75 +1199,102 @@ class APIServer:
         try:
             replicas = int(payload.get("replicas", 1) or 1)
         except (TypeError, ValueError) as exc:
-            handler._send_json(400, {
-                "error": "replicas must be integer",
-                "detail": str(exc),
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "replicas must be integer",
+                    "detail": str(exc),
+                },
+            )
             return
         if replicas < 1 or replicas > 1000:
-            handler._send_json(400, {
-                "error": "replicas out of range [1, 1000]",
-                "replicas": replicas,
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "replicas out of range [1, 1000]",
+                    "replicas": replicas,
+                },
+            )
             return
 
         try:
             expected_gen = int(payload.get("generation", 0) or 0)
         except (TypeError, ValueError) as exc:
-            handler._send_json(400, {
-                "error": "generation must be integer",
-                "detail": str(exc),
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "generation must be integer",
+                    "detail": str(exc),
+                },
+            )
             return
         if expected_gen < 0:
-            handler._send_json(400, {
-                "error": "generation must be >= 0",
-                "generation": expected_gen,
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "generation must be >= 0",
+                    "generation": expected_gen,
+                },
+            )
             return
 
         try:
             if isolation:
                 if rec is not None:
                     svc = ProcessService.from_record(
-                        rec, name=resolved_name, kwargs=kwargs,
+                        rec,
+                        name=resolved_name,
+                        kwargs=kwargs,
                     )
                 else:
                     svc = ProcessService(
-                        name=resolved_name, class_path=class_path, kwargs=kwargs,
+                        name=resolved_name,
+                        class_path=class_path,
+                        kwargs=kwargs,
                     )
             else:
                 svc = cls(**kwargs, name=resolved_name) if svc_name else cls(**kwargs)
         except TypeError as exc:
             logger.error("api: bad kwargs for %s: %s", class_path, exc)
-            handler._send_json(400, {
-                "error": "bad kwargs",
-                "class": class_path,
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "bad kwargs",
+                    "class": class_path,
+                },
+            )
             return
         except ValueError as exc:
             handler._send_json(400, {"error": str(exc)})
             return
 
         if not svc.start():
-            detail = svc.snapshot().get("last_error") if hasattr(svc, "snapshot") else None
-            handler._send_json(502, {
-                "error": "service failed to start",
-                "name": resolved_name,
-                "detail": detail,
-            })
+            detail = (
+                svc.snapshot().get("last_error") if hasattr(svc, "snapshot") else None
+            )
+            handler._send_json(
+                502,
+                {
+                    "error": "service failed to start",
+                    "name": resolved_name,
+                    "detail": detail,
+                },
+            )
             return
-        with self._list_lock:                    # AF-01 fix
+        with self._list_lock:  # AF-01 fix
             self._services.append(svc)
-        handler._send_json(201, {
-            "status": "started",
-            "name": svc.name,
-            "class": class_path,
-            "source": "hot_registry" if rec is not None else "reflection",
-            "version": rec.version if rec is not None else None,
-            "isolation": bool(isolation),
-            "services_count": len(self._services),
-        })
+        handler._send_json(
+            201,
+            {
+                "status": "started",
+                "name": svc.name,
+                "class": class_path,
+                "source": "hot_registry" if rec is not None else "reflection",
+                "version": rec.version if rec is not None else None,
+                "isolation": bool(isolation),
+                "services_count": len(self._services),
+            },
+        )
 
     # ==================================================================
     # Handler: DELETE /api/v1/services/{name}
@@ -1061,45 +1309,60 @@ class APIServer:
             handler._send_json(404, {"error": "service not found", "name": name})
             return
         svc.stop()
-        with self._list_lock:                    # AF-01 fix
+        with self._list_lock:  # AF-01 fix
             self._services.remove(svc)
-        handler._send_json(200, {
-            "status": "stopped_and_removed",
-            "name": name,
-            "services_count": len(self._services),
-        })
+        handler._send_json(
+            200,
+            {
+                "status": "stopped_and_removed",
+                "name": name,
+                "services_count": len(self._services),
+            },
+        )
 
     # ---- 协调模式实现 -------------------------------------------------
     def _handle_create_service_coord(self, handler, payload: dict) -> None:
-        task_name, class_path, file_path, class_name, version = \
-            self._resolve_task_spec(payload)
+        task_name, class_path, file_path, class_name, version = self._resolve_task_spec(
+            payload
+        )
         if not task_name or not (class_path or (file_path and class_name)):
-            handler._send_json(400, {
-                "error": "need 'class' or resolvable 'name'",
-                "hint": "GET /api/v1/task-types for available classes",
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "need 'class' or resolvable 'name'",
+                    "hint": "GET /api/v1/task-types for available classes",
+                },
+            )
             return
         kwargs = payload.get("kwargs") or {}
         if not isinstance(kwargs, dict) or any(not isinstance(k, str) for k in kwargs):
-            handler._send_json(400, {"error": "kwargs must be an object with string keys"})
+            handler._send_json(
+                400, {"error": "kwargs must be an object with string keys"}
+            )
             return
 
         # ✅ 范围校验前置：非法 int 不再让 stdlib 直接断连
         try:
             replicas = int(payload.get("replicas", 1) or 1)
         except (TypeError, ValueError) as exc:
-            handler._send_json(400, {
-                "error": "replicas must be a non-negative integer",
-                "detail": str(exc),
-                "hint": "examples: 1, 2, 4",
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "replicas must be a non-negative integer",
+                    "detail": str(exc),
+                    "hint": "examples: 1, 2, 4",
+                },
+            )
             return
         if replicas < 1 or replicas > 1000:
-            handler._send_json(400, {
-                "error": "replicas out of range",
-                "replicas": replicas,
-                "hint": "replicas must be in [1, 1000]",
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "replicas out of range",
+                    "replicas": replicas,
+                    "hint": "replicas must be in [1, 1000]",
+                },
+            )
             return
 
         isolation = payload.get("isolation")
@@ -1112,17 +1375,23 @@ class APIServer:
         try:
             expected = int(payload.get("generation", 0) or 0)
         except (TypeError, ValueError) as exc:
-            handler._send_json(400, {
-                "error": "generation must be a non-negative integer",
-                "detail": str(exc),
-                "hint": "use current generation from GET /api/v1/services/{name}",
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "generation must be a non-negative integer",
+                    "detail": str(exc),
+                    "hint": "use current generation from GET /api/v1/services/{name}",
+                },
+            )
             return
         if expected < 0:
-            handler._send_json(400, {
-                "error": "generation must be >= 0",
-                "generation": expected,
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "generation must be >= 0",
+                    "generation": expected,
+                },
+            )
             return
 
         desired = DesiredState(
@@ -1140,34 +1409,45 @@ class APIServer:
             ok, new_gen, current = self._store.put_cas(desired, expected)
         except Exception as exc:
             logger.exception("coord: put desired %s failed", task_name)
-            handler._send_json(503, {"error": "store unavailable", "detail": type(exc).__name__})
+            handler._send_json(
+                503, {"error": "store unavailable", "detail": type(exc).__name__}
+            )
             return
         if not ok:
-            handler._send_json(409, {
-                "error": "generation conflict",
-                "task": task_name,
-                "current_generation": new_gen,
-                "current": self._desired_public(current) if current else None,
-                "hint": "GET current generation, then retry with ?generation=<current>",
-            })
+            handler._send_json(
+                409,
+                {
+                    "error": "generation conflict",
+                    "task": task_name,
+                    "current_generation": new_gen,
+                    "current": self._desired_public(current) if current else None,
+                    "hint": "GET current generation, then retry with ?generation=<current>",
+                },
+            )
             return
-        handler._send_json(202, {
-            "status": "accepted",
-            "task": task_name,
-            "generation": new_gen,
-            "desired": self._desired_public(current or desired),
-            "source": "coordination",
-            "hint": "GET /api/v1/services/{name} to observe convergence",
-        })
+        handler._send_json(
+            202,
+            {
+                "status": "accepted",
+                "task": task_name,
+                "generation": new_gen,
+                "desired": self._desired_public(current or desired),
+                "source": "coordination",
+                "hint": "GET /api/v1/services/{name} to observe convergence",
+            },
+        )
 
     def _handle_delete_service_coord(self, handler, name: str) -> None:
-        from urllib.parse import urlparse, parse_qs
+        from urllib.parse import parse_qs, urlparse
+
         q = {k: v[0] for k, v in parse_qs(urlparse(handler.path).query).items()}
         try:
             current = self._store.get(name)
         except Exception as exc:
             logger.exception("coord: get desired %s failed", name)
-            handler._send_json(503, {"error": "store unavailable", "detail": type(exc).__name__})
+            handler._send_json(
+                503, {"error": "store unavailable", "detail": type(exc).__name__}
+            )
             return
         if current is None:
             handler._send_json(404, {"error": "desired not found", "name": name})
@@ -1179,21 +1459,29 @@ class APIServer:
             ok, new_gen, cur = self._store.put_cas(updated, expected)
         except Exception as exc:
             logger.exception("coord: stop desired %s failed", name)
-            handler._send_json(503, {"error": "store unavailable", "detail": type(exc).__name__})
+            handler._send_json(
+                503, {"error": "store unavailable", "detail": type(exc).__name__}
+            )
             return
         if not ok:
-            handler._send_json(409, {
-                "error": "generation conflict",
-                "current_generation": new_gen,
-                "current": self._desired_public(cur) if cur else None,
-            })
+            handler._send_json(
+                409,
+                {
+                    "error": "generation conflict",
+                    "current_generation": new_gen,
+                    "current": self._desired_public(cur) if cur else None,
+                },
+            )
             return
-        handler._send_json(202, {
-            "status": "stopped",
-            "task": name,
-            "generation": new_gen,
-            "source": "coordination",
-        })
+        handler._send_json(
+            202,
+            {
+                "status": "stopped",
+                "task": name,
+                "generation": new_gen,
+                "source": "coordination",
+            },
+        )
 
     @staticmethod
     def _desired_public(d: DesiredState | None) -> dict | None:
@@ -1218,7 +1506,8 @@ class APIServer:
             except Exception:
                 local = None
         ready = sum(
-            1 for o in observed
+            1
+            for o in observed
             if o.get("version") == desired.version and o.get("status") == "running"
         )
         return {
@@ -1228,7 +1517,8 @@ class APIServer:
             "observed": observed,
             "local": local,
             "ready_count": ready,
-            "converged": ready >= max(1, desired.replicas) and desired.status == TASK_STATUS_ACTIVE,
+            "converged": ready >= max(1, desired.replicas)
+            and desired.status == TASK_STATUS_ACTIVE,
         }
 
     def _coord_list_view(self) -> dict:
@@ -1253,7 +1543,7 @@ class APIServer:
     def _handle_run_once(self, handler, payload: dict) -> None:
         """一次性执行一个服务的 run_once()，不进入长期运行列表。
 
-        请求体:: 
+        请求体::
 
             {"service": "network"}                      ← 用已注册服务（不支持 kwargs）
             {"class": "task_engine.tasks.network_task.NetworkTask", "kwargs": {...}}  ← 临时构造
@@ -1287,43 +1577,61 @@ class APIServer:
         # service 语义是"执行已注册实例的 run_once()"，不重建实例；
         # 需要覆盖参数时走 class 路径，避免 kwargs 被静默忽略。
         if service_name and kwargs:
-            handler._send_json(400, {
-                "error": "kwargs not supported with 'service'",
-                "hint": "use 'class' for a one-off instance with custom params",
-            })
+            handler._send_json(
+                400,
+                {
+                    "error": "kwargs not supported with 'service'",
+                    "hint": "use 'class' for a one-off instance with custom params",
+                },
+            )
             return
 
         # 🆕 Phase 3：优先写入持久队列，Manager/Worker 崩溃后可恢复
         if self._job_store is not None:
             if service_name:
                 if self._find_service(str(service_name)) is None:
-                    handler._send_json(404, {
-                        "error": "service not found", "name": service_name,
-                    })
+                    handler._send_json(
+                        404,
+                        {
+                            "error": "service not found",
+                            "name": service_name,
+                        },
+                    )
                     return
                 label = f"service:{service_name}"
             else:
                 cls = self._load_task_class(str(class_path))
                 if cls is None:
-                    handler._send_json(400, {
-                        "error": "unknown task class", "class": class_path,
-                    })
+                    handler._send_json(
+                        400,
+                        {
+                            "error": "unknown task class",
+                            "class": class_path,
+                        },
+                    )
                     return
                 if kwargs and getattr(cls, "params_schema", None) is not None:
                     try:
                         build_params(cls.params_schema, kwargs)
                     except (TypeError, ValueError) as exc:
-                        handler._send_json(400, {
-                            "error": "bad kwargs", "detail": str(exc),
-                        })
+                        handler._send_json(
+                            400,
+                            {
+                                "error": "bad kwargs",
+                                "detail": str(exc),
+                            },
+                        )
                         return
                 label = f"class:{str(class_path).split('.')[-1]}"
             if self._job_store.pending_count() >= self._max_pending_runs:
-                handler._send_json(429, {
-                    "error": "too many pending tasks",
-                    "limit": self._max_pending_runs,
-                    "retry_after": 1,
-                })
+                handler._send_json(
+                    429,
+                    {
+                        "error": "too many pending tasks",
+                        "limit": self._max_pending_runs,
+                        "retry_after": 1,
+                    },
+                )
                 return
             try:
                 job_id = self._job_store.enqueue(
@@ -1341,15 +1649,18 @@ class APIServer:
                 return
             if self._job_runner is not None:
                 self._job_runner.wake()
-            handler._send_json(202, {
-                "task_id": job_id,
-                "status": "pending",
-                "label": label,
-                "level": level,
-                "priority": priority,
-                "durable": True,
-                "hint": f"GET /api/v1/run/{job_id} for result",
-            })
+            handler._send_json(
+                202,
+                {
+                    "task_id": job_id,
+                    "status": "pending",
+                    "label": label,
+                    "level": level,
+                    "priority": priority,
+                    "durable": True,
+                    "hint": f"GET /api/v1/run/{job_id} for result",
+                },
+            )
             return
 
         task_id = str(uuid.uuid4())
@@ -1358,32 +1669,44 @@ class APIServer:
         if self._worker is not None:
             if service_name:
                 if self._find_service(service_name) is None:
-                    handler._send_json(404, {
-                        "error": "service not found", "name": service_name,
-                    })
+                    handler._send_json(
+                        404,
+                        {
+                            "error": "service not found",
+                            "name": service_name,
+                        },
+                    )
                     return
                 target = lambda: self._worker.run_service_once(service_name)  # noqa: E731
                 label = f"service:{service_name}"
             else:
                 cls = self._load_task_class(class_path)
                 if cls is None:
-                    handler._send_json(400, {
-                        "error": "unknown task class", "class": class_path,
-                    })
+                    handler._send_json(
+                        400,
+                        {
+                            "error": "unknown task class",
+                            "class": class_path,
+                        },
+                    )
                     return
                 target = lambda: self._worker.run_class_once(class_path, kwargs)  # noqa: E731
                 label = f"class:{class_path.split('.')[-1]}"
         elif service_name:
             svc = self._find_service(service_name)
             if svc is None:
-                handler._send_json(404, {"error": "service not found", "name": service_name})
+                handler._send_json(
+                    404, {"error": "service not found", "name": service_name}
+                )
                 return
             target = svc.execute_once
             label = f"service:{service_name}"
         else:
             cls = self._load_task_class(class_path)
             if cls is None:
-                handler._send_json(400, {"error": "unknown task class", "class": class_path})
+                handler._send_json(
+                    400, {"error": "unknown task class", "class": class_path}
+                )
                 return
             try:
                 temp = cls(**kwargs)
@@ -1396,16 +1719,19 @@ class APIServer:
 
         # M-4：有界队列——待处理任务达到上限直接拒绝，避免 Future 无限堆积
         if not self._run_slots.acquire(blocking=False):
-            handler._send_json(429, {
-                "error": "too many pending tasks",
-                "limit": self._max_pending_runs,
-                "retry_after": 1,
-            })
+            handler._send_json(
+                429,
+                {
+                    "error": "too many pending tasks",
+                    "limit": self._max_pending_runs,
+                    "retry_after": 1,
+                },
+            )
             return
 
         # 初始化 task entry
         with self._task_lock:
-            self._cleanup_task_results()          # AF-02 fix: 写入前检查上限
+            self._cleanup_task_results()  # AF-02 fix: 写入前检查上限
             now_iso = utc_ms_now()
             self._task_results[task_id] = {
                 "task_id": task_id,
@@ -1434,12 +1760,15 @@ class APIServer:
             handler._send_json(503, {"error": "executor unavailable"})
             return
 
-        handler._send_json(202, {
-            "task_id": task_id,
-            "status": "pending",
-            "label": label,
-            "hint": f"GET /api/v1/run/{task_id} for result",
-        })
+        handler._send_json(
+            202,
+            {
+                "task_id": task_id,
+                "status": "pending",
+                "label": label,
+                "hint": f"GET /api/v1/run/{task_id} for result",
+            },
+        )
 
     def _execute_job(self, job: dict) -> Any:
         """JobRunner 的实际执行器：按 service 或 class 执行一次 run_once。"""
@@ -1482,12 +1811,14 @@ class APIServer:
             }
         finished = utc_ms_now()
         with self._task_lock:
-            self._cleanup_task_results()          # AF-02 fix: 写入前检查上限
-            self._task_results[task_id].update({
-                "status": "done" if error is None else "error",
-                "result": result,
-                "error": error,
-                "started_at": started,
-                "heartbeat_at": finished,
-                "finished_at": finished,
-            })
+            self._cleanup_task_results()  # AF-02 fix: 写入前检查上限
+            self._task_results[task_id].update(
+                {
+                    "status": "done" if error is None else "error",
+                    "result": result,
+                    "error": error,
+                    "started_at": started,
+                    "heartbeat_at": finished,
+                    "finished_at": finished,
+                }
+            )

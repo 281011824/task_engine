@@ -16,6 +16,7 @@
 
 依赖：核心层**零外部依赖**（importlib 是 stdlib）。Redis / NNG 的 Consumer 类是可选的。
 """
+
 from __future__ import annotations
 
 import importlib
@@ -31,13 +32,14 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RunRequest:
     """引擎内部统一的一次性请求对象（不管从哪来）。"""
-    class_path: str                        # "pkg.mod.ClassName"
+
+    class_path: str  # "pkg.mod.ClassName"
     kwargs: dict = field(default_factory=dict)
-    request_id: str | None = None          # 可选，结果回传用
-    reply_to: dict | None = None           # 可选，{"redis_stream": "..."} / {"nng_url": "..."}
+    request_id: str | None = None  # 可选，结果回传用
+    reply_to: dict | None = None  # 可选，{"redis_stream": "..."} / {"nng_url": "..."}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "RunRequest":
+    def from_dict(cls, d: dict) -> RunRequest:
         # M-1：消息体必须是 JSON 对象；数组/标量在消费端会被识别为毒消息
         if not isinstance(d, dict):
             raise ValueError("payload must be a JSON object")
@@ -52,8 +54,9 @@ class RunRequest:
 @dataclass
 class RunResult:
     """引擎内部统一的执行结果对象。"""
+
     request_id: str | None
-    status: str                 # "done" | "error"
+    status: str  # "done" | "error"
     result: Any | None = None
     error: str | None = None
     error_type: str | None = None
@@ -71,6 +74,7 @@ class RunResult:
 # ==================================================================
 # 核心：加载 + 实例化 + 执行（三种 Transport 共享）
 # ==================================================================
+
 
 def load_task_class(
     class_path: str,
@@ -94,10 +98,16 @@ def load_task_class(
     cls = getattr(mod, cls_name, None)
     if cls is None:
         return None
-    if not isinstance(cls, type) or not issubclass(cls, ThreadService) or cls is ThreadService:
+    if (
+        not isinstance(cls, type)
+        or not issubclass(cls, ThreadService)
+        or cls is ThreadService
+    ):
         return None
     if require_remote_invocable and not getattr(cls, "remote_invocable", False):
-        logger.warning("transport: %s 未声明 remote_invocable=True，拒绝加载", class_path)
+        logger.warning(
+            "transport: %s 未声明 remote_invocable=True，拒绝加载", class_path
+        )
         return None
     return cls
 
@@ -149,7 +159,9 @@ def dispatch(
             error_type="ClassNotAllowed",
         )
 
-    if not isinstance(req.kwargs, dict) or any(not isinstance(k, str) for k in req.kwargs):
+    if not isinstance(req.kwargs, dict) or any(
+        not isinstance(k, str) for k in req.kwargs
+    ):
         return RunResult(
             request_id=req.request_id,
             status="error",
@@ -181,7 +193,9 @@ def dispatch(
         return RunResult(
             request_id=req.request_id,
             status="done",
-            result=result if result is not None else getattr(instance, "last_result", None),
+            result=result
+            if result is not None
+            else getattr(instance, "last_result", None),
         )
     except Exception as exc:
         return RunResult(

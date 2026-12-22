@@ -8,6 +8,7 @@
 所有命令通过 HealthServer / APIServer 的 HTTP 端点与引擎通信；
 引擎未启动时 CLI 会提示先 ``python cli.py run`` 启动引擎。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,7 +29,7 @@ if str(_PKG_ROOT) not in sys.path:
 
 # ------------------------------------------------------------------ 默认值
 _DEFAULT_HEALTH = os.environ.get("TE_HEALTH_PORT", "127.0.0.1:8765")
-_DEFAULT_API    = os.environ.get("TE_API_PORT",    "127.0.0.1:8766")
+_DEFAULT_API = os.environ.get("TE_API_PORT", "127.0.0.1:8766")
 
 
 def _split_host_port(hp: str, default_port: int) -> tuple[str, int]:
@@ -45,9 +46,9 @@ class EngineClient:
 
     def __init__(self, health_url: str = _DEFAULT_HEALTH, api_url: str = _DEFAULT_API):
         self.health_host, self.health_port = _split_host_port(health_url, 8765)
-        self.api_host,    self.api_port    = _split_host_port(api_url,    8766)
+        self.api_host, self.api_port = _split_host_port(api_url, 8766)
         self.health_base = f"http://{self.health_host}:{self.health_port}"
-        self.api_base    = f"http://{self.api_host}:{self.api_port}"
+        self.api_base = f"http://{self.api_host}:{self.api_port}"
 
     # --- 底层 --------------------------------------------------------
     def _get(self, base: str, path: str) -> tuple[int, dict | str]:
@@ -67,7 +68,9 @@ class EngineClient:
         except (urllib.error.URLError, ConnectionError, OSError):
             return 0, f"连接失败：{url}（引擎可能未启动）"
 
-    def _post(self, base: str, path: str, body: dict | None = None) -> tuple[int, dict | str]:
+    def _post(
+        self, base: str, path: str, body: dict | None = None
+    ) -> tuple[int, dict | str]:
         url = base + path
         data = json.dumps(body or {}).encode()
         req = urllib.request.Request(url, data=data, method="POST")
@@ -118,8 +121,11 @@ class EngineClient:
         if code == 0:
             code2, data2 = self._get(self.health_base, "/status")
             if code2 != 0 and isinstance(data2, dict) and "services" in data2:
-                return {"services": data2["services"], "count": data2.get("count", len(data2["services"])),
-                        "_via": "health"}
+                return {
+                    "services": data2["services"],
+                    "count": data2.get("count", len(data2["services"])),
+                    "_via": "health",
+                }
             return {"services": {}, "count": 0, "error": "连接失败"}
 
         if isinstance(data, dict) and "services" in data:
@@ -135,7 +141,8 @@ class EngineClient:
                         "paused": snap.get("paused", False),
                         "runs": snap.get("runs", 0),
                         "errors": snap.get("errors", 0),
-                        "last_result": item.get("last_result") or snap.get("last_result"),
+                        "last_result": item.get("last_result")
+                        or snap.get("last_result"),
                     }
                 return {"services": out, "count": count}
             if isinstance(services_raw, dict):
@@ -152,49 +159,75 @@ class EngineClient:
 
     def history(self, service: str, limit: int = 20) -> dict:
         from urllib.parse import quote
+
         code, data = self._get(
             self.api_base,
             f"/api/v1/history?service={quote(service)}&limit={limit}",
         )
-        return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
 
     def discover(self) -> dict:
         code, data = self._post(self.api_base, "/api/v1/discover")
         return data if isinstance(data, dict) else {"error": str(data)}
 
     # --- 单任务 API --------------------------------------------------
-    def start_service(self, name: str, *, class_path: str | None = None,
-                      kwargs: dict | None = None) -> dict:
+    def start_service(
+        self, name: str, *, class_path: str | None = None, kwargs: dict | None = None
+    ) -> dict:
         """动态注册并启动一个服务。class_path 为 None 时默认用 task_engine.tasks.{name}.{Name}Task。"""
         if class_path is None:
-            cls_name = "".join(part.capitalize() for part in name.replace("-", "_").split("_")) + "Task"
+            cls_name = (
+                "".join(part.capitalize() for part in name.replace("-", "_").split("_"))
+                + "Task"
+            )
             class_path = f"task_engine.tasks.{name}.{cls_name}"
         payload = {"name": name, "class": class_path}
         if kwargs:
             payload["kwargs"] = kwargs
         code, data = self._post(self.api_base, "/api/v1/services", payload)
-        return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
 
     def stop_service(self, name: str) -> dict:
         code, data = self._delete(self.api_base, f"/api/v1/services/{name}")
-        return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
 
     def pause_service(self, name: str) -> dict:
         code, data = self._post(self.api_base, f"/api/v1/services/{name}/pause")
-        return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
 
     def resume_service(self, name: str) -> dict:
         code, data = self._post(self.api_base, f"/api/v1/services/{name}/resume")
-        return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
 
     def terminate_service(self, name: str) -> dict:
         code, data = self._post(self.api_base, f"/api/v1/services/{name}/terminate")
-        return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
 
     def once(self, service_name: str) -> dict:
         code, data = self._post(self.api_base, "/api/v1/run", {"service": service_name})
         if code != 202 or not isinstance(data, dict) or "task_id" not in data:
-            return {"_http": code, **(data if isinstance(data, dict) else {"error": str(data)})}
+            return {
+                "_http": code,
+                **(data if isinstance(data, dict) else {"error": str(data)}),
+            }
         tid = data["task_id"]
         # 轮询最多 15 秒
         for _ in range(15):
@@ -203,7 +236,7 @@ class EngineClient:
             if code2 == 200 and isinstance(data2, dict):
                 if data2.get("status") in ("done", "error"):
                     return data2
-        return data   # 超时返回任务尚未完成的状态
+        return data  # 超时返回任务尚未完成的状态
 
 
 # ================================================================== 输出格式化
@@ -211,12 +244,10 @@ def _c(value: str) -> str:
     """简易颜色：终端支持就上色，不支持就原样。"""
     if not sys.stdout.isatty():
         return value
-    colors = {"🟢": "\033[32m", "🔴": "\033[31m", "🟡": "\033[33m", "🔵": "\033[36m",
-              "🟣": "\033[35m", "⬜": "\033[90m"}
+    markers = ("🟢", "🔴", "🟡", "🔵", "🟣", "⬜")
     suffix = ""
-    for emoji, esc in colors.items():
-        if emoji in value:
-            value = value.replace(emoji, f"{emoji}")
+    for marker in markers:
+        if marker in value:
             suffix = "\033[0m"
             break
     return f"{value}{suffix}"
@@ -229,6 +260,7 @@ def _display_width(s: str) -> int:
     例如 "🟢 运行"  len=4，display_width=6（🟢 2 + 空格 1 + 运 2 + 行 1）。
     """
     import unicodedata
+
     total = 0
     for ch in s:
         cp = ord(ch)
@@ -238,9 +270,9 @@ def _display_width(s: str) -> int:
             continue
         # East Asian Width
         eaw = unicodedata.east_asian_width(ch)
-        if eaw in ("W", "F"):       # Wide / Fullwidth → 2
+        if eaw in ("W", "F"):  # Wide / Fullwidth → 2
             total += 2
-        elif eaw == "A":            # Ambiguous → 2（稳妥起见）
+        elif eaw == "A":  # Ambiguous → 2（稳妥起见）
             total += 2
         elif 0x1F300 <= cp <= 0x1FAFF or 0x1F600 <= cp <= 0x1F64F:
             # Emoji 补充（unicodedata 返回 N 但终端实际占 2 列）
@@ -267,14 +299,19 @@ def print_table(headers: list[str], rows: list[list[str]]) -> None:
     # 彩色表头
     if sys.stdout.isatty():
         header_line = " │ ".join(
-            f"\033[1m{_display_pad(h, w)}\033[0m" for h, w in zip(headers, col_widths)
+            f"\033[1m{_display_pad(h, w)}\033[0m"
+            for h, w in zip(headers, col_widths, strict=False)
         )
     else:
-        header_line = " │ ".join(_display_pad(h, w) for h, w in zip(headers, col_widths))
+        header_line = " │ ".join(
+            _display_pad(h, w) for h, w in zip(headers, col_widths, strict=False)
+        )
     print(header_line)
     print("─┼─".join("─" * w for w in col_widths))
     for row in rows:
-        line = " │ ".join(_display_pad(str(c), w) for c, w in zip(row, col_widths))
+        line = " │ ".join(
+            _display_pad(str(c), w) for c, w in zip(row, col_widths, strict=False)
+        )
         print(line)
 
 
@@ -301,14 +338,16 @@ def cmd_list(client: EngineClient, name: str | None = None) -> int:
     rows = []
     for sname, info in services.items():
         alive = info.get("alive", False)
-        rows.append([
-            sname,
-            "🟢 运行" if alive else "🔴 停",
-            "🟡 暂停" if info.get("paused") else "⬜ —",
-            str(info.get("runs", 0)),
-            str(info.get("errors", 0)),
-            _format_last_result(info.get("last_result")),
-        ])
+        rows.append(
+            [
+                sname,
+                "🟢 运行" if alive else "🔴 停",
+                "🟡 暂停" if info.get("paused") else "⬜ —",
+                str(info.get("runs", 0)),
+                str(info.get("errors", 0)),
+                _format_last_result(info.get("last_result")),
+            ]
+        )
     print_table(headers, rows)
     return 0
 
@@ -352,13 +391,16 @@ def cmd_types(client: EngineClient) -> int:
     headers = ["NAME", "CLASS", "VERSION", "STATUS", "REMOTE"]
     rows = []
     for rec in records:
-        rows.append([
-            rec.get("name", ""),
-            rec.get("class", rec.get("class_name", "")) or rec.get("class_path", ""),
-            rec.get("version", "—"),
-            rec.get("status", "active"),
-            "✅" if rec.get("remote_invocable") else "⬜",
-        ])
+        rows.append(
+            [
+                rec.get("name", ""),
+                rec.get("class", rec.get("class_name", ""))
+                or rec.get("class_path", ""),
+                rec.get("version", "—"),
+                rec.get("status", "active"),
+                "✅" if rec.get("remote_invocable") else "⬜",
+            ]
+        )
     print_table(headers, rows)
     print(f"\n共 {len(records)} 种类型   source={data.get('source', '—')}")
     return 0
@@ -370,8 +412,10 @@ def cmd_discover(client: EngineClient) -> int:
         print(f"❌  {data['error']}")
         return 1
     print(f"✅  扫描完成：generation={data.get('generation', '—')}")
-    print(f"    新增 +{len(data.get('added', []))}  更新 ~{len(data.get('updated', []))} "
-          f"删除 -{len(data.get('missing', []))}")
+    print(
+        f"    新增 +{len(data.get('added', []))}  更新 ~{len(data.get('updated', []))} "
+        f"删除 -{len(data.get('missing', []))}"
+    )
     if data.get("errors"):
         print(f"    ⚠️  错误：{len(data['errors'])} 条（详细见引擎日志）")
     return 0
@@ -415,7 +459,9 @@ def cmd_task_once(client: EngineClient, name: str, args) -> int:
         err = result.get("error", {})
         print(f"❌  失败  {err}")
         return 1
-    print(f"⏳  未完成  当前状态={status}  (可 GET /api/v1/run/{result.get('task_id')})")
+    print(
+        f"⏳  未完成  当前状态={status}  (可 GET /api/v1/run/{result.get('task_id')})"
+    )
     return 0
 
 
@@ -432,18 +478,24 @@ def cmd_task_history(client: EngineClient, name: str, args) -> int:
         print(f"❌  [{http_code}] {result.get('error', '查询失败')}")
         return 1
     if not result.get("enabled"):
-        print("⚠️  引擎未启用运行历史；启动时加 --history-db task_io_logs/run_history.db")
+        print(
+            "⚠️  引擎未启用运行历史；启动时加 --history-db task_io_logs/run_history.db"
+        )
         return 0
 
     stats = result.get("stats") or {}
-    print(f"📜  {name}  累计 {stats.get('runs', 0)} 次，失败 {stats.get('errors', 0)} 次")
+    print(
+        f"📜  {name}  累计 {stats.get('runs', 0)} 次，失败 {stats.get('errors', 0)} 次"
+    )
     rows = result.get("runs") or []
     if not rows:
         print("    （暂无记录）")
         return 0
     for row in rows:
         flag = "✅" if row.get("ok") else "❌"
-        print(f"    {flag} #{row['id']}  {row['finished_at']}  {row['elapsed_ms']:.1f}ms")
+        print(
+            f"    {flag} #{row['id']}  {row['finished_at']}  {row['elapsed_ms']:.1f}ms"
+        )
         if not row.get("ok") and row.get("error"):
             lines = [ln for ln in row["error"].splitlines() if ln.strip()]
             print(f"        {lines[-1] if lines else 'unknown error'}")
@@ -456,7 +508,9 @@ def cmd_task_watch(client: EngineClient, name: str, args) -> int:
     try:
         while True:
             result = client.list_services()
-            services = result.get("services", result) if isinstance(result, dict) else {}
+            services = (
+                result.get("services", result) if isinstance(result, dict) else {}
+            )
             info = services.get(name)
             # 清屏 + 光标归位
             sys.stdout.write("\033[2J\033[H")
@@ -493,12 +547,14 @@ def _parse_kwargs(raw: list[str] | None) -> dict | None:
     out = {}
     for item in raw:
         if "=" not in item:
-            raise argparse.ArgumentTypeError(f"--kwargs 需形如 key=value，收到 '{item}'")
+            raise argparse.ArgumentTypeError(
+                f"--kwargs 需形如 key=value，收到 '{item}'"
+            )
         k, v = item.split("=", 1)
         try:
-            v = json.loads(v)    # 支持 --kwargs count=42 / name="hi" / list=[1,2]
+            v = json.loads(v)  # 支持 --kwargs count=42 / name="hi" / list=[1,2]
         except Exception:
-            pass                 # 非 JSON 则保留字符串
+            pass  # 非 JSON 则保留字符串
         out[k] = v
     return out
 
@@ -565,12 +621,12 @@ def cmd_stop(args, client: EngineClient) -> int:
                 while time.time() < deadline:
                     time.sleep(0.5)
                     if not client.health_ok():
-                        print(f"✅ 引擎已优雅停止（端口释放）")
+                        print("✅ 引擎已优雅停止（端口释放）")
                         pid_file.unlink(missing_ok=True)
                         return 0
 
                 # 超时 → SIGKILL
-                print(f"⚠️  SIGTERM 超时 10s，发送 SIGKILL 强制终止")
+                print("⚠️  SIGTERM 超时 10s，发送 SIGKILL 强制终止")
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
@@ -578,7 +634,7 @@ def cmd_stop(args, client: EngineClient) -> int:
                 time.sleep(1)
                 pid_file.unlink(missing_ok=True)
                 if not client.health_ok():
-                    print(f"✅ 引擎已被强制终止")
+                    print("✅ 引擎已被强制终止")
                     return 0
                 print(f"❌ 引擎仍在运行，进程 {pid} 未能终止")
                 return 1
@@ -588,7 +644,10 @@ def cmd_stop(args, client: EngineClient) -> int:
     pids: list[int] = []
     try:
         result = subprocess.run(
-            ["fuser", f"{health_port}/tcp"], capture_output=True, text=True, timeout=5,
+            ["fuser", f"{health_port}/tcp"],
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         if result.returncode == 0:
             pids = [int(p) for p in result.stdout.strip().split() if p.isdigit()]
@@ -599,11 +658,15 @@ def cmd_stop(args, client: EngineClient) -> int:
         # 再试 ss
         try:
             result = subprocess.run(
-                ["ss", "-tlnp"], capture_output=True, text=True, timeout=5,
+                ["ss", "-tlnp"],
+                capture_output=True,
+                text=True,
+                timeout=5,
             )
             for line in result.stdout.splitlines():
                 if f":{health_port}" in line and "pid=" in line:
                     import re
+
                     match = re.search(r"pid=(\d+)", line)
                     if match:
                         pids.append(int(match.group(1)))
@@ -611,10 +674,10 @@ def cmd_stop(args, client: EngineClient) -> int:
             pass
 
     if not pids:
-        print(f"❌  找不到引擎进程")
+        print("❌  找不到引擎进程")
         print(f"    PID 文件：{pid_file}（不存在）")
         print(f"    端口 {health_port}/tcp：无监听")
-        print(f"    → 引擎可能未启动，或不在本机")
+        print("    → 引擎可能未启动，或不在本机")
         return 1
 
     print(f"📤  向进程 {pids} 发送 SIGTERM")
@@ -638,7 +701,7 @@ def cmd_stop(args, client: EngineClient) -> int:
     if not client.health_ok():
         print(f"✅ 引擎已停止（终止 {len(pids)} 个进程）")
         return 0
-    print(f"❌ 引擎仍在运行")
+    print("❌ 引擎仍在运行")
     return 1
 
 
@@ -689,17 +752,32 @@ def cmd_engine_resume(client: EngineClient) -> int:
 def cmd_run(args, extra_args: list[str] | None = None) -> int:
     """以子进程方式启动引擎（Ctrl+C 两次可退出）。"""
     import task_engine.run as run_mod
+
     return run_mod.main(extra_args or [])
 
 
 def _extract_engine_args(args) -> list[str]:
     """从 CLI args 里挑出属于 run.py 的参数。"""
     known = [
-        "--tasks-package", "--http-host", "--http-port", "--only", "--once",
-        "--list-services", "--watch-dir", "--scan-interval", "--no-hot-registry",
-        "--auto-start-new", "--isolation", "--api-port", "--auth-token",
-        "--coordination", "--redis-url", "--instance-id", "--zone",
-        "--capacity", "--key-prefix",
+        "--tasks-package",
+        "--http-host",
+        "--http-port",
+        "--only",
+        "--once",
+        "--list-services",
+        "--watch-dir",
+        "--scan-interval",
+        "--no-hot-registry",
+        "--auto-start-new",
+        "--isolation",
+        "--api-port",
+        "--auth-token",
+        "--coordination",
+        "--redis-url",
+        "--instance-id",
+        "--zone",
+        "--capacity",
+        "--key-prefix",
     ]
     remaining: list[str] = []
     items = args.engine_args or []
@@ -719,7 +797,9 @@ def _extract_engine_args(args) -> list[str]:
 
 
 # ================================================================== main
-_GLOBAL_CMDS = frozenset(["run", "list", "status", "types", "discover", "stop", "pause", "resume"])
+_GLOBAL_CMDS = frozenset(
+    ["run", "list", "status", "types", "discover", "stop", "pause", "resume"]
+)
 
 # 这些全局命令不需要 health_ok（stop 靠 PID/端口，pause/resume 需要但在函数内部自己判断）
 _NO_HEALTH_CHECK = frozenset(["stop"])
@@ -750,20 +830,43 @@ def main(argv: list[str] | None = None) -> int:
   python cli.py image_proc history --limit 10
 """,
     )
-    parser.add_argument("--health-url", default=_DEFAULT_HEALTH,
-                        help=f"HealthServer host:port（默认 {_DEFAULT_HEALTH}）")
-    parser.add_argument("--api-url", default=_DEFAULT_API,
-                        help=f"APIServer host:port（默认 {_DEFAULT_API}）")
-    parser.add_argument("--kwargs", action="append", default=None,
-                        help="start 时传 kwargs：--kwargs say_hello=bonjour --kwargs count=5")
-    parser.add_argument("--interval", type=float, default=2.0,
-                        help="watch 模式刷新秒数（默认 2.0）")
-    parser.add_argument("--limit", type=int, default=20,
-                        help="history 模式返回记录条数（默认 20，最大 500）")
-    parser.add_argument("arg1", nargs="?", default=None,
-                        help="全局命令名（run/list/status/types/discover）或任务名")
-    parser.add_argument("arg2", nargs="?", default=None,
-                        help="对任务的操作：start/stop/pause/resume/terminate/once/restart/watch/status")
+    parser.add_argument(
+        "--health-url",
+        default=_DEFAULT_HEALTH,
+        help=f"HealthServer host:port（默认 {_DEFAULT_HEALTH}）",
+    )
+    parser.add_argument(
+        "--api-url",
+        default=_DEFAULT_API,
+        help=f"APIServer host:port（默认 {_DEFAULT_API}）",
+    )
+    parser.add_argument(
+        "--kwargs",
+        action="append",
+        default=None,
+        help="start 时传 kwargs：--kwargs say_hello=bonjour --kwargs count=5",
+    )
+    parser.add_argument(
+        "--interval", type=float, default=2.0, help="watch 模式刷新秒数（默认 2.0）"
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="history 模式返回记录条数（默认 20，最大 500）",
+    )
+    parser.add_argument(
+        "arg1",
+        nargs="?",
+        default=None,
+        help="全局命令名（run/list/status/types/discover）或任务名",
+    )
+    parser.add_argument(
+        "arg2",
+        nargs="?",
+        default=None,
+        help="对任务的操作：start/stop/pause/resume/terminate/once/restart/watch/status",
+    )
 
     args, unknown = parser.parse_known_args(argv)
 
@@ -800,27 +903,33 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _route_global(cmd: str, client: EngineClient) -> int:
-    if cmd == "list":     return cmd_list(client)
-    if cmd == "status":   return cmd_status(client)
-    if cmd == "types":    return cmd_types(client)
-    if cmd == "discover": return cmd_discover(client)
-    if cmd == "pause":    return cmd_engine_pause(client)
-    if cmd == "resume":   return cmd_engine_resume(client)
+    if cmd == "list":
+        return cmd_list(client)
+    if cmd == "status":
+        return cmd_status(client)
+    if cmd == "types":
+        return cmd_types(client)
+    if cmd == "discover":
+        return cmd_discover(client)
+    if cmd == "pause":
+        return cmd_engine_pause(client)
+    if cmd == "resume":
+        return cmd_engine_resume(client)
     return 0
 
 
 def _route_task(name: str, action: str, client: EngineClient, args) -> int:
     actions = {
-        "start":    cmd_task_start,
-        "stop":     cmd_task_stop,
-        "pause":    cmd_task_pause,
-        "resume":   cmd_task_resume,
-        "terminate":cmd_task_terminate,
-        "once":     cmd_task_once,
-        "watch":    cmd_task_watch,
-        "restart":  cmd_task_restart,
-        "status":   cmd_task_status,
-        "history":  cmd_task_history,
+        "start": cmd_task_start,
+        "stop": cmd_task_stop,
+        "pause": cmd_task_pause,
+        "resume": cmd_task_resume,
+        "terminate": cmd_task_terminate,
+        "once": cmd_task_once,
+        "watch": cmd_task_watch,
+        "restart": cmd_task_restart,
+        "status": cmd_task_status,
+        "history": cmd_task_history,
     }
     handler = actions.get(action)
     if handler is None:

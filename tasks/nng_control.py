@@ -19,6 +19,7 @@
 
 前置条件：pip install pynng
 """
+
 from __future__ import annotations
 
 import json
@@ -45,7 +46,9 @@ _NNG_AVAILABLE = nng is not None
 
 # 超时异常类 — pynng 0.9.0 抛 pynng.Timeout，旧版抛 nng.SocketTimeout
 if nng is not None:
-    _TIMEOUT_EXCEPTION = getattr(nng, "Timeout", getattr(nng, "SocketTimeout", TimeoutError))
+    _TIMEOUT_EXCEPTION = getattr(
+        nng, "Timeout", getattr(nng, "SocketTimeout", TimeoutError)
+    )
 else:
     _TIMEOUT_EXCEPTION = TimeoutError
 
@@ -99,7 +102,11 @@ class NngControlTask(ThreadService):
             self._rep = nng.Rep0()
             self._rep.listen(rep_url)
             self._rep.recv_timeout = recv_timeout_ms
-            logger.info("nng_control: REP listen %s (recv_timeout=%dms)", rep_url, recv_timeout_ms)
+            logger.info(
+                "nng_control: REP listen %s (recv_timeout=%dms)",
+                rep_url,
+                recv_timeout_ms,
+            )
         except Exception as exc:
             logger.error("nng_control: REP init failed: %s", exc)
             self._rep = None
@@ -152,35 +159,47 @@ class NngControlTask(ThreadService):
         # 兼容两种字段名 — 文档写 "auth_token"，历史版本客户端可能发 "auth"
         client_token = payload.get("auth") or payload.get("auth_token") or ""
         if self._auth_token and client_token != self._auth_token:
-            logger.warning("nng_control: auth failed cmd=%s request_id=%s", cmd, request_id)
+            logger.warning(
+                "nng_control: auth failed cmd=%s request_id=%s", cmd, request_id
+            )
             return self._reply(request_id, cmd, "error", {"code": "AUTH_FAILED"}, ts)
 
         if self._task_manager is None:
-            return self._reply(request_id, cmd, "error", {"code": "TASK_MANAGER_NOT_SET"}, ts)
+            return self._reply(
+                request_id, cmd, "error", {"code": "TASK_MANAGER_NOT_SET"}, ts
+            )
 
         try:
             if cmd == "query":
                 data = self._task_manager.query_service(target)
                 if data is None:
-                    return self._reply(request_id, cmd, "not_found", {"target": target}, ts)
+                    return self._reply(
+                        request_id, cmd, "not_found", {"target": target}, ts
+                    )
                 return self._reply(request_id, cmd, "ok", data, ts)
 
             if cmd == "pause":
                 ok = self._task_manager.pause_service(target)
                 if not ok:
-                    return self._reply(request_id, cmd, "not_found", {"target": target}, ts)
+                    return self._reply(
+                        request_id, cmd, "not_found", {"target": target}, ts
+                    )
                 return self._reply(request_id, cmd, "ok", {"target": target}, ts)
 
             if cmd == "resume":
                 ok = self._task_manager.resume_service(target)
                 if not ok:
-                    return self._reply(request_id, cmd, "not_found", {"target": target}, ts)
+                    return self._reply(
+                        request_id, cmd, "not_found", {"target": target}, ts
+                    )
                 return self._reply(request_id, cmd, "ok", {"target": target}, ts)
 
             if cmd == "term":
                 ok = self._task_manager.terminate_service(target)
                 if not ok:
-                    return self._reply(request_id, cmd, "not_found", {"target": target}, ts)
+                    return self._reply(
+                        request_id, cmd, "not_found", {"target": target}, ts
+                    )
                 return self._reply(request_id, cmd, "ok", {"target": target}, ts)
 
             if cmd == "list":
@@ -199,7 +218,9 @@ class NngControlTask(ThreadService):
             return self._reply(request_id, cmd, "error", {"code": "UNKNOWN_CMD"}, ts)
 
         except Exception as exc:
-            logger.error("nng_control: dispatch error cmd=%s target=%s: %s", cmd, target, exc)
+            logger.error(
+                "nng_control: dispatch error cmd=%s target=%s: %s", cmd, target, exc
+            )
             return self._reply(request_id, cmd, "error", {"code": "INTERNAL_ERROR"}, ts)
 
     @staticmethod

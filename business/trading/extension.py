@@ -1,4 +1,5 @@
 """交易业务扩展：只在加载本扩展时才向核心注册规则/行情/订单能力。"""
+
 from __future__ import annotations
 
 import argparse
@@ -21,20 +22,42 @@ class TradingExtension(Extension):
         self._runtime: TradingRuntime | None = None
 
     def register_cli(self, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument("--trading-redis-url", default=None,
-                            help="行情/订单 Redis URL（默认复用 --redis-url）")
-        parser.add_argument("--trading-channel", default="md:ticks",
-                            help="行情 Pub/Sub 频道（默认 md:ticks）")
-        parser.add_argument("--trading-snapshot-prefix", default="md:last:",
-                            help="最新行情快照 key 前缀（默认 md:last:）")
-        parser.add_argument("--trading-order-stream", default="trading:orders",
-                            help="订单指令 Redis Stream（默认 trading:orders）")
-        parser.add_argument("--trading-state", default=None,
-                            help="规则状态文件（默认 <state-dir>/trading_state.json）")
-        parser.add_argument("--trading-live", action="store_true",
-                            help="真实下单；缺省 dry-run，只发决策事件")
-        parser.add_argument("--trading-max-order-rate", type=float, default=50.0,
-                            help="每秒最大下单指令数（默认 50）")
+        parser.add_argument(
+            "--trading-redis-url",
+            default=None,
+            help="行情/订单 Redis URL（默认复用 --redis-url）",
+        )
+        parser.add_argument(
+            "--trading-channel",
+            default="md:ticks",
+            help="行情 Pub/Sub 频道（默认 md:ticks）",
+        )
+        parser.add_argument(
+            "--trading-snapshot-prefix",
+            default="md:last:",
+            help="最新行情快照 key 前缀（默认 md:last:）",
+        )
+        parser.add_argument(
+            "--trading-order-stream",
+            default="trading:orders",
+            help="订单指令 Redis Stream（默认 trading:orders）",
+        )
+        parser.add_argument(
+            "--trading-state",
+            default=None,
+            help="规则状态文件（默认 <state-dir>/trading_state.json）",
+        )
+        parser.add_argument(
+            "--trading-live",
+            action="store_true",
+            help="真实下单；缺省 dry-run，只发决策事件",
+        )
+        parser.add_argument(
+            "--trading-max-order-rate",
+            type=float,
+            default=50.0,
+            help="每秒最大下单指令数（默认 50）",
+        )
 
     def register_routes(self, ctx: ExtensionContext) -> None:
         register_routes(
@@ -88,7 +111,9 @@ class TradingExtension(Extension):
         self._runtime.start()
         log.info(
             "trading extension started: topic=%s stream=%s dry_run=%s",
-            args.trading_channel, args.trading_order_stream, not args.trading_live,
+            args.trading_channel,
+            args.trading_order_stream,
+            not args.trading_live,
         )
 
     def stop(self) -> None:

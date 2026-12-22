@@ -4,15 +4,20 @@
 [tool.ruff]
 line-length = 88
 target-version = "py310"
+# 文档里的示例代码保留原有排版，不参与自动格式化。
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "C4", "UP"]
+# 行宽由 ruff format 负责换行；E501 仅剩中文表格/长 URL 等无法自动折行的行，故关闭。
+ignore = ["E501"]
 # 默认正则会放过所有 _ 前缀名，导致 F811/F841 对私有名失效；
 # 收紧为「只有裸 _ 才算丢弃变量」，代价是 `_unused = ...` 会被报出来。
 dummy-variable-rgx = "^_$"
 
 [tool.ruff.lint.per-file-ignores]
-# 测量脚本必须先注入 sys.path 才能 import 同级模块，E402 是刻意为之。
+# 脚本先注入 sys.path 才能 import 同级模块，E402 是刻意为之。
+"tests/*.py" = ["E402"]
 "tests/audit/*.py" = ["E402"]
 
 [tool.mypy]

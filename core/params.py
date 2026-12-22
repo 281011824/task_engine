@@ -24,11 +24,13 @@
 校验失败统一抛 :class:`ParamContractError`（``ValueError`` 子类），
 APIServer 会把它映射为 HTTP 400，而不是等到运行期才炸。
 """
+
 from __future__ import annotations
 
 import types
+from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, fields
-from typing import Any, Mapping, Union, get_args, get_origin, get_type_hints
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 
 class ParamContractError(ValueError):

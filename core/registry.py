@@ -8,6 +8,7 @@
 2. 定义 ``ThreadService`` 子类 + 设置 ``name`` 类属性
 3. Done — runner 自动发现、自动注入、自动启动
 """
+
 from __future__ import annotations
 
 import importlib
@@ -16,7 +17,7 @@ import logging
 import pkgutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Type
+from typing import Any
 
 from .base import ThreadService
 
@@ -26,8 +27,9 @@ logger = logging.getLogger(__name__)
 @dataclass
 class ServiceDescriptor:
     """发现到的服务元信息。"""
-    name: str                    # = ThreadService.name 类属性
-    cls: Type[ThreadService]
+
+    name: str  # = ThreadService.name 类属性
+    cls: type[ThreadService]
     module_path: str
 
 
@@ -86,7 +88,7 @@ def discover_services(
 
 
 def build_service_kwargs(
-    cls: Type[ThreadService],
+    cls: type[ThreadService],
     *,
     stop_timeout: float = 10.0,
     max_backoff_seconds: float = 30.0,
@@ -103,7 +105,7 @@ def build_service_kwargs(
     kwargs: dict[str, Any] = {}
     # 严格只传构造器签名显式声明的 + 在 bound 里有值的参数
     # 不在构造器签名里的 bound 项（如 weather_api）不会被传给不需要它的 Service
-    for param_name, param in sig.parameters.items():
+    for param_name in sig.parameters:
         if param_name in ("self", "name"):
             continue
         if param_name in bound:

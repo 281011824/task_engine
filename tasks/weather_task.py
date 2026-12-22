@@ -2,9 +2,11 @@
 
 演示 __init__ 接受注入依赖、run_once 产生异常后指数退避。
 """
+
 from __future__ import annotations
 
 import random
+
 from task_engine import ThreadService
 
 
@@ -13,11 +15,17 @@ class WeatherTask(ThreadService):
 
     name = "weather"
 
-    def __init__(self, *, weather_api=None, city: str = "beijing",
-                 simulate_flake: bool = True, flake_probability: float = 0.3,
-                 **kwargs):
+    def __init__(
+        self,
+        *,
+        weather_api=None,
+        city: str = "beijing",
+        simulate_flake: bool = True,
+        flake_probability: float = 0.3,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
-        self.api = weather_api               # 依赖注入（registry 反射匹配同名参数）
+        self.api = weather_api  # 依赖注入（registry 反射匹配同名参数）
         self.city = city
         self._simulate_flake = simulate_flake
         self._flake_probability = flake_probability

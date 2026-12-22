@@ -1,4 +1,5 @@
 """交易运行时：加载规则、消费 tick、触发下单、异步保存状态。"""
+
 from __future__ import annotations
 
 import logging
@@ -95,7 +96,10 @@ class TradingRuntime:
             self._feed.start()
         log.info(
             "trading runtime started: rules=%d feed=%s dry_run=%s halted=%s",
-            len(self._rules), bool(self._feed), self._executor.dry_run, self._halted,
+            len(self._rules),
+            bool(self._feed),
+            self._executor.dry_run,
+            self._halted,
         )
 
     def stop(self) -> None:

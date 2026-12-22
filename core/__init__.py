@@ -8,10 +8,11 @@
 2. 在 ``tasks/`` 里写自定义任务（继承 ThreadService）
 3. 运行 ``python run.py`` 启动引擎
 """
+
 from .base import ThreadService
 from .history import RunHistoryStore
 from .params import ParamContractError, TaskParams
-from .registry import discover_services, construct_service, ServiceDescriptor
+from .registry import ServiceDescriptor, construct_service, discover_services
 
 __all__ = [
     "ThreadService",

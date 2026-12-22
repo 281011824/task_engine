@@ -12,20 +12,19 @@
 Leader **只写 assignment / desired，不直接操作远端进程**；实例的启停由各自 Agent 完成，
 保证协调面与数据面解耦。所有写操作幂等，重复对账不产生副作用。
 """
+
 from __future__ import annotations
 
 import logging
-import threading
 import time
-from typing import Any
 
+from task_engine.core.coordination._lifecycle import BackgroundService
 from task_engine.core.coordination.models import (
-    CoordEvent,
     OBS_RUNNING,
     TASK_STATUS_ACTIVE,
+    CoordEvent,
 )
 from task_engine.core.coordination.store import DesiredStateStore
-from task_engine.core.coordination._lifecycle import BackgroundService
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +44,9 @@ class LeaderReconciler(BackgroundService):
         max_surge: int = 1,
         **kwargs,
     ) -> None:
-        super().__init__(name=f"coord_leader:{instance_id}", interval=interval, **kwargs)
+        super().__init__(
+            name=f"coord_leader:{instance_id}", interval=interval, **kwargs
+        )
         self._store = store
         self._instance_id = instance_id
         self._lease_ttl_ms = lease_ttl_ms
@@ -68,18 +69,21 @@ class LeaderReconciler(BackgroundService):
 
     def snapshot(self) -> dict:
         snap = super().snapshot()
-        snap.update({
-            "is_leader": self._is_leader,
-            "leader_since": self._leader_since,
-            "reconcile_count": self._reconcile_count,
-            "lease_ttl_ms": self._lease_ttl_ms,
-        })
+        snap.update(
+            {
+                "is_leader": self._is_leader,
+                "leader_since": self._leader_since,
+                "reconcile_count": self._reconcile_count,
+                "lease_ttl_ms": self._lease_ttl_ms,
+            }
+        )
         return snap
 
     # ---------------------------------------------------------------- 事件
     def _on_event(self, event: dict) -> None:
         if event.get("type") in (
-            CoordEvent.DESIRED_CHANGED, CoordEvent.ASSIGN_CHANGED,
+            CoordEvent.DESIRED_CHANGED,
+            CoordEvent.ASSIGN_CHANGED,
             CoordEvent.INSTANCE_CHANGED,
         ):
             self.wake()
@@ -89,7 +93,9 @@ class LeaderReconciler(BackgroundService):
         try:
             if not self._maintain_lease():
                 if self._is_leader:
-                    logger.warning("leader %s lost lease, stepping down", self._instance_id)
+                    logger.warning(
+                        "leader %s lost lease, stepping down", self._instance_id
+                    )
                 self._is_leader = False
                 return
             if not self._is_leader:
@@ -141,7 +147,9 @@ class LeaderReconciler(BackgroundService):
             dead = assigned - alive
             if dead:
                 logger.info(
-                    "leader: reaping dead instances %s from %s", dead, d.task,
+                    "leader: reaping dead instances %s from %s",
+                    dead,
+                    d.task,
                 )
                 try:
                     store.unassign(d.task, list(dead))
@@ -165,7 +173,7 @@ class LeaderReconciler(BackgroundService):
         capacity = {i.instance_id: max(1, i.capacity) for i in instances}
 
         # 当前各实例的负载（分配数）
-        load: dict[str, int] = {iid: 0 for iid in alive_ids}
+        load: dict[str, int] = dict.fromkeys(alive_ids, 0)
         active_desired = [d for d in desired_list if d.status == TASK_STATUS_ACTIVE]
         for d in active_desired:
             try:
@@ -201,17 +209,21 @@ class LeaderReconciler(BackgroundService):
         obs_by_inst = {o.instance_id: o for o in observed}
         # 已在目标版本运行
         running_new = {
-            iid for iid in assigned
+            iid
+            for iid in assigned
             if (o := obs_by_inst.get(iid)) is not None
-            and o.version == desired.version and o.status == OBS_RUNNING
+            and o.version == desired.version
+            and o.status == OBS_RUNNING
         }
         # 真正的"旧版本"：观测到在跑、但版本不同。
         # ⚠ 不能把"已分配但尚未上报"的实例算作旧版本——那只是启动中的 pending，
         #   否则会对新鲜分配触发 surge，再被超额缩容摘掉，形成 assign/unassign 抖动。
         old = {
-            iid for iid in assigned
+            iid
+            for iid in assigned
             if (o := obs_by_inst.get(iid)) is not None
-            and o.status == OBS_RUNNING and o.version != desired.version
+            and o.status == OBS_RUNNING
+            and o.version != desired.version
         }
         # 滚动窗口：确有旧版本在跑且新版本未达标
         rolling = bool(old) and len(running_new) < target
@@ -222,12 +234,19 @@ class LeaderReconciler(BackgroundService):
         if len(assigned) < target:
             need = target - len(assigned)
             candidates = self._pick_candidates(
-                alive_ids, assigned, capacity, load, need,
+                alive_ids,
+                assigned,
+                capacity,
+                load,
+                need,
             )
             if candidates:
                 logger.info(
                     "leader: assign %s -> %s (need %d, have %d)",
-                    task, candidates, need, len(assigned),
+                    task,
+                    candidates,
+                    need,
+                    len(assigned),
                 )
                 store.assign(task, candidates)
                 for c in candidates:
@@ -238,12 +257,20 @@ class LeaderReconciler(BackgroundService):
         # 2) 滚动升级 surge：确有旧版本在跑且新版本就绪不足 → 临时加一个
         if rolling and len(assigned) < target + self._max_surge:
             surge = self._pick_candidates(
-                alive_ids, assigned, capacity, load, 1,
+                alive_ids,
+                assigned,
+                capacity,
+                load,
+                1,
             )
             if surge:
                 logger.info(
                     "leader: rolling surge %s -> %s (old=%s, ready_new=%d/%d)",
-                    task, surge, old, len(running_new), target,
+                    task,
+                    surge,
+                    old,
+                    len(running_new),
+                    target,
                 )
                 store.assign(task, surge)
                 for c in surge:
@@ -255,7 +282,10 @@ class LeaderReconciler(BackgroundService):
         if old and len(running_new) >= target:
             logger.info(
                 "leader: drain old versions %s from %s (ready_new=%d/%d)",
-                old, task, len(running_new), target,
+                old,
+                task,
+                len(running_new),
+                target,
             )
             store.unassign(task, list(old))
             for o in old:
@@ -275,7 +305,10 @@ class LeaderReconciler(BackgroundService):
             if drain:
                 logger.info(
                     "leader: scale down %s, drain %s (have %d, target %d)",
-                    task, drain, len(assigned), target,
+                    task,
+                    drain,
+                    len(assigned),
+                    target,
                 )
                 store.unassign(task, drain)
                 for d in drain:
@@ -295,7 +328,8 @@ class LeaderReconciler(BackgroundService):
     ) -> list[str]:
         """选负载最低、有余量的未分配实例。"""
         free = [
-            iid for iid in alive_ids
+            iid
+            for iid in alive_ids
             if iid not in assigned and load.get(iid, 0) < capacity.get(iid, 1)
         ]
         free.sort(key=lambda i: (load.get(i, 0), i))

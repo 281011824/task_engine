@@ -1,4 +1,5 @@
 """HTTP 端点轮询面板。"""
+
 from __future__ import annotations
 
 import json
@@ -24,7 +25,7 @@ def fetch(path: str, base: str = "http://127.0.0.1:8765") -> dict:
 
 
 def print_section(title: str, payload: dict) -> None:
-    print(f"\n{'='*12} {title} {'='*12}")
+    print(f"\n{'=' * 12} {title} {'=' * 12}")
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
@@ -40,9 +41,11 @@ def main() -> int:
             svc_summary = []
             for name, info in status.get("services", {}).items():
                 flag = "🟢" if info.get("alive") else "🔴"
-                svc_summary.append(f"  {flag} {name:<15} runs={info.get('runs',0):>3} errors={info.get('errors',0)}")
+                svc_summary.append(
+                    f"  {flag} {name:<15} runs={info.get('runs', 0):>3} errors={info.get('errors', 0)}"
+                )
 
-            print("\033[2J\033[H", end="")   # 清屏
+            print("\033[2J\033[H", end="")  # 清屏
             print(f"[Health]   {health}")
             print(f"[Ready]    {ready}")
             print(f"[Services] ({status.get('count', 0)} total)")

@@ -7,6 +7,7 @@
 运行:
   cd /opt/stock_pro && PYTHONPATH=. python -m pytest task_engine/tests/test_pytest_core.py -v
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +21,6 @@ if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 import pytest
-
 from task_engine import ThreadService
 from task_engine.core.job_queue import JobQueueStore
 
@@ -50,12 +50,15 @@ class TestTaskManagerStateMachine:
         assert empty_mgr.get_task(tid)["finished_at"] is not None
 
     # 表驱动: 终态后哪些 mark_* 必须返回 False
-    @pytest.mark.parametrize("terminal,illegal", [
-        # done→done 幂等 True 是有意设计 (no-op), 不放进 illegal 列表
-        ("done",      ["running", "paused", "error", "terminated"]),
-        ("error",     ["running", "paused", "done", "terminated"]),
-        ("terminated",["running", "paused", "done", "error"]),
-    ])
+    @pytest.mark.parametrize(
+        "terminal,illegal",
+        [
+            # done→done 幂等 True 是有意设计 (no-op), 不放进 illegal 列表
+            ("done", ["running", "paused", "error", "terminated"]),
+            ("error", ["running", "paused", "done", "terminated"]),
+            ("terminated", ["running", "paused", "done", "error"]),
+        ],
+    )
     def test_terminal_irreversible(self, empty_mgr, terminal, illegal):
         tid = empty_mgr.register_task("x").task_id
         empty_mgr.mark_running(tid)
@@ -68,7 +71,9 @@ class TestTaskManagerStateMachine:
 
         for illegal_state in illegal:
             fn = f"mark_{illegal_state}"
-            assert getattr(empty_mgr, fn)(tid) is False, f"{terminal}→{illegal_state} 必须 False"
+            assert getattr(empty_mgr, fn)(tid) is False, (
+                f"{terminal}→{illegal_state} 必须 False"
+            )
 
     def test_idempotent_same_state(self, empty_mgr):
         """同状态重复 mark 应该幂等返回 True（no-op）。"""
@@ -97,8 +102,14 @@ class TestTaskManagerStateMachine:
         empty_mgr.mark_terminated(tids[4])
 
         m = empty_mgr.metrics_snapshot()
-        total = (m["tasks_pending"] + m["tasks_running"] + m["tasks_paused"]
-                 + m["tasks_done"] + m["tasks_error"] + m["tasks_terminated"])
+        total = (
+            m["tasks_pending"]
+            + m["tasks_running"]
+            + m["tasks_paused"]
+            + m["tasks_done"]
+            + m["tasks_error"]
+            + m["tasks_terminated"]
+        )
         assert total == m["tasks_total"]
         assert m["tasks_running"] == 2
         assert m["tasks_error"] == 1
@@ -141,15 +152,17 @@ class TestConsumersMock:
 
     def test_nng_dispatch_flow(self):
         """NngConsumerTask: sock.recv → JSON → dispatch CounterTask → last_result 写."""
-        from task_engine.tasks.nng_consumer import NngConsumerTask
         import task_engine.tasks.nng_consumer as nng_mod
+        from task_engine.tasks.nng_consumer import NngConsumerTask
 
         fake_sock = MagicMock()
-        fake_sock.recv.return_value = json.dumps({
-            "class_path": "task_engine.tasks.counter_task.CounterTask",
-            "kwargs": {"counter_name": "nng-pytest"},
-            "request_id": "req-pytest-001",
-        }).encode()
+        fake_sock.recv.return_value = json.dumps(
+            {
+                "class_path": "task_engine.tasks.counter_task.CounterTask",
+                "kwargs": {"counter_name": "nng-pytest"},
+                "request_id": "req-pytest-001",
+            }
+        ).encode()
 
         with patch.object(nng_mod.nng, "Pull0", return_value=fake_sock):
             nc = NngConsumerTask(bind_url="tcp://*:16701")
@@ -162,16 +175,32 @@ class TestConsumersMock:
     def test_redis_xreadgroup_flow(self):
         """RedisConsumerTask: XREADGROUP → batch → XADD result + XACK."""
         from task_engine.tasks.redis_consumer import RedisConsumerTask
+
         fake_redis = MagicMock()
         fake_redis.xreadgroup.return_value = [
-            ("task_engine:run_requests", [("msg-001", {"json": json.dumps({
-                "class_path": "task_engine.tasks.counter_task.CounterTask",
-                "kwargs": {"counter_name": "redis-pytest"},
-                "request_id": "req-redis-pytest",
-            })})])
+            (
+                "task_engine:run_requests",
+                [
+                    (
+                        "msg-001",
+                        {
+                            "json": json.dumps(
+                                {
+                                    "class_path": "task_engine.tasks.counter_task.CounterTask",
+                                    "kwargs": {"counter_name": "redis-pytest"},
+                                    "request_id": "req-redis-pytest",
+                                }
+                            )
+                        },
+                    )
+                ],
+            )
         ]
 
-        with patch("task_engine.tasks.redis_consumer.redis.Redis.from_url", return_value=fake_redis):
+        with patch(
+            "task_engine.tasks.redis_consumer.redis.Redis.from_url",
+            return_value=fake_redis,
+        ):
             rc = RedisConsumerTask(redis_url="redis://localhost:6379/0")
             rc.run_once()
 
@@ -182,10 +211,16 @@ class TestConsumersMock:
     def test_redis_xreadgroup_empty_batch(self):
         """XREADGROUP 返回 [[[]]] 空 batch — 不应 crash (真实 bug 修复验证)."""
         from task_engine.tasks.redis_consumer import RedisConsumerTask
-        fake_redis = MagicMock()
-        fake_redis.xreadgroup.return_value = [("task_engine:run_requests", [])]  # 空 batch
 
-        with patch("task_engine.tasks.redis_consumer.redis.Redis.from_url", return_value=fake_redis):
+        fake_redis = MagicMock()
+        fake_redis.xreadgroup.return_value = [
+            ("task_engine:run_requests", [])
+        ]  # 空 batch
+
+        with patch(
+            "task_engine.tasks.redis_consumer.redis.Redis.from_url",
+            return_value=fake_redis,
+        ):
             rc = RedisConsumerTask(redis_url="redis://localhost:6379/0")
             # 不应 IndexError
             rc.run_once()
@@ -193,17 +228,21 @@ class TestConsumersMock:
     def test_redis_bad_payload_ack(self):
         """坏 payload → XACK 掉不 crash."""
         from task_engine.tasks.redis_consumer import RedisConsumerTask
+
         fake_redis = MagicMock()
         fake_redis.xreadgroup.return_value = [
             ("task_engine:run_requests", [("msg-bad", {"json": "not-json"})])
         ]
 
-        with patch("task_engine.tasks.redis_consumer.redis.Redis.from_url", return_value=fake_redis):
+        with patch(
+            "task_engine.tasks.redis_consumer.redis.Redis.from_url",
+            return_value=fake_redis,
+        ):
             rc = RedisConsumerTask(redis_url="redis://localhost:6379/0")
             rc.run_once()
 
         fake_redis.xack.assert_called_once()  # 坏消息被 ack
-        fake_redis.xadd.assert_not_called()   # 没写 result
+        fake_redis.xadd.assert_not_called()  # 没写 result
 
 
 # ================================================================== 4. HealthServer / APIServer 观测端点 (临时端口)
@@ -213,6 +252,7 @@ class TestObservability:
 
     def test_health_ready(self, health_server):
         import urllib.request
+
         url = f"http://127.0.0.1:{health_server._actual_port}/ready"
         try:
             resp = urllib.request.urlopen(url, timeout=3)
@@ -229,6 +269,7 @@ class TestObservability:
 
     def test_health_metrics_format(self, health_server):
         import urllib.request
+
         url = f"http://127.0.0.1:{health_server._actual_port}/metrics"
         resp = urllib.request.urlopen(url, timeout=3)
         body = resp.read().decode()
@@ -245,12 +286,15 @@ class TestObservability:
 # ================================================================== 5. Transport RunRequest/RunResult schema
 # ==================================================================
 class TestTransportSchema:
-    @pytest.mark.parametrize("class_path", [
-        "task_engine.tasks.counter_task.CounterTask",
-        "nonexistent.pkg.Class",  # 不存在 → ClassNotFound
-    ])
+    @pytest.mark.parametrize(
+        "class_path",
+        [
+            "task_engine.tasks.counter_task.CounterTask",
+            "nonexistent.pkg.Class",  # 不存在 → ClassNotFound
+        ],
+    )
     def test_dispatch(self, class_path):
-        from task_engine.core.transport import dispatch, RunRequest, RunResult
+        from task_engine.core.transport import RunRequest, RunResult, dispatch
 
         req = RunRequest(class_path=class_path, request_id="r-pytest")
         result = dispatch(req)
@@ -264,6 +308,7 @@ class TestTransportSchema:
 
     def test_run_request_from_dict(self):
         from task_engine.core.transport import RunRequest
+
         d = {"class_path": "x.y.Z", "kwargs": {"a": 1}, "request_id": "abc"}
         req = RunRequest.from_dict(d)
         assert req.class_path == "x.y.Z"
@@ -287,7 +332,9 @@ class TestJobQueuePriorityAndRecovery:
 
             second = store.claim("worker-a", 60)
             assert second is not None and second["id"] == low
-            assert store.fail(low, second["lease_token"], "RuntimeError", "boom") == "dead"
+            assert (
+                store.fail(low, second["lease_token"], "RuntimeError", "boom") == "dead"
+            )
             dead = store.get(low)
             assert dead["status"] == "error"  # dead 在 API 视图中映射为 error
             assert dead["error"]["type"] == "RuntimeError"
@@ -331,7 +378,10 @@ class TestJobQueuePriorityAndRecovery:
                 store.succeed(job["id"], job["lease_token"], {"ok": True})
 
             assert [job["level"] for job in claimed] == [
-                "emg", "high", "normal", "low",
+                "emg",
+                "high",
+                "normal",
+                "low",
             ]
             assert [job["priority"] for job in claimed] == [30, 20, 0, 10]
 

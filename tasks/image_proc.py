@@ -3,12 +3,14 @@
 演示「自定义业务代码（image_proc）+ 引擎任务壳（本文件）」的分层方式：
 业务逻辑不依赖 task_engine，任务壳只负责参数契约、周期调度与结果上报。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 
 from image_proc import ensure_sample_image, run_pipeline
+
 from task_engine import TaskParams, ThreadService
 
 

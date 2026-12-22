@@ -38,6 +38,7 @@ PUSH/PULL 无持久化：引擎崩溃时在途消息会丢失；需要可靠投�
 
 退出码: 0=全部符合预期；1=超时/状态不符；2=依赖缺失或连接失败。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -65,14 +66,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="引擎所在主机")
     parser.add_argument("--pull-port", type=int, default=16400, help="任务入口端口")
     parser.add_argument("--pub-port", type=int, default=16401, help="结果广播端口")
-    parser.add_argument("--class", dest="class_path", default=DEFAULT_CLASS,
-                        help=f"任务类路径（默认 {DEFAULT_CLASS}）")
-    parser.add_argument("--kwargs", type=_parse_kwargs, default={"say_hello": "nng-smoke"},
-                        help='构造参数 JSON，如 \'{"say_hello":"hi"}\'')
+    parser.add_argument(
+        "--class",
+        dest="class_path",
+        default=DEFAULT_CLASS,
+        help=f"任务类路径（默认 {DEFAULT_CLASS}）",
+    )
+    parser.add_argument(
+        "--kwargs",
+        type=_parse_kwargs,
+        default={"say_hello": "nng-smoke"},
+        help='构造参数 JSON，如 \'{"say_hello":"hi"}\'',
+    )
     parser.add_argument("--count", type=int, default=3, help="提交任务数（默认 3）")
     parser.add_argument("--timeout", type=float, default=30.0, help="等待结果总秒数")
-    parser.add_argument("--warmup", type=float, default=0.5,
-                        help="PUB/SUB 订阅预热秒数（默认 0.5，跨机可调大）")
+    parser.add_argument(
+        "--warmup",
+        type=float,
+        default=0.5,
+        help="PUB/SUB 订阅预热秒数（默认 0.5，跨机可调大）",
+    )
     parser.add_argument("--expect-status", choices=("done", "error"), default="done")
     args = parser.parse_args(argv)
 
@@ -111,13 +124,17 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 push.send(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
             except timeout_exc as exc:
-                print(f"❌ 发送失败（{pull_url} 无消费者）: {type(exc).__name__}: {exc}",
-                      file=sys.stderr)
+                print(
+                    f"❌ 发送失败（{pull_url} 无消费者）: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 return 2
             pending[request_id] = time.perf_counter()
 
-        print(f"→ 已提交 {args.count} 个任务到 {pull_url} "
-              f"(class={args.class_path}, 期望={args.expect_status})")
+        print(
+            f"→ 已提交 {args.count} 个任务到 {pull_url} "
+            f"(class={args.class_path}, 期望={args.expect_status})"
+        )
 
         results: dict[str, dict[str, Any]] = {}
         bad_payloads = 0
@@ -133,8 +150,10 @@ def main(argv: list[str] | None = None) -> int:
                 record = json.loads(raw.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 bad_payloads += 1
-                print(f"⚠️  收到非法结果帧，已跳过: {type(exc).__name__}: {exc}",
-                      file=sys.stderr)
+                print(
+                    f"⚠️  收到非法结果帧，已跳过: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 continue
             request_id = record.get("request_id", "")
             if request_id in pending and request_id not in results:
@@ -153,12 +172,16 @@ def main(argv: list[str] | None = None) -> int:
                 failures += 1
             mark = "✅" if status == args.expect_status else "❌"
             result_text = record.get("result") or record.get("error") or ""
-            print(f"{mark} {request_id} status={status} "
-                  f"latency={record['_latency_ms']:.1f}ms result={result_text}")
+            print(
+                f"{mark} {request_id} status={status} "
+                f"latency={record['_latency_ms']:.1f}ms result={result_text}"
+            )
 
         ok = failures == 0
-        print(f"\n{'✅ PASS' if ok else '❌ FAIL'}  "
-              f"{len(results)}/{len(pending)} 收到结果, {failures} 个不符合预期")
+        print(
+            f"\n{'✅ PASS' if ok else '❌ FAIL'}  "
+            f"{len(results)}/{len(pending)} 收到结果, {failures} 个不符合预期"
+        )
         return 0 if ok else 1
     finally:
         push.close()

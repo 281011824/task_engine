@@ -4,6 +4,7 @@
   cd task_engine/ && python run.py                   ← cwd=task_engine/ 脚本模式
   cd .. && python -m task_engine.run                ← 包模式
 """
+
 from __future__ import annotations
 
 import argparse
@@ -27,13 +28,13 @@ if str(_PKG_ROOT) not in sys.path:
 
 from task_engine import HealthServer, construct_service, discover_services  # noqa: E402
 from task_engine.core.api_server import APIServer  # noqa: E402
-from task_engine.core.hot_registry import HotTaskRegistry  # noqa: E402
-from task_engine.core.process_service import ProcessService  # noqa: E402
 from task_engine.core.coordination import (  # noqa: E402
     InstanceAgent,
     LeaderReconciler,
     make_store,
 )
+from task_engine.core.hot_registry import HotTaskRegistry  # noqa: E402
+from task_engine.core.process_service import ProcessService  # noqa: E402
 from task_engine.core.registry import ServiceDescriptor, build_service_kwargs  # noqa: E402
 from task_engine.tasks.registry_task import TaskRegistryTask  # noqa: E402
 
@@ -155,11 +156,17 @@ def run_engine(
     if coordination_mode:
         # 协调模式：期望状态是唯一真源，--only/--isolation/--auto-start-new 不作用于本地启动
         if only:
-            log.warning("coordination mode: --only ignored (desired state drives placement)")
+            log.warning(
+                "coordination mode: --only ignored (desired state drives placement)"
+            )
         if isolation_all:
-            log.warning("coordination mode: --isolation ignored (per-desired isolation flag)")
+            log.warning(
+                "coordination mode: --isolation ignored (per-desired isolation flag)"
+            )
         if auto_start_new:
-            log.warning("coordination mode: --auto-start-new ignored (Agent drives local tasks)")
+            log.warning(
+                "coordination mode: --auto-start-new ignored (Agent drives local tasks)"
+            )
         auto_start_new = False
 
     # 🆕 Phase 1：Worker 子进程模式（与协调模式/每任务进程隔离互斥）
@@ -173,13 +180,16 @@ def run_engine(
 
     # 🆕 启动前：检查并清理占用 http_port / api_port 的旧进程（daemon 模式自动执行，前台只报警告）
     import subprocess as _sp
+
     def _kill_port(port: int, desc: str) -> bool:
         """杀掉占用指定 TCP 端口的进程。返回 True=成功释放 / 已空闲。"""
         if port <= 0:
             return True
         pids: list[int] = []
         try:
-            r = _sp.run(["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=5)
+            r = _sp.run(
+                ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=5
+            )
             if r.returncode == 0:
                 pids = [int(p) for p in r.stdout.strip().split() if p.isdigit()]
         except (_sp.TimeoutExpired, FileNotFoundError):
@@ -200,7 +210,9 @@ def run_engine(
             except _sp.TimeoutExpired:
                 return False  # fuser 超时可能意味着端口已释放
             # 重查
-            r = _sp.run(["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=2)
+            r = _sp.run(
+                ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=2
+            )
             if r.returncode != 0 or not r.stdout.strip():
                 break
         else:
@@ -214,7 +226,9 @@ def run_engine(
             time.sleep(1)
         # 最终验证
         try:
-            r = _sp.run(["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=3)
+            r = _sp.run(
+                ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=3
+            )
             if r.returncode == 0 and r.stdout.strip():
                 log.error("端口 %d 仍被占用：%s", port, r.stdout.strip())
                 return False
@@ -243,9 +257,15 @@ def run_engine(
             if p <= 0:
                 continue
             try:
-                r = _sp.run(["fuser", f"{p}/tcp"], capture_output=True, text=True, timeout=3)
+                r = _sp.run(
+                    ["fuser", f"{p}/tcp"], capture_output=True, text=True, timeout=3
+                )
                 if r.returncode == 0 and r.stdout.strip():
-                    log.warning("端口 %d 已被占用（进程 %s），bind 可能会失败", p, r.stdout.strip())
+                    log.warning(
+                        "端口 %d 已被占用（进程 %s），bind 可能会失败",
+                        p,
+                        r.stdout.strip(),
+                    )
             except (_sp.TimeoutExpired, FileNotFoundError):
                 pass
 
@@ -254,7 +274,7 @@ def run_engine(
         if os.fork() != 0:
             # 父进程 → 立即退出（shell 收回提示符）
             sys.exit(0)
-        os.setsid()      # 新会话，脱离终端控制
+        os.setsid()  # 新会话，脱离终端控制
         os.umask(0o027)  # 日志/数据库文件默认 640，避免 world-writable
         if os.fork() != 0:
             sys.exit(0)  # 二次 fork → 真正的守护进程（不再是 session leader）
@@ -265,9 +285,14 @@ def run_engine(
             Path("task_io_logs") / f"task_engine_{http_port}.log"
         )
         # 先挂文件日志：路径不可写时能在终端看到错误，而不是静默失败
-        log_path = str(_configure_file_logging(
-            log_path, log_max_bytes, log_backups, replace_handlers=True,
-        ))
+        log_path = str(
+            _configure_file_logging(
+                log_path,
+                log_max_bytes,
+                log_backups,
+                replace_handlers=True,
+            )
+        )
         _install_excepthooks()
 
         devnull_fd = os.open(os.devnull, os.O_RDWR)
@@ -279,7 +304,10 @@ def run_engine(
     elif log_file:
         # 前台运行也可选文件日志，同时保留控制台输出
         _configure_file_logging(
-            log_file, log_max_bytes, log_backups, replace_handlers=False,
+            log_file,
+            log_max_bytes,
+            log_backups,
+            replace_handlers=False,
         )
 
     # ① 自动发现
@@ -288,7 +316,9 @@ def run_engine(
         log.error("No services found under %s/.", tasks_package)
         return 1
 
-    log.info("Discovered %d services: %s", len(descriptors), [d.name for d in descriptors])
+    log.info(
+        "Discovered %d services: %s", len(descriptors), [d.name for d in descriptors]
+    )
 
     # ② 过滤
     selected = descriptors
@@ -358,7 +388,9 @@ def run_engine(
                 name="redis_consumer",
             )
             if not consumer.ready:
-                log.error("Redis transport consumer failed to connect: %s", redis_stream_url)
+                log.error(
+                    "Redis transport consumer failed to connect: %s", redis_stream_url
+                )
                 return 1
             services.append(consumer)
             log.info(
@@ -369,8 +401,10 @@ def run_engine(
             )
 
         if nng_bind_url:
-            if (importlib.util.find_spec("pynng") is None
-                    and importlib.util.find_spec("nng") is None):
+            if (
+                importlib.util.find_spec("pynng") is None
+                and importlib.util.find_spec("nng") is None
+            ):
                 log.error("--nng-bind requires 'pip install pynng'")
                 return 1
             from task_engine.tasks.nng_consumer import NngConsumerTask
@@ -388,7 +422,8 @@ def run_engine(
             services.append(nng_consumer)
             log.info(
                 "Remote transport ON: NNG %s bind=%s result_pub=%s",
-                nng_socket_type, nng_bind_url,
+                nng_socket_type,
+                nng_bind_url,
                 nng_result_pub_url or "off (结果不会回传)",
             )
 
@@ -413,7 +448,9 @@ def run_engine(
             active_extensions.append(extension)
             log.info("extension started: %s", extension.status())
         except Exception:
-            log.exception("extension %s failed to start", getattr(extension, "name", extension))
+            log.exception(
+                "extension %s failed to start", getattr(extension, "name", extension)
+            )
 
     stop_flag = {"v": False}
     services_lock = threading.RLock()
@@ -428,7 +465,9 @@ def run_engine(
         initial = registry.refresh()
         log.info(
             "Hot registry ready: roots=%s active=%d (generation=%d)",
-            registry.roots, len(registry.active_records()), initial["generation"],
+            registry.roots,
+            len(registry.active_records()),
+            initial["generation"],
         )
 
         def _on_hot_change(diff: dict) -> None:
@@ -460,11 +499,18 @@ def run_engine(
                             extra_deps=deps,
                         )
                     if worker is None and not svc.start():
-                        log.error("Hot registry: auto-start %s failed to become ready", rec.name)
+                        log.error(
+                            "Hot registry: auto-start %s failed to become ready",
+                            rec.name,
+                        )
                         continue
                     with services_lock:
                         services.append(svc)
-                    log.info("Hot registry: auto-started new task %s (v%s)", rec.name, rec.version)
+                    log.info(
+                        "Hot registry: auto-started new task %s (v%s)",
+                        rec.name,
+                        rec.version,
+                    )
                 except Exception:
                     log.exception("Hot registry: auto-start %s failed", rec.name)
 
@@ -481,9 +527,13 @@ def run_engine(
                     external_added.append(item)
             if external_added:
                 _on_hot_change({"added": external_added})
-        services.append(TaskRegistryTask(
-            registry=registry, interval=scan_interval, name="task_registry",
-        ))
+        services.append(
+            TaskRegistryTask(
+                registry=registry,
+                interval=scan_interval,
+                name="task_registry",
+            )
+        )
 
     # ⑤b 🆕 多实例协调：store + agent + leader（期望状态驱动，替代本地预启动）
     coord_store = None
@@ -495,7 +545,11 @@ def run_engine(
         backend = "redis" if redis_url else "memory"
         log.info(
             "Coordination ON: instance_id=%s zone=%s capacity=%d backend=%s prefix=%s",
-            inst_id, zone, capacity, backend, key_prefix,
+            inst_id,
+            zone,
+            capacity,
+            backend,
+            key_prefix,
         )
         if backend == "memory":
             log.warning(
@@ -503,13 +557,17 @@ def run_engine(
                 "pass --redis-url for true multi-instance",
             )
         coord_agent = InstanceAgent(
-            store=coord_store, instance_id=inst_id,
-            services=services, services_lock=services_lock,
-            registry=registry, zone=zone, capacity=capacity,
+            store=coord_store,
+            instance_id=inst_id,
+            services=services,
+            services_lock=services_lock,
+            registry=registry,
+            zone=zone,
+            capacity=capacity,
         )
         coord_leader = LeaderReconciler(store=coord_store, instance_id=inst_id)
         with services_lock:
-            services.append(coord_leader)   # 先 leader（停机时先停协调面）
+            services.append(coord_leader)  # 先 leader（停机时先停协调面）
             services.append(coord_agent)
 
     # ⑥ 启动 HealthServer（监控端点）
@@ -530,18 +588,24 @@ def run_engine(
             job_path = Path(job_db).expanduser().resolve()
             job_store = JobQueueStore(job_path)
             log.info("Durable job queue: %s", job_path)
-        api_kwargs = dict(
-            services=services, host=http_host, port=api_port,
-            auth_token=auth_token, registry=registry, worker=worker,
-            job_store=job_store,
-            job_concurrency=job_concurrency,
-            job_lease_seconds=job_lease_seconds,
-            job_max_attempts=job_max_attempts,
-            extension_routes=extension_routes,
-        )
+        api_kwargs = {
+            "services": services,
+            "host": http_host,
+            "port": api_port,
+            "auth_token": auth_token,
+            "registry": registry,
+            "worker": worker,
+            "job_store": job_store,
+            "job_concurrency": job_concurrency,
+            "job_lease_seconds": job_lease_seconds,
+            "job_max_attempts": job_max_attempts,
+            "extension_routes": extension_routes,
+        }
         if coordination_mode:
             api_kwargs.update(
-                store=coord_store, instance_id=inst_id, agent=coord_agent,
+                store=coord_store,
+                instance_id=inst_id,
+                agent=coord_agent,
             )
         api = APIServer(**api_kwargs)
         api.start()
@@ -554,8 +618,11 @@ def run_engine(
     for svc in services:
         svc.start()
 
-    log.info("All services running. Health: http://%s:%d/status",
-             http_host, health._actual_port)
+    log.info(
+        "All services running. Health: http://%s:%d/status",
+        http_host,
+        health._actual_port,
+    )
     if api is not None:
         log.info("Control API: http://%s:%d/api/v1", http_host, api_port)
     log.info("Press Ctrl+C to stop gracefully.")
@@ -602,7 +669,9 @@ def run_engine(
         try:
             extension.stop()
         except Exception:
-            log.exception("stop extension %s failed", getattr(extension, "name", extension))
+            log.exception(
+                "stop extension %s failed", getattr(extension, "name", extension)
+            )
     # 协调模式：先停 Leader（停止分配写入），再停 Agent（回收本地任务 + 释放锁）
     if coord_leader is not None:
         try:
@@ -642,7 +711,9 @@ def run_engine(
 
     # ⑪ 打印最终状态
     final_status = health.status()
-    log.info("Final status:\n%s", json.dumps(final_status, indent=2, ensure_ascii=False))
+    log.info(
+        "Final status:\n%s", json.dumps(final_status, indent=2, ensure_ascii=False)
+    )
     return 0
 
 
@@ -673,85 +744,192 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", help="逗号分隔，只启动指定服务")
     parser.add_argument("--once", action="store_true", help="跑一轮后退出")
     parser.add_argument("--list-services", action="store_true", help="只打印发现的服务")
-    parser.add_argument("--watch-dir", action="append", default=[],
-                        help="额外热加载目录（可重复；放入 .py 即自动注册）")
-    parser.add_argument("--scan-interval", type=float, default=2.0,
-                        help="热发现扫描周期（秒，默认 2）")
-    parser.add_argument("--no-hot-registry", action="store_true",
-                        help="关闭运行期热发现")
-    parser.add_argument("--auto-start-new", action="store_true",
-                        help="发现新任务后自动实例化并启动（默认仅注册）")
-    parser.add_argument("--isolation", action="store_true",
-                        help="所有任务在独立子进程中运行（崩溃隔离）")
-    parser.add_argument("--worker-process", action="store_true",
-                        help="Phase 1/2：Manager 进程 + Worker 子进程托管任务")
-    parser.add_argument("--worker-max", type=int, default=4,
-                        help="Worker 上限（默认 4，且不超过 CPU 核数）")
-    parser.add_argument("--worker-scale-up-cpu", type=float, default=75.0,
-                        help="扩容 CPU 阈值（百分比，默认 75）")
-    parser.add_argument("--worker-scale-down-cpu", type=float, default=35.0,
-                        help="缩容 CPU 阈值（百分比，默认 35）")
-    parser.add_argument("--worker-scale-up-windows", type=int, default=3,
-                        help="连续多少个采样窗口超阈值才扩容（默认 3）")
-    parser.add_argument("--worker-scale-up-tasks", type=int, default=0,
-                        help="任务数达到该值且 CPU 超过缩容阈值时扩容；0=关闭")
-    parser.add_argument("--worker-sample-interval", type=float, default=5.0,
-                        help="负载采样间隔秒（默认 5）")
-    parser.add_argument("--worker-scale-cooldown", type=float, default=60.0,
-                        help="两次扩缩之间的冷却秒（默认 60）")
-    parser.add_argument("--worker-scale-down-idle", type=float, default=600.0,
-                        help="低负载持续多少秒后缩容（默认 600）")
-    parser.add_argument("--job-db", default="task_io_logs/jobs.db",
-                        help="一次性任务持久队列 SQLite 路径（默认 task_io_logs/jobs.db；传 off 关闭）")
-    parser.add_argument("--job-concurrency", type=int, default=8,
-                        help="一次性任务并发执行数（默认 8，I/O 型可继续调高）")
-    parser.add_argument("--job-lease", type=float, default=300.0,
-                        help="任务租约秒数（默认 300）")
-    parser.add_argument("--job-max-attempts", type=int, default=3,
-                        help="任务最大尝试次数（默认 3，超过进入死信）")
+    parser.add_argument(
+        "--watch-dir",
+        action="append",
+        default=[],
+        help="额外热加载目录（可重复；放入 .py 即自动注册）",
+    )
+    parser.add_argument(
+        "--scan-interval", type=float, default=2.0, help="热发现扫描周期（秒，默认 2）"
+    )
+    parser.add_argument(
+        "--no-hot-registry", action="store_true", help="关闭运行期热发现"
+    )
+    parser.add_argument(
+        "--auto-start-new",
+        action="store_true",
+        help="发现新任务后自动实例化并启动（默认仅注册）",
+    )
+    parser.add_argument(
+        "--isolation",
+        action="store_true",
+        help="所有任务在独立子进程中运行（崩溃隔离）",
+    )
+    parser.add_argument(
+        "--worker-process",
+        action="store_true",
+        help="Phase 1/2：Manager 进程 + Worker 子进程托管任务",
+    )
+    parser.add_argument(
+        "--worker-max",
+        type=int,
+        default=4,
+        help="Worker 上限（默认 4，且不超过 CPU 核数）",
+    )
+    parser.add_argument(
+        "--worker-scale-up-cpu",
+        type=float,
+        default=75.0,
+        help="扩容 CPU 阈值（百分比，默认 75）",
+    )
+    parser.add_argument(
+        "--worker-scale-down-cpu",
+        type=float,
+        default=35.0,
+        help="缩容 CPU 阈值（百分比，默认 35）",
+    )
+    parser.add_argument(
+        "--worker-scale-up-windows",
+        type=int,
+        default=3,
+        help="连续多少个采样窗口超阈值才扩容（默认 3）",
+    )
+    parser.add_argument(
+        "--worker-scale-up-tasks",
+        type=int,
+        default=0,
+        help="任务数达到该值且 CPU 超过缩容阈值时扩容；0=关闭",
+    )
+    parser.add_argument(
+        "--worker-sample-interval",
+        type=float,
+        default=5.0,
+        help="负载采样间隔秒（默认 5）",
+    )
+    parser.add_argument(
+        "--worker-scale-cooldown",
+        type=float,
+        default=60.0,
+        help="两次扩缩之间的冷却秒（默认 60）",
+    )
+    parser.add_argument(
+        "--worker-scale-down-idle",
+        type=float,
+        default=600.0,
+        help="低负载持续多少秒后缩容（默认 600）",
+    )
+    parser.add_argument(
+        "--job-db",
+        default="task_io_logs/jobs.db",
+        help="一次性任务持久队列 SQLite 路径（默认 task_io_logs/jobs.db；传 off 关闭）",
+    )
+    parser.add_argument(
+        "--job-concurrency",
+        type=int,
+        default=8,
+        help="一次性任务并发执行数（默认 8，I/O 型可继续调高）",
+    )
+    parser.add_argument(
+        "--job-lease", type=float, default=300.0, help="任务租约秒数（默认 300）"
+    )
+    parser.add_argument(
+        "--job-max-attempts",
+        type=int,
+        default=3,
+        help="任务最大尝试次数（默认 3，超过进入死信）",
+    )
     # 🆕 业务扩展：可重复；spec 为 module[:Class]
-    parser.add_argument("--extension", action="append", default=[],
-                        help="加载业务扩展模块，如 --extension mypkg.business（可重复）")
-    parser.add_argument("--api-port", type=int, default=0,
-                        help="控制 API 端口（0=关闭）")
-    parser.add_argument("--auth-token", default="",
-                        help="控制 API 鉴权 token（非回环地址时必须设置）")
+    parser.add_argument(
+        "--extension",
+        action="append",
+        default=[],
+        help="加载业务扩展模块，如 --extension mypkg.business（可重复）",
+    )
+    parser.add_argument(
+        "--api-port", type=int, default=0, help="控制 API 端口（0=关闭）"
+    )
+    parser.add_argument(
+        "--auth-token", default="", help="控制 API 鉴权 token（非回环地址时必须设置）"
+    )
     # 🆕 多实例协调
-    parser.add_argument("--coordination", action="store_true",
-                        help="启用多实例协调（期望状态驱动，需配合 --redis-url）")
-    parser.add_argument("--redis-url", default=None,
-                        help="协调存储 Redis URL（缺省用内存存储，仅单进程可用）")
+    parser.add_argument(
+        "--coordination",
+        action="store_true",
+        help="启用多实例协调（期望状态驱动，需配合 --redis-url）",
+    )
+    parser.add_argument(
+        "--redis-url",
+        default=None,
+        help="协调存储 Redis URL（缺省用内存存储，仅单进程可用）",
+    )
     # 🆕 远程 Transport Consumer（任务入口；与上面的协调 --redis-url 独立）
-    parser.add_argument("--redis-stream-url", default=None,
-                        help="启用 Redis Stream 任务入口（独立于协调 --redis-url）")
-    parser.add_argument("--redis-stream", default=None,
-                        help="任务 Stream 名（默认 task_engine:run_requests）")
-    parser.add_argument("--redis-group", default=None,
-                        help="Consumer Group（默认 task-engine-grp）")
-    parser.add_argument("--redis-result-stream", default=None,
-                        help="结果 Stream 名（默认 task_engine:results）")
-    parser.add_argument("--nng-bind", default=None,
-                        help="启用 NNG 任务入口，如 tcp://*:16400（PULL/SUB bind）")
-    parser.add_argument("--nng-result-pub", default=None,
-                        help="NNG 结果 PUB bind，如 tcp://*:16401；不填则不回传结果")
-    parser.add_argument("--nng-socket-type", choices=("pull", "sub"), default="pull",
-                        help="NNG 入口 socket 类型（默认 pull）")
-    parser.add_argument("--instance-id", default=None,
-                        help="实例 ID（缺省 主机名-pid）")
+    parser.add_argument(
+        "--redis-stream-url",
+        default=None,
+        help="启用 Redis Stream 任务入口（独立于协调 --redis-url）",
+    )
+    parser.add_argument(
+        "--redis-stream",
+        default=None,
+        help="任务 Stream 名（默认 task_engine:run_requests）",
+    )
+    parser.add_argument(
+        "--redis-group", default=None, help="Consumer Group（默认 task-engine-grp）"
+    )
+    parser.add_argument(
+        "--redis-result-stream",
+        default=None,
+        help="结果 Stream 名（默认 task_engine:results）",
+    )
+    parser.add_argument(
+        "--nng-bind",
+        default=None,
+        help="启用 NNG 任务入口，如 tcp://*:16400（PULL/SUB bind）",
+    )
+    parser.add_argument(
+        "--nng-result-pub",
+        default=None,
+        help="NNG 结果 PUB bind，如 tcp://*:16401；不填则不回传结果",
+    )
+    parser.add_argument(
+        "--nng-socket-type",
+        choices=("pull", "sub"),
+        default="pull",
+        help="NNG 入口 socket 类型（默认 pull）",
+    )
+    parser.add_argument(
+        "--instance-id", default=None, help="实例 ID（缺省 主机名-pid）"
+    )
     parser.add_argument("--zone", default="default", help="可用区标识（调度亲和用）")
     parser.add_argument("--capacity", type=int, default=10, help="本机任务容量上限")
-    parser.add_argument("--key-prefix", default="te",
-                        help="Redis 键前缀（多环境 / 多集群隔离）")
-    parser.add_argument("--daemon", action="store_true",
-                        help="后台模式（fork + detach；日志默认 task_io_logs/task_engine_<port>.log）")
-    parser.add_argument("--log-file", default="",
-                        help="日志文件路径（daemon 默认 task_io_logs/task_engine_<port>.log）")
-    parser.add_argument("--log-max-bytes", type=int, default=10 * 1024 * 1024,
-                        help="单个日志文件大小上限，默认 10MB；0 表示不轮转")
-    parser.add_argument("--log-backups", type=int, default=5,
-                        help="日志轮转保留份数，默认 5")
-    parser.add_argument("--history-db", default="task_io_logs/run_history.db",
-                        help="运行历史 SQLite 路径（默认 task_io_logs/run_history.db；传 off 关闭）")
+    parser.add_argument(
+        "--key-prefix", default="te", help="Redis 键前缀（多环境 / 多集群隔离）"
+    )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="后台模式（fork + detach；日志默认 task_io_logs/task_engine_<port>.log）",
+    )
+    parser.add_argument(
+        "--log-file",
+        default="",
+        help="日志文件路径（daemon 默认 task_io_logs/task_engine_<port>.log）",
+    )
+    parser.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=10 * 1024 * 1024,
+        help="单个日志文件大小上限，默认 10MB；0 表示不轮转",
+    )
+    parser.add_argument(
+        "--log-backups", type=int, default=5, help="日志轮转保留份数，默认 5"
+    )
+    parser.add_argument(
+        "--history-db",
+        default="task_io_logs/run_history.db",
+        help="运行历史 SQLite 路径（默认 task_io_logs/run_history.db；传 off 关闭）",
+    )
     for extension in extensions:
         extension.register_cli(parser)
     args = parser.parse_args(argv)
@@ -767,7 +945,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list_services:
         for d in discover_services(args.tasks_package):
-            print(json.dumps({"name": d.name, "module": d.module_path}, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {"name": d.name, "module": d.module_path}, ensure_ascii=False
+                )
+            )
         return 0
 
     return run_engine(

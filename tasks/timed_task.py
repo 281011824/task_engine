@@ -6,19 +6,21 @@
 
 零外部依赖（只用 datetime）。
 """
+
 from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta
+
 from task_engine import ThreadService
 
 
 # cron-like 触发频率枚举
 class Schedule:
-    EVERY_MINUTE = "every_minute"       # 整分钟 :00
+    EVERY_MINUTE = "every_minute"  # 整分钟 :00
     EVERY_5_MINUTES = "every_5_minutes"  # :00, :05, :10, ...
-    HOURLY = "hourly"                   # 整点 HH:00:00
-    DAILY = "daily"                     # 每天 00:00:00
+    HOURLY = "hourly"  # 整点 HH:00:00
+    DAILY = "daily"  # 每天 00:00:00
 
 
 class TimedTask(ThreadService):
@@ -43,18 +45,18 @@ class TimedTask(ThreadService):
         *,
         # ---- cron-like 参数 ----
         schedule: str = Schedule.EVERY_MINUTE,
-        custom_hour: int = 0,          # daily 时指定小时
-        minute_offset: int = 0,        # hourly 时指定分钟偏移
+        custom_hour: int = 0,  # daily 时指定小时
+        minute_offset: int = 0,  # hourly 时指定分钟偏移
         min_trigger_gap: float = 5.0,  # 防重复触发阈值（秒）
         # ---- 固定间隔参数 ----
-        interval: float | None = None, # 不为 None 时 → 固定间隔模式
+        interval: float | None = None,  # 不为 None 时 → 固定间隔模式
         # ---- 通用 ----
-        label: str = "timed",          # 标识，last_result / 日志里用
+        label: str = "timed",  # 标识，last_result / 日志里用
         **kwargs,
     ):
         super().__init__(**kwargs)
 
-        self._interval = interval              # None → cron-like, 有值 → 固定间隔
+        self._interval = interval  # None → cron-like, 有值 → 固定间隔
         self._schedule = schedule
         self._custom_hour = custom_hour
         self._minute_offset = minute_offset
@@ -81,9 +83,13 @@ class TimedTask(ThreadService):
             if bucket >= 60:
                 next_t += timedelta(hours=1)
         elif self._schedule == Schedule.HOURLY:
-            next_t = now.replace(minute=self._minute_offset, second=0) + timedelta(hours=1)
+            next_t = now.replace(minute=self._minute_offset, second=0) + timedelta(
+                hours=1
+            )
         elif self._schedule == Schedule.DAILY:
-            next_t = now.replace(hour=self._custom_hour, minute=0, second=0) + timedelta(days=1)
+            next_t = now.replace(
+                hour=self._custom_hour, minute=0, second=0
+            ) + timedelta(days=1)
         else:
             next_t = now.replace(second=0) + timedelta(minutes=1)
 
@@ -110,7 +116,9 @@ class TimedTask(ThreadService):
         if self._interval is None and self._last_trigger_ts is not None:
             elapsed = now_ts - self._last_trigger_ts
             if elapsed < self._min_trigger_gap:
-                self.logger.debug("timed[%s]: skip (last_trigger=%.0fs ago)", self._label, elapsed)
+                self.logger.debug(
+                    "timed[%s]: skip (last_trigger=%.0fs ago)", self._label, elapsed
+                )
                 return
 
         # 真正触发
@@ -128,7 +136,9 @@ class TimedTask(ThreadService):
             }
             self.logger.info(
                 "timed[%s]: triggered (interval=%.1fs, count=%d)",
-                self._label, self._interval, self._trigger_count,
+                self._label,
+                self._interval,
+                self._trigger_count,
             )
         else:
             # cron-like 模式
@@ -143,6 +153,7 @@ class TimedTask(ThreadService):
             }
             self.logger.info(
                 "timed[%s]: triggered (%s) — next=%s",
-                self._label, self._schedule,
+                self._label,
+                self._schedule,
                 next_t.strftime("%H:%M:%S"),
             )

@@ -1,4 +1,5 @@
 """示例任务：HelloWorldTask — 每 3 秒打印一句问候。"""
+
 from __future__ import annotations
 
 import time

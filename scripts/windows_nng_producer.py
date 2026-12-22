@@ -16,6 +16,7 @@
   # 3. 或手动连
   python test_transport_cross_platform_client.py --host 124.221.26.96 --pull-port 16300 --pub-port 16301
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,9 +29,15 @@ import pynng
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Windows → Linux NNG Producer")
-    parser.add_argument("--host", required=True, help="Linux 云端 IP (e.g. 124.221.26.96)")
-    parser.add_argument("--pull-port", type=int, default=16300, help="Consumer PULL 端口")
-    parser.add_argument("--pub-port", type=int, default=16301, help="Consumer PUB 结果端口")
+    parser.add_argument(
+        "--host", required=True, help="Linux 云端 IP (e.g. 124.221.26.96)"
+    )
+    parser.add_argument(
+        "--pull-port", type=int, default=16300, help="Consumer PULL 端口"
+    )
+    parser.add_argument(
+        "--pub-port", type=int, default=16301, help="Consumer PUB 结果端口"
+    )
     parser.add_argument("--timeout", type=float, default=15.0, help="总超时秒数")
     args = parser.parse_args()
 
@@ -72,24 +79,34 @@ def main() -> int:
     # 发送 RunRequests（4 个测试用例）
     test_cases = [
         # (description, class_path, kwargs, request_id, expected_status)
-        ("CounterTask 基础执行",
-         "task_engine.tasks.counter_task.CounterTask",
-         {"counter_name": "win-remote-1"},
-         "win-001", "done"),
-
-        ("TimedTask interval 模式",
-         "task_engine.tasks.timed_task.TimedTask",
-         {"interval": 0.1, "label": "win-pulse"},
-         "win-002", "done"),
-
-        ("LongRunningTask 找素数 (CPU 密集)",
-         "task_engine.tasks.long_running_task.LongRunningTask",
-         {"prime_limit": 20000, "process_timeout": 10},
-         "win-003", "done"),
-
-        ("未知类 → ClassNotFound (异常)",
-         "nonexistent.module.BadClass", {},
-         "win-004", "error"),
+        (
+            "CounterTask 基础执行",
+            "task_engine.tasks.counter_task.CounterTask",
+            {"counter_name": "win-remote-1"},
+            "win-001",
+            "done",
+        ),
+        (
+            "TimedTask interval 模式",
+            "task_engine.tasks.timed_task.TimedTask",
+            {"interval": 0.1, "label": "win-pulse"},
+            "win-002",
+            "done",
+        ),
+        (
+            "LongRunningTask 找素数 (CPU 密集)",
+            "task_engine.tasks.long_running_task.LongRunningTask",
+            {"prime_limit": 20000, "process_timeout": 10},
+            "win-003",
+            "done",
+        ),
+        (
+            "未知类 → ClassNotFound (异常)",
+            "nonexistent.module.BadClass",
+            {},
+            "win-004",
+            "error",
+        ),
     ]
 
     total_sent = 0
@@ -99,9 +116,14 @@ def main() -> int:
     start_ts = time.time()
     for desc, cls_path, kwargs, req_id, expected in test_cases:
         print(f"\n  SEND: {desc}")
-        payload = json.dumps({
-            "class": cls_path, "kwargs": kwargs, "request_id": req_id,
-        }, ensure_ascii=False)
+        payload = json.dumps(
+            {
+                "class": cls_path,
+                "kwargs": kwargs,
+                "request_id": req_id,
+            },
+            ensure_ascii=False,
+        )
         try:
             push.send(payload.encode())
             total_sent += 1
@@ -116,21 +138,28 @@ def main() -> int:
             raw = sub.recv()
             result_dict = json.loads(raw.decode("utf-8"))
             got_status = result_dict.get("status")
-            passed = (got_status == expected)
+            passed = got_status == expected
             if not passed:
                 # 未知类预期 ClassNotFound
-                if expected == "error" and result_dict.get("error_type") == "ClassNotFound":
+                if (
+                    expected == "error"
+                    and result_dict.get("error_type") == "ClassNotFound"
+                ):
                     passed = True
             total_passed += 1 if passed else 0
-            results.append({
-                "request_id": req_id, "passed": passed,
-                "expected": expected, "got_status": got_status,
-                "error_type": result_dict.get("error_type"),
-            })
+            results.append(
+                {
+                    "request_id": req_id,
+                    "passed": passed,
+                    "expected": expected,
+                    "got_status": got_status,
+                    "error_type": result_dict.get("error_type"),
+                }
+            )
             mark = "✓" if passed else "✗"
             print(f"    {mark} status={got_status} (expected {expected})")
         except TimeoutError:
-            print(f"    ✗ TIMEOUT — 未收到结果")
+            print("    ✗ TIMEOUT — 未收到结果")
             results.append({"request_id": req_id, "passed": False, "error": "timeout"})
         except Exception as e:
             print(f"    ✗ recv error: {e}")
@@ -142,13 +171,15 @@ def main() -> int:
 
     # 汇总
     elapsed = time.time() - start_ts
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"  Cross-Platform NNG Result: {total_passed}/{total_sent} PASS")
     print(f"  Elapsed: {elapsed:.1f}s")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
     for r in results:
         mark = "✓" if r["passed"] else "✗"
-        print(f"  {mark} {r['request_id']}: {json.dumps({k:v for k,v in r.items() if k != 'passed'}, ensure_ascii=False)}")
+        print(
+            f"  {mark} {r['request_id']}: {json.dumps({k: v for k, v in r.items() if k != 'passed'}, ensure_ascii=False)}"
+        )
 
     return 0 if total_passed == total_sent else 1
 

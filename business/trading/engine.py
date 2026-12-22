@@ -1,4 +1,5 @@
 """纯函数式规则评估；不碰 I/O，便于单测和延迟控制。"""
+
 from __future__ import annotations
 
 import uuid

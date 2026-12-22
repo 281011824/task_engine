@@ -9,16 +9,17 @@
 
 设计详见 ``task_engine/docs/multi-instance-coordination.html``。
 """
+
+from .agent import InstanceAgent
+from .leader import LeaderReconciler
 from .models import (
-    DesiredState,
-    InstanceInfo,
-    ObservedState,
     TASK_STATUS_ACTIVE,
     TASK_STATUS_DRAINING,
     TASK_STATUS_STOPPED,
+    DesiredState,
+    InstanceInfo,
+    ObservedState,
 )
-from .agent import InstanceAgent
-from .leader import LeaderReconciler
 from .store import (
     DesiredStateStore,
     MemoryDesiredStateStore,

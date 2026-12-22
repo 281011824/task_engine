@@ -7,6 +7,7 @@
 
 只做「同机多进程」：不是分布式调度，也不做跨机迁移。
 """
+
 from __future__ import annotations
 
 import logging
@@ -85,7 +86,8 @@ class WorkerPool:
                 self._owner[name] = worker
         logger.info(
             "worker pool started: workers=1/%d tasks=%d",
-            self._max_workers, len(self._specs),
+            self._max_workers,
+            len(self._specs),
         )
         if self._max_workers > 1:
             self._autoscaler = threading.Thread(
@@ -167,12 +169,14 @@ class WorkerPool:
             workers = list(self._workers)
         items = []
         for index, worker in enumerate(workers, start=1):
-            items.append({
-                "index": index,
-                "pid": worker.pid,
-                "cpu_percent": round(self._last_usage.get(worker.pid or 0, 0.0), 1),
-                "services": sorted(worker.alive_names()),
-            })
+            items.append(
+                {
+                    "index": index,
+                    "pid": worker.pid,
+                    "cpu_percent": round(self._last_usage.get(worker.pid or 0, 0.0), 1),
+                    "services": sorted(worker.alive_names()),
+                }
+            )
         return {"count": len(workers), "max": self._max_workers, "workers": items}
 
     # ------------------------------------------------------------ 内部：选点与迁移
@@ -224,7 +228,9 @@ class WorkerPool:
         try:
             target.create_service(**payload)
         except Exception:
-            logger.exception("migrate %s -> worker %s failed, rolling back", name, target.pid)
+            logger.exception(
+                "migrate %s -> worker %s failed, rolling back", name, target.pid
+            )
             try:
                 source.create_service(**payload)
             except Exception:
@@ -308,7 +314,9 @@ class WorkerPool:
                 self._idle_since = None
 
     def _scale_up(self) -> None:
-        logger.info("scale up: cpu load high, starting worker#%d", len(self._workers) + 1)
+        logger.info(
+            "scale up: cpu load high, starting worker#%d", len(self._workers) + 1
+        )
         worker = self._new_worker([])
         if not worker.start():
             logger.error("scale up aborted: new worker failed to start")

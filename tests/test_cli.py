@@ -25,6 +25,7 @@
     - cmd_list 单任务/全部/空列表
     - cmd_task_start / pause / resume / once / stop / restart
 """
+
 from __future__ import annotations
 
 import argparse
@@ -39,7 +40,6 @@ if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 import pytest
-
 from task_engine import cli as cli_mod
 from task_engine.cli import (
     EngineClient,
@@ -56,8 +56,12 @@ from task_engine.cli import (
 class _FakeResp:
     """模拟 urlopen 返回的 file-like 对象。"""
 
-    def __init__(self, body: bytes = b"{}", status: int = 200,
-                 content_type: str = "application/json"):
+    def __init__(
+        self,
+        body: bytes = b"{}",
+        status: int = 200,
+        content_type: str = "application/json",
+    ):
         self._body = body
         self.status = status
         self.headers = {"Content-Type": content_type}
@@ -90,6 +94,7 @@ def _make_urlopen(responses: dict[str, _FakeResp]):
     """patch cli_mod.urllib.request.urlopen 用的 fake。
     responses 是 {path_substring: FakeResp} 映射。
     """
+
     def _fake(req_or_url, *_, **__):
         path = _extract_path(req_or_url)
         for key, resp in responses.items():
@@ -98,6 +103,7 @@ def _make_urlopen(responses: dict[str, _FakeResp]):
         raise AssertionError(
             f"urlopen 未命中预设响应\n  path={path}\n  预设 keys={list(responses.keys())}"
         )
+
     return _fake
 
 
@@ -120,20 +126,41 @@ class TestListServicesNormalization:
     """API /services 返回 list；Health /status 返回 dict。list_services 要统一成 dict。"""
 
     def test_api_list_normalized_to_dict(self):
-        fake_resp = _make_urlopen({
-            "/api/v1/services": _FakeResp(body=json.dumps({
-                "services": [
-                    {"name": "counter", "alive": True,
-                     "snapshot": {"runs": 5, "errors": 0, "paused": False,
-                                  "last_result": {"count": 5, "at": 1.0}},
-                     "last_result": {"count": 5, "at": 1.0}},
-                    {"name": "weather", "alive": False,
-                     "snapshot": {"runs": 0, "errors": 1, "paused": False, "last_result": None},
-                     "last_result": None},
-                ],
-                "count": 2,
-            }).encode()),
-        })
+        fake_resp = _make_urlopen(
+            {
+                "/api/v1/services": _FakeResp(
+                    body=json.dumps(
+                        {
+                            "services": [
+                                {
+                                    "name": "counter",
+                                    "alive": True,
+                                    "snapshot": {
+                                        "runs": 5,
+                                        "errors": 0,
+                                        "paused": False,
+                                        "last_result": {"count": 5, "at": 1.0},
+                                    },
+                                    "last_result": {"count": 5, "at": 1.0},
+                                },
+                                {
+                                    "name": "weather",
+                                    "alive": False,
+                                    "snapshot": {
+                                        "runs": 0,
+                                        "errors": 1,
+                                        "paused": False,
+                                        "last_result": None,
+                                    },
+                                    "last_result": None,
+                                },
+                            ],
+                            "count": 2,
+                        }
+                    ).encode()
+                ),
+            }
+        )
         with patch.object(cli_mod.urllib.request, "urlopen", side_effect=fake_resp):
             c = EngineClient()
             result = c.list_services()
@@ -149,14 +176,19 @@ class TestListServicesNormalization:
 
     def test_health_dict_passthrough(self):
         """API 不可达 → 回退 HealthServer，已是 dict 结构，直接 passthrough。"""
+
         def _fake(req_or_url, *_, **__):
             path = _extract_path(req_or_url)
             if "/api/v1/services" in path:
                 raise cli_mod.urllib.error.URLError("api down")
-            return _FakeResp(body=json.dumps({
-                "services": {"probe": {"alive": True, "runs": 1, "errors": 0}},
-                "count": 1,
-            }).encode())
+            return _FakeResp(
+                body=json.dumps(
+                    {
+                        "services": {"probe": {"alive": True, "runs": 1, "errors": 0}},
+                        "count": 1,
+                    }
+                ).encode()
+            )
 
         with patch.object(cli_mod.urllib.request, "urlopen", side_effect=_fake):
             c = EngineClient()
@@ -171,15 +203,21 @@ class TestListServicesNormalization:
 # ==================================================================
 class TestEngineClientTaskApi:
     def test_start_service(self):
-        fake_resp = _make_urlopen({
-            "/api/v1/services": _FakeResp(
-                body=json.dumps({
-                    "status": "started", "name": "hello",
-                    "source": "reflection", "services_count": 9,
-                }).encode(),
-                status=201,
-            ),
-        })
+        fake_resp = _make_urlopen(
+            {
+                "/api/v1/services": _FakeResp(
+                    body=json.dumps(
+                        {
+                            "status": "started",
+                            "name": "hello",
+                            "source": "reflection",
+                            "services_count": 9,
+                        }
+                    ).encode(),
+                    status=201,
+                ),
+            }
+        )
         with patch.object(cli_mod.urllib.request, "urlopen", side_effect=fake_resp):
             c = EngineClient()
             result = c.start_service("hello", kwargs={"count": 5})
@@ -188,11 +226,13 @@ class TestEngineClientTaskApi:
         assert result["services_count"] == 9
 
     def test_stop_service(self):
-        fake_resp = _make_urlopen({
-            "/api/v1/services/hello": _FakeResp(
-                body=json.dumps({"status": "stopped", "name": "hello"}).encode(),
-            ),
-        })
+        fake_resp = _make_urlopen(
+            {
+                "/api/v1/services/hello": _FakeResp(
+                    body=json.dumps({"status": "stopped", "name": "hello"}).encode(),
+                ),
+            }
+        )
         with patch.object(cli_mod.urllib.request, "urlopen", side_effect=fake_resp):
             c = EngineClient()
             result = c.stop_service("hello")
@@ -200,10 +240,16 @@ class TestEngineClientTaskApi:
         assert result["status"] == "stopped"
 
     def test_pause_and_resume(self):
-        fake_resp = _make_urlopen({
-            "/pause":  _FakeResp(body=json.dumps({"status": "paused", "name": "hello"}).encode()),
-            "/resume": _FakeResp(body=json.dumps({"status": "running", "name": "hello"}).encode()),
-        })
+        fake_resp = _make_urlopen(
+            {
+                "/pause": _FakeResp(
+                    body=json.dumps({"status": "paused", "name": "hello"}).encode()
+                ),
+                "/resume": _FakeResp(
+                    body=json.dumps({"status": "running", "name": "hello"}).encode()
+                ),
+            }
+        )
         with patch.object(cli_mod.urllib.request, "urlopen", side_effect=fake_resp):
             c = EngineClient()
             assert c.pause_service("hello")["status"] == "paused"
@@ -224,14 +270,19 @@ class TestEngineClientTaskApi:
                 )
             # 后续请求：GET /run/{id} 或其他 → 返回 done
             return _FakeResp(
-                body=json.dumps({
-                    "task_id": "xyz", "status": "done",
-                    "result": {"msg": "hi", "count": 42},
-                }).encode(),
+                body=json.dumps(
+                    {
+                        "task_id": "xyz",
+                        "status": "done",
+                        "result": {"msg": "hi", "count": 42},
+                    }
+                ).encode(),
             )
 
-        with patch.object(cli_mod.urllib.request, "urlopen", side_effect=_fake), \
-             patch.object(cli_mod.time, "sleep", return_value=None):
+        with (
+            patch.object(cli_mod.urllib.request, "urlopen", side_effect=_fake),
+            patch.object(cli_mod.time, "sleep", return_value=None),
+        ):
             c = EngineClient()
             result = c.once("hello")
 
@@ -291,7 +342,9 @@ class TestPrintResult:
     def test_success(self, capsys):
         rc = _print_result(
             {"_http": 200, "status": "started", "name": "demo", "services_count": 5},
-            "✅", "启动成功", ascii_only=False,
+            "✅",
+            "启动成功",
+            ascii_only=False,
         )
         out = capsys.readouterr().out
         assert rc == 0
@@ -302,7 +355,9 @@ class TestPrintResult:
     def test_error(self, capsys):
         rc = _print_result(
             {"_http": 400, "error": "unknown class"},
-            "❌", "失败", ascii_only=False,
+            "❌",
+            "失败",
+            ascii_only=False,
         )
         out = capsys.readouterr().out
         assert rc == 1
@@ -344,8 +399,13 @@ class TestMainRouting:
         fake_client.health_ok.return_value = True
         fake_client.list_services.return_value = {
             "services": {
-                "probe": {"alive": True, "runs": 3, "errors": 0,
-                          "paused": False, "last_result": {"count": 3}},
+                "probe": {
+                    "alive": True,
+                    "runs": 3,
+                    "errors": 0,
+                    "paused": False,
+                    "last_result": {"count": 3},
+                },
             },
             "count": 1,
         }
@@ -373,8 +433,12 @@ class TestMainRouting:
         fake_client.task_types.return_value = {
             "source": "reflection",
             "task_types": [
-                {"name": "counter", "class": "CounterTask", "status": "active",
-                 "remote_invocable": True},
+                {
+                    "name": "counter",
+                    "class": "CounterTask",
+                    "status": "active",
+                    "remote_invocable": True,
+                },
             ],
         }
         with patch.object(cli_mod, "EngineClient", return_value=fake_client):
@@ -393,16 +457,27 @@ class TestCmdList:
 
     def test_list_name_not_found(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.list_services.return_value = {"services": {"alpha": {"alive": True}}, "count": 1}
+        c.list_services.return_value = {
+            "services": {"alpha": {"alive": True}},
+            "count": 1,
+        }
         assert cli_mod.cmd_list(c, name="beta") == 1
         assert "未找到" in capsys.readouterr().out
 
     def test_list_single(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.list_services.return_value = {"services": {
-            "hello": {"alive": True, "paused": True, "runs": 42,
-                      "errors": 0, "last_result": {"count": 42}},
-        }, "count": 1}
+        c.list_services.return_value = {
+            "services": {
+                "hello": {
+                    "alive": True,
+                    "paused": True,
+                    "runs": 42,
+                    "errors": 0,
+                    "last_result": {"count": 42},
+                },
+            },
+            "count": 1,
+        }
         assert cli_mod.cmd_list(c, name="hello") == 0
         out = capsys.readouterr().out
         assert "hello" in out and "暂停" in out and "42" in out
@@ -413,8 +488,12 @@ class TestTaskCommands:
 
     def test_start_ok(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.start_service.return_value = {"_http": 201, "status": "started", "name": "hello",
-                                         "services_count": 9}
+        c.start_service.return_value = {
+            "_http": 201,
+            "status": "started",
+            "name": "hello",
+            "services_count": 9,
+        }
         args = MagicMock(kwargs=None)
         assert cli_mod.cmd_task_start(c, "hello", args) == 0
         assert c.start_service.called
@@ -422,7 +501,11 @@ class TestTaskCommands:
 
     def test_start_with_kwargs(self):
         c = MagicMock(spec=EngineClient)
-        c.start_service.return_value = {"_http": 201, "status": "started", "name": "hello"}
+        c.start_service.return_value = {
+            "_http": 201,
+            "status": "started",
+            "name": "hello",
+        }
         args = MagicMock(kwargs=["count=5"])
         cli_mod.cmd_task_start(c, "hello", args)
         call_kwargs = c.start_service.call_args.kwargs
@@ -430,20 +513,32 @@ class TestTaskCommands:
 
     def test_pause_ok(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.pause_service.return_value = {"_http": 200, "status": "paused", "name": "hello"}
+        c.pause_service.return_value = {
+            "_http": 200,
+            "status": "paused",
+            "name": "hello",
+        }
         assert cli_mod.cmd_task_pause(c, "hello", MagicMock()) == 0
         assert "已暂停" in capsys.readouterr().out
 
     def test_resume_ok(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.resume_service.return_value = {"_http": 200, "status": "running", "name": "hello"}
+        c.resume_service.return_value = {
+            "_http": 200,
+            "status": "running",
+            "name": "hello",
+        }
         assert cli_mod.cmd_task_resume(c, "hello", MagicMock()) == 0
         assert "已恢复" in capsys.readouterr().out
 
     def test_stop_ok(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.stop_service.return_value = {"_http": 200, "status": "stopped", "name": "hello",
-                                         "services_count": 8}
+        c.stop_service.return_value = {
+            "_http": 200,
+            "status": "stopped",
+            "name": "hello",
+            "services_count": 8,
+        }
         assert cli_mod.cmd_task_stop(c, "hello", MagicMock()) == 0
         assert "已停止" in capsys.readouterr().out
 
@@ -461,16 +556,27 @@ class TestTaskCommands:
 
     def test_restart_ok(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.stop_service.return_value = {"_http": 200, "status": "stopped", "name": "hello"}
-        c.start_service.return_value = {"_http": 201, "status": "started", "name": "hello"}
+        c.stop_service.return_value = {
+            "_http": 200,
+            "status": "stopped",
+            "name": "hello",
+        }
+        c.start_service.return_value = {
+            "_http": 201,
+            "status": "started",
+            "name": "hello",
+        }
         args = MagicMock(kwargs=None)
         assert cli_mod.cmd_task_restart(c, "hello", args) == 0
         assert c.stop_service.called and c.start_service.called
 
     def test_task_not_found(self, capsys):
         c = MagicMock(spec=EngineClient)
-        c.stop_service.return_value = {"_http": 404, "error": "service not found",
-                                        "name": "ghost"}
+        c.stop_service.return_value = {
+            "_http": 404,
+            "error": "service not found",
+            "name": "ghost",
+        }
         assert cli_mod.cmd_task_stop(c, "ghost", MagicMock()) == 1
         assert "service not found" in capsys.readouterr().out
 
@@ -482,7 +588,7 @@ class TestEngineClientAgainstRealHealthServer:
 
     def test_list_against_health_server(self, health_server):
         port = health_server._actual_port
-        c = EngineClient(api_url=f"127.0.0.1:8766", health_url=f"127.0.0.1:{port}")
+        c = EngineClient(api_url="127.0.0.1:8766", health_url=f"127.0.0.1:{port}")
         # APIServer 没开 → 自动回退 HealthServer
         result = c.list_services()
         # probe 存在（fixture 创建了 _FakeService 但没 start，alive 为 False）

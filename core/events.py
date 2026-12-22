@@ -7,6 +7,7 @@
 
 已知边界：事件只存在进程内，重启即丢失；跨机/持久化由业务层接 Redis 等实现。
 """
+
 from __future__ import annotations
 
 import threading
@@ -90,7 +91,7 @@ class Topic:
         conflate_key: str | None,
         last_event_id: int | None,
         latest: bool,
-    ) -> "Subscription | None":
+    ) -> Subscription | None:
         with self._cond:
             if self._subscriber_count >= self.max_subscribers:
                 return None
@@ -103,7 +104,7 @@ class Topic:
             self._subscriber_count += 1
         return Subscription(self, conflate_key, cursor)
 
-    def unsubscribe(self, subscription: "Subscription") -> None:
+    def unsubscribe(self, subscription: Subscription) -> None:
         with self._cond:
             self._subscriber_count = max(0, self._subscriber_count - 1)
 

@@ -1,4 +1,5 @@
 """架构守护：核心层不得出现具体业务标识或反向依赖业务包。"""
+
 from __future__ import annotations
 
 from pathlib import Path

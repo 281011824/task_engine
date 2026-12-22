@@ -12,28 +12,28 @@
 
 设计上 Agent 是**幂等**的：任意一轮对账失败都不改变正确性，下一轮自动收敛。
 """
+
 from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
-logger = logging.getLogger(__name__)
-
+from task_engine.core.coordination._lifecycle import BackgroundService
 from task_engine.core.coordination.models import (
     OBS_ABSENT,
     OBS_ERROR,
     OBS_PAUSED,
     OBS_RUNNING,
+    TASK_STATUS_ACTIVE,
     CoordEvent,
     DesiredState,
     InstanceInfo,
     ObservedState,
-    TASK_STATUS_ACTIVE,
 )
 from task_engine.core.coordination.store import DesiredStateStore
-from task_engine.core.coordination._lifecycle import BackgroundService
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ class _Managed:
 def _default_service_factory(desired: DesiredState) -> Any:
     """默认工厂：按期望状态构造 ProcessService（子进程隔离）。"""
     from task_engine.core.process_service import ProcessService
+
     if desired.file_path and desired.class_name:
         return ProcessService(
             name=desired.task,
@@ -151,7 +152,7 @@ class InstanceAgent(BackgroundService):
         active = {d.task: d for d in desired_list if d.status == TASK_STATUS_ACTIVE}
 
         assigned: set[str] = set()
-        for task, d in active.items():
+        for task in active:
             try:
                 if self._instance_id in store.get_assignment(task):
                     assigned.add(task)
@@ -181,9 +182,7 @@ class InstanceAgent(BackgroundService):
             m = self._managed.get(task)
 
         need_start = (
-            m is None
-            or m.version != desired.version
-            or not self._svc_alive(m.svc)
+            m is None or m.version != desired.version or not self._svc_alive(m.svc)
         )
         if not need_start:
             return
@@ -196,7 +195,10 @@ class InstanceAgent(BackgroundService):
             token = m.fencing
             try:
                 self._store.renew_slot_lock(
-                    task, self._instance_id, token, self._slot_ttl_ms,
+                    task,
+                    self._instance_id,
+                    token,
+                    self._slot_ttl_ms,
                 )
             except Exception:
                 logger.debug("agent: renew lock during upgrade %s failed", task)
@@ -204,7 +206,10 @@ class InstanceAgent(BackgroundService):
             try:
                 token = self._store.incr_fencing(task)
                 if not self._store.acquire_slot_lock(
-                    task, self._instance_id, token, self._slot_ttl_ms,
+                    task,
+                    self._instance_id,
+                    token,
+                    self._slot_ttl_ms,
                 ):
                     # 锁被本实例上代残留持有（崩溃未释放）；等 TTL 过期后下一轮重试
                     logger.debug("agent: slot lock busy for %s, retry later", task)
@@ -219,14 +224,16 @@ class InstanceAgent(BackgroundService):
             if not svc.start():
                 logger.error("agent: start %s failed", task)
                 if not upgrading:
-                    self._safe_release(task, token)   # 全新启动失败才释放锁
+                    self._safe_release(task, token)  # 全新启动失败才释放锁
                 self._report_absent(task, desired, "start failed")
                 return
             with self._managed_lock:
                 old = self._managed.pop(task, None)
                 self._managed[task] = _Managed(
-                    svc=svc, version=desired.version,
-                    fencing=token, generation=desired.generation,
+                    svc=svc,
+                    version=desired.version,
+                    fencing=token,
+                    generation=desired.generation,
                 )
                 self._add_to_shared(svc)
                 if old is not None:
@@ -239,7 +246,9 @@ class InstanceAgent(BackgroundService):
                     logger.exception("agent: stop old %s failed", task)
             logger.info(
                 "agent: %s running version=%s (gen=%d)",
-                task, desired.version, desired.generation,
+                task,
+                desired.version,
+                desired.generation,
             )
         except Exception:
             logger.exception("agent: ensure_running %s failed", task)
@@ -269,13 +278,20 @@ class InstanceAgent(BackgroundService):
         logger.info("agent: stopped %s (%s)", task, reason)
 
     def _emit_observed(
-        self, task: str, version: str, status: str, error: str | None = None,
+        self,
+        task: str,
+        version: str,
+        status: str,
+        error: str | None = None,
     ) -> None:
         try:
             self._store.report_observed(
                 ObservedState(
-                    instance_id=self._instance_id, task=task, version=version,
-                    status=status, last_error=error,
+                    instance_id=self._instance_id,
+                    task=task,
+                    version=version,
+                    status=status,
+                    last_error=error,
                 ),
                 self._observed_ttl,
             )
@@ -284,12 +300,18 @@ class InstanceAgent(BackgroundService):
 
     # ------------------------------------------------------------ 续约 + 上报
     def _renew_and_report(
-        self, task: str, m: _Managed, desired: DesiredState | None,
+        self,
+        task: str,
+        m: _Managed,
+        desired: DesiredState | None,
     ) -> None:
         store = self._store
         try:
             if not store.renew_slot_lock(
-                task, self._instance_id, m.fencing, self._slot_ttl_ms,
+                task,
+                self._instance_id,
+                m.fencing,
+                self._slot_ttl_ms,
             ):
                 logger.warning(
                     "agent: lost slot lock for %s — stopping local to avoid split-brain",
@@ -337,9 +359,12 @@ class InstanceAgent(BackgroundService):
         try:
             self._store.report_observed(
                 ObservedState(
-                    instance_id=self._instance_id, task=task,
-                    version=desired.version, status=OBS_ABSENT,
-                    last_error=error, generation=desired.generation,
+                    instance_id=self._instance_id,
+                    task=task,
+                    version=desired.version,
+                    status=OBS_ABSENT,
+                    last_error=error,
+                    generation=desired.generation,
                 ),
                 self._observed_ttl,
             )

@@ -2,10 +2,12 @@
 
 演示覆盖 idle_seconds 实现「工作时段内高频轮询 + 非工作时段长休眠」。
 """
+
 from __future__ import annotations
 
 import os
 from datetime import datetime
+
 from task_engine import ThreadService
 
 
@@ -27,7 +29,9 @@ class FileWatcherTask(ThreadService):
             "size": size,
             "checked_at": datetime.now().isoformat(timespec="seconds"),
         }
-        self.logger.info("watching %s → exists=%s size=%d", self.watch_path, exists, size)
+        self.logger.info(
+            "watching %s → exists=%s size=%d", self.watch_path, exists, size
+        )
 
     def idle_seconds(self) -> float:
         # 9:00-18:00 高频，夜间低频

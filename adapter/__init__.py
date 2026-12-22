@@ -14,6 +14,7 @@
       discover_stock_services,
   )
 """
+
 from task_engine.adapter.bridge import (
     StockServiceBase,
     construct_stock_service,

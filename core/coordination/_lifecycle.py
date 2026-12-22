@@ -7,6 +7,7 @@
 不继承 :class:`ThreadService`：协调组件需要自定义 wait（stop + wake 双事件），
 且不参与 ``discover_services`` 自动发现。
 """
+
 from __future__ import annotations
 
 import logging
@@ -27,7 +28,7 @@ class BackgroundService:
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._pause_evt = threading.Event()
-        self._pause_evt.set()           # set = 未暂停
+        self._pause_evt.set()  # set = 未暂停
         self._paused = False
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
@@ -46,7 +47,9 @@ class BackgroundService:
             self._alive = True
             self._started_at = time.time()
             self._thread = threading.Thread(
-                target=self._loop, name=f"coord-{self.name}", daemon=True,
+                target=self._loop,
+                name=f"coord-{self.name}",
+                daemon=True,
             )
             self._thread.start()
         self.logger.info("%s started", self.name)

@@ -17,13 +17,13 @@
   schema  = RunRequest JSON               ← 强 schema
   → 其他系统往 Redis 里塞任务不会被这个引擎抢，反之亦然。
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import time
 import uuid
-from typing import Any
 
 from task_engine import ThreadService
 
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # 可选依赖 — 没装就优雅降级
 try:
     import redis
+
     _REDIS_AVAILABLE = True
 except ImportError:
     _REDIS_AVAILABLE = False
@@ -62,7 +63,7 @@ class RedisConsumerTask(ThreadService):
         group: str | None = None,
         consumer_name: str | None = None,
         result_stream: str | None = None,
-        block_ms: int = 3000,         # 阻塞等待超时（毫秒）
+        block_ms: int = 3000,  # 阻塞等待超时（毫秒）
         max_messages_per_poll: int = 10,
         **kwargs,
     ):
@@ -80,13 +81,19 @@ class RedisConsumerTask(ThreadService):
 
         if not _REDIS_AVAILABLE:
             self.name = ""  # discover_services 跳过
-            self.logger.warning("redis package not installed — RedisConsumerTask disabled (use pip install redis)")
+            self.logger.warning(
+                "redis package not installed — RedisConsumerTask disabled (use pip install redis)"
+            )
             return
 
         # 连接 — decode_responses=True 让 xreadgroup 返回 str 而非 bytes
         try:
-            self._redis = redis.Redis.from_url(redis_url, decode_responses=True,
-                socket_connect_timeout=5.0, socket_timeout=3.0)
+            self._redis = redis.Redis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_connect_timeout=5.0,
+                socket_timeout=3.0,
+            )
             # 确保 Stream + Group 存在（XGROUP CREATE 会在已存在时报错 → ignore）
             try:
                 self._redis.xgroup_create(self._stream, self._group, mkstream=True)
@@ -94,7 +101,10 @@ class RedisConsumerTask(ThreadService):
                 pass  # group 已存在
             self.logger.info(
                 "redis_consumer: connected %s, stream=%s, group=%s, consumer=%s",
-                redis_url, self._stream, self._group, self._consumer_name,
+                redis_url,
+                self._stream,
+                self._group,
+                self._consumer_name,
             )
         except Exception as exc:
             self.logger.error("redis_consumer: connect failed: %s", exc)
@@ -112,8 +122,10 @@ class RedisConsumerTask(ThreadService):
         # 之前只在 stop() 里调 autoclaim(min_idle=3600_000) → 正常运行时 PENDING 消息等 1 小时
         try:
             self._redis.xautoclaim(
-                self._stream, self._group, self._consumer_name,
-                min_idle_time=60_000,   # 60 秒以上的 PENDING 就认领
+                self._stream,
+                self._group,
+                self._consumer_name,
+                min_idle_time=60_000,  # 60 秒以上的 PENDING 就认领
                 count=50,
             )
         except Exception as exc:
@@ -125,7 +137,7 @@ class RedisConsumerTask(ThreadService):
             pending = self._redis.xreadgroup(
                 self._group,
                 self._consumer_name,
-                {self._stream: "0"},           # "0" = 本 consumer 的 PENDING 列表
+                {self._stream: "0"},  # "0" = 本 consumer 的 PENDING 列表
                 count=self._max_msg,
             )
         except Exception as exc:
@@ -171,13 +183,13 @@ class RedisConsumerTask(ThreadService):
             raise TypeError("message fields must be a mapping")
         payload_json = fields.get("json") or fields.get("payload")
         if not payload_json:
-            payload = fields                       # 扁平结构
+            payload = fields  # 扁平结构
         else:
             payload = json.loads(payload_json)
 
         from task_engine.core.transport import RunRequest, dispatch
 
-        req = RunRequest.from_dict(payload)        # 非对象 JSON → ValueError
+        req = RunRequest.from_dict(payload)  # 非对象 JSON → ValueError
         req.request_id = req.request_id or msg_id
         run_result = dispatch(req)
         self._write_result(req, run_result, msg_id)
@@ -194,10 +206,11 @@ class RedisConsumerTask(ThreadService):
                     "status": run_result.status,
                     "error": run_result.error or "",
                     "result": json.dumps(run_result.result, ensure_ascii=False)
-                              if run_result.result is not None else "",
+                    if run_result.result is not None
+                    else "",
                     "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 },
-                maxlen=10000,                      # 结果 Stream 自动截断
+                maxlen=10000,  # 结果 Stream 自动截断
             )
         except Exception as exc:
             self.logger.error("redis_consumer: xadd result failed: %s", exc)
@@ -209,7 +222,9 @@ class RedisConsumerTask(ThreadService):
                 f"{self._stream}:dead",
                 {
                     "original_id": str(msg_id),
-                    "payload": json.dumps(fields, ensure_ascii=False, default=str)[:8000],
+                    "payload": json.dumps(fields, ensure_ascii=False, default=str)[
+                        :8000
+                    ],
                     "error_type": exc.__class__.__name__,
                     "error": str(exc)[:500],
                     "consumer": self._consumer_name,
@@ -240,8 +255,10 @@ class RedisConsumerTask(ThreadService):
         if self._redis is not None:
             try:
                 self._redis.xautoclaim(
-                    self._stream, self._group, self._consumer_name,
-                    min_idle_time=30_000,   # AF-09 fix: 原来 3600_000（1h）→ 30s，优雅关闭尽量认领
+                    self._stream,
+                    self._group,
+                    self._consumer_name,
+                    min_idle_time=30_000,  # AF-09 fix: 原来 3600_000（1h）→ 30s，优雅关闭尽量认领
                     count=100,
                 )
             except Exception:

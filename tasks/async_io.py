@@ -5,6 +5,7 @@
   - requests 控制总请求数，concurrency 控制同时在途的请求数
   - 整体并发仍受 --job-concurrency 限制
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +32,7 @@ class AsyncIOParams(TaskParams):
         if parsed.scheme != "http" or not parsed.hostname:
             raise ValueError(f"url must be a valid http URL, got {self.url!r}")
         try:
-            parsed.port
+            _ = parsed.port
         except ValueError as exc:
             raise ValueError(f"url has an invalid port: {self.url!r}") from exc
         if not 1 <= self.requests <= 64:
@@ -140,7 +141,10 @@ class AsyncIOTask(ThreadService):
         self.last_result = result
         self.logger.info(
             "async_io: %d/%d ok in %.1fms (concurrency=%d)",
-            ok, self._requests, elapsed_ms, self._concurrency,
+            ok,
+            self._requests,
+            elapsed_ms,
+            self._concurrency,
         )
         if ok == 0:
             raise RuntimeError(

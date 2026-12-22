@@ -1,4 +1,5 @@
 """Redis 行情入口：Pub/Sub 热路径 + 最新快照 key 恢复。"""
+
 from __future__ import annotations
 
 import json
@@ -47,9 +48,7 @@ class RedisTickFeed:
             return self._status
 
     def start(self) -> None:
-        self._thread = threading.Thread(
-            target=self._run, name="tick-feed", daemon=True
-        )
+        self._thread = threading.Thread(target=self._run, name="tick-feed", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:

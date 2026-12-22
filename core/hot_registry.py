@@ -11,6 +11,7 @@
   ``resolve()/list()/stats()`` 在锁内读取快照。
 - **失败隔离**：单个文件 import/构造失败只记录到 ``errors``，不影响其他任务。
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -21,9 +22,9 @@ import logging
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Type
 
 from .base import ThreadService
 
@@ -43,19 +44,19 @@ _SKIP_FILES = {
 class TaskTypeRecord:
     """一个已发现的任务类版本。"""
 
-    name: str                       # ThreadService.name（逻辑名）
+    name: str  # ThreadService.name（逻辑名）
     class_name: str
-    class_path: str                 # 该版本的唯一导入路径
+    class_path: str  # 该版本的唯一导入路径
     module: str
     file: str
-    version: str                    # 源码 sha256 前 12 位
+    version: str  # 源码 sha256 前 12 位
     mtime: float
     remote_invocable: bool
     auto_start: bool
-    status: str                     # active | superseded | missing | conflict
+    status: str  # active | superseded | missing | conflict
     discovered_at: float
     updated_at: float
-    cls: Type[ThreadService] = field(repr=False, default=None)
+    cls: type[ThreadService] = field(repr=False, default=None)
 
     def to_dict(self) -> dict:
         return {
@@ -77,7 +78,7 @@ class TaskTypeRecord:
 class _FileState:
     digest: str
     mtime: float
-    records: list[str]              # class_path 列表
+    records: list[str]  # class_path 列表
 
 
 class HotTaskRegistry:
@@ -100,9 +101,9 @@ class HotTaskRegistry:
         self.on_change = on_change
 
         self._lock = threading.RLock()
-        self._records: dict[str, TaskTypeRecord] = {}      # class_path → record
-        self._active: dict[str, TaskTypeRecord] = {}       # name → active record
-        self._files: dict[str, _FileState] = {}            # file → state
+        self._records: dict[str, TaskTypeRecord] = {}  # class_path → record
+        self._active: dict[str, TaskTypeRecord] = {}  # name → active record
+        self._files: dict[str, _FileState] = {}  # file → state
         self._errors: dict[str, dict] = {}
         self._failed_digest: dict[str, str] = {}
         self._generation = 0
@@ -144,14 +145,16 @@ class HotTaskRegistry:
                     if state is not None and state.digest == digest:
                         continue
                     if self._failed_digest.get(key) == digest:
-                        continue                      # 同一份坏文件不重复重试
+                        continue  # 同一份坏文件不重复重试
 
                     try:
                         new_records = self._load_file(path, digest)
                     except Exception as exc:
                         self._failed_digest[key] = digest
                         self._record_error(
-                            key, f"{type(exc).__name__}: {exc}", diff,
+                            key,
+                            f"{type(exc).__name__}: {exc}",
+                            diff,
                         )
                         logger.exception("hot_registry: load %s failed", path)
                         continue
@@ -175,14 +178,18 @@ class HotTaskRegistry:
                         cur = self._active.get(rec.name)
                         if cur is not None and cur.file != key:
                             rec.status = "conflict"
-                            diff["errors"].append({
-                                "file": key,
-                                "error": f"duplicate task name {rec.name!r} "
-                                         f"(already active from {cur.file})",
-                            })
+                            diff["errors"].append(
+                                {
+                                    "file": key,
+                                    "error": f"duplicate task name {rec.name!r} "
+                                    f"(already active from {cur.file})",
+                                }
+                            )
                             logger.warning(
                                 "hot_registry: duplicate name %s in %s (active: %s)",
-                                rec.name, key, cur.file,
+                                rec.name,
+                                key,
+                                cur.file,
                             )
                             continue
                         self._records[rec.class_path] = rec
@@ -195,7 +202,9 @@ class HotTaskRegistry:
                             item["previous_version"] = previous_version
                             diff["updated"].append(item)
 
-                    self._files[key] = _FileState(digest, path.stat().st_mtime, accepted)
+                    self._files[key] = _FileState(
+                        digest, path.stat().st_mtime, accepted
+                    )
                     changed = changed or bool(accepted)
 
             # 文件消失 → 标记 missing（不自动停止已运行实例）
@@ -224,8 +233,10 @@ class HotTaskRegistry:
         if diff["added"] or diff["updated"] or diff["missing"]:
             logger.info(
                 "hot_registry: +%d ~%d -%d (generation=%d)",
-                len(diff["added"]), len(diff["updated"]),
-                len(diff["missing"]), diff["generation"],
+                len(diff["added"]),
+                len(diff["updated"]),
+                len(diff["missing"]),
+                diff["generation"],
             )
             if self.on_change is not None:
                 try:
@@ -235,20 +246,28 @@ class HotTaskRegistry:
         return diff
 
     def resolve(
-        self, key: str, version: str | None = None,
+        self,
+        key: str,
+        version: str | None = None,
     ) -> TaskTypeRecord | None:
         """按逻辑名或 class_path 解析 active 记录（可指定版本）。"""
         with self._lock:
             rec = self._records.get(key)
-            if rec is not None and rec.status == "active" and \
-                    (version is None or rec.version == version):
+            if (
+                rec is not None
+                and rec.status == "active"
+                and (version is None or rec.version == version)
+            ):
                 return rec
             rec = self._active.get(key)
             if rec is not None and (version is None or rec.version == version):
                 return rec
             for r in self._records.values():
-                if r.name == key and r.status == "active" and \
-                        (version is None or r.version == version):
+                if (
+                    r.name == key
+                    and r.status == "active"
+                    and (version is None or r.version == version)
+                ):
                     return r
             return None
 
@@ -261,7 +280,10 @@ class HotTaskRegistry:
             records = list(self._records.values())
         if not include_history:
             records = [r for r in records if r.status == "active"]
-        return [r.to_dict() for r in sorted(records, key=lambda r: (r.name, r.discovered_at))]
+        return [
+            r.to_dict()
+            for r in sorted(records, key=lambda r: (r.name, r.discovered_at))
+        ]
 
     def stats(self) -> dict:
         with self._lock:
@@ -342,25 +364,28 @@ class HotTaskRegistry:
                 if svc_name in seen_names:
                     logger.warning(
                         "hot_registry: duplicate class name %r in %s, skipped",
-                        svc_name, path,
+                        svc_name,
+                        path,
                     )
                 continue
             seen_names.add(svc_name)
-            records.append(TaskTypeRecord(
-                name=svc_name,
-                class_name=obj.__name__,
-                class_path=f"{alias}.{obj.__name__}",
-                module=alias,
-                file=str(path),
-                version=version,
-                mtime=mtime,
-                remote_invocable=bool(getattr(obj, "remote_invocable", False)),
-                auto_start=bool(getattr(obj, "auto_start", False)),
-                status="active",
-                discovered_at=now,
-                updated_at=now,
-                cls=obj,
-            ))
+            records.append(
+                TaskTypeRecord(
+                    name=svc_name,
+                    class_name=obj.__name__,
+                    class_path=f"{alias}.{obj.__name__}",
+                    module=alias,
+                    file=str(path),
+                    version=version,
+                    mtime=mtime,
+                    remote_invocable=bool(getattr(obj, "remote_invocable", False)),
+                    auto_start=bool(getattr(obj, "auto_start", False)),
+                    status="active",
+                    discovered_at=now,
+                    updated_at=now,
+                    cls=obj,
+                )
+            )
 
         if not records:
             sys.modules.pop(alias, None)

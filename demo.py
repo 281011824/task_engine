@@ -76,8 +76,8 @@ from task_engine import (  # noqa: E402
     RunResult,
     ThreadService,
     construct_service,
-    dispatch,
     discover_services,
+    dispatch,
 )
 
 # ------------------------------------------------------------------ 日志配置
@@ -132,9 +132,9 @@ def build_all_services(log_dir: str = "./demo_io_logs") -> list[ThreadService]:
 
     services.append(
         WeatherTask(
-            weather_api=mock_weather,      # 外部依赖
-            city="shanghai",               # 业务参数
-            simulate_flake=False,          # demo 关掉模拟异常，保持干净
+            weather_api=mock_weather,  # 外部依赖
+            city="shanghai",  # 业务参数
+            simulate_flake=False,  # demo 关掉模拟异常，保持干净
         )
     )
 
@@ -164,7 +164,7 @@ def build_all_services(log_dir: str = "./demo_io_logs") -> list[ThreadService]:
     services.append(
         FileIOTask(
             log_dir=log_dir,
-            max_bytes=2_000_000,   # demo 用较小值方便观察轮转
+            max_bytes=2_000_000,  # demo 用较小值方便观察轮转
         )
     )
 
@@ -361,7 +361,10 @@ def _shutdown(h: EngineHandles) -> None:
         if lr is None:
             log.info("  %-18s: (无结果)", svc.name)
         elif isinstance(lr, dict):
-            short = {k: (str(v)[:50] + "..." if len(str(v)) > 50 else v) for k, v in lr.items()}
+            short = {
+                k: (str(v)[:50] + "..." if len(str(v)) > 50 else v)
+                for k, v in lr.items()
+            }
             log.info("  %-18s: %s", svc.name, json.dumps(short, ensure_ascii=False))
         else:
             log.info("  %-18s: %s", svc.name, str(lr)[:70])
@@ -390,13 +393,21 @@ def demo_transport_dispatch() -> RunResult:
         reply_to=None,  # 真实场景填 {"redis_stream": "results:counter"} 或 {"nng_url": "tcp://*:16400"}
     )
 
-    log.info("📦 Transport dispatch → class=%s, request_id=%s", req.class_path, req.request_id)
+    log.info(
+        "📦 Transport dispatch → class=%s, request_id=%s",
+        req.class_path,
+        req.request_id,
+    )
 
     # 统一执行 —— 不管 req 来自 HTTP/Redis/NNG，最终都调这一个函数
     result = dispatch(req)
 
-    log.info("📦 Transport result → status=%s, result_type=%s, error=%s",
-             result.status, type(result.result).__name__, result.error)
+    log.info(
+        "📦 Transport result → status=%s, result_type=%s, error=%s",
+        result.status,
+        type(result.result).__name__,
+        result.error,
+    )
 
     return result
 
@@ -410,10 +421,10 @@ def demo_transport_dispatch() -> RunResult:
 class VerifyCase:
     """一个验证 case —— verify_all 返回的条目。"""
 
-    id: str                        # V1 / V2 / ...
-    desc: str                      # "GET /health 返回 ok"
+    id: str  # V1 / V2 / ...
+    desc: str  # "GET /health 返回 ok"
     passed: bool
-    detail: str = ""                # pass 时的返回值摘要 / fail 时的错误信息
+    detail: str = ""  # pass 时的返回值摘要 / fail 时的错误信息
     elapsed_ms: float = 0.0
 
 
@@ -451,13 +462,17 @@ def _http_get(host: str, port: int, path: str) -> tuple[int, Any]:
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:  # noqa: BLE001 — 最后兜底，verify 要知道是连接失败
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def _http_post(host: str, port: int, path: str, payload: dict | None = None) -> tuple[int, Any]:
+def _http_post(
+    host: str, port: int, path: str, payload: dict | None = None
+) -> tuple[int, Any]:
     """urllib POST → (status_code, json_body)。"""
     url = f"http://{host}:{port}{path}"
     data = json.dumps(payload or {}).encode("utf-8")
@@ -469,7 +484,9 @@ def _http_post(host: str, port: int, path: str, payload: dict | None = None) -> 
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:  # noqa: BLE001
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
@@ -484,7 +501,9 @@ def _http_delete(host: str, port: int, path: str) -> tuple[int, Any]:
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        body = (
+            json.loads(exc.read().decode("utf-8")) if exc.fp else {"error": exc.reason}
+        )
         return exc.code, body
     except Exception as exc:  # noqa: BLE001
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
@@ -531,8 +550,12 @@ def verify_all(
         http_port = health._actual_port
         api_port = api._actual_port
         handles = EngineHandles(
-            health=health, api=api, services=services,
-            http_host=http_host, http_port=http_port, api_port=api_port,
+            health=health,
+            api=api,
+            services=services,
+            http_host=http_host,
+            http_port=http_port,
+            api_port=api_port,
         )
         time.sleep(wait_alive)  # 让 daemon 线程先跑
 
@@ -542,72 +565,129 @@ def verify_all(
         t0 = time.perf_counter()
         try:
             ok, detail = fn()
-            report.cases.append(VerifyCase(
-                id=vid, desc=desc, passed=bool(ok),
-                detail=detail, elapsed_ms=(time.perf_counter() - t0) * 1000,
-            ))
+            report.cases.append(
+                VerifyCase(
+                    id=vid,
+                    desc=desc,
+                    passed=bool(ok),
+                    detail=detail,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000,
+                )
+            )
         except Exception as exc:  # noqa: BLE001 — 任何异常都算 fail，verify 不吞
-            report.cases.append(VerifyCase(
-                id=vid, desc=desc, passed=False,
-                detail=f"{type(exc).__name__}: {exc}",
-                elapsed_ms=(time.perf_counter() - t0) * 1000,
-            ))
+            report.cases.append(
+                VerifyCase(
+                    id=vid,
+                    desc=desc,
+                    passed=False,
+                    detail=f"{type(exc).__name__}: {exc}",
+                    elapsed_ms=(time.perf_counter() - t0) * 1000,
+                )
+            )
 
     # ============================================================= V0: Transport dispatch 统一入口
-    _case("V0", "RunRequest / RunResult / dispatch() 统一执行入口", lambda: _verify_transport_dispatch())
+    _case(
+        "V0",
+        "RunRequest / RunResult / dispatch() 统一执行入口",
+        lambda: _verify_transport_dispatch(),
+    )
 
     # ============================================================= V1: RunRequest.from_dict Schema 兼容
-    _case("V1", "RunRequest.from_dict({...}) Schema 兼容", lambda: _verify_request_from_dict())
+    _case(
+        "V1",
+        "RunRequest.from_dict({...}) Schema 兼容",
+        lambda: _verify_request_from_dict(),
+    )
 
     # ============================================================= V2: GET /health
-    _case("V2", "GET /health → status=ok",
-          lambda: _verify_health(http_host, http_port))
+    _case("V2", "GET /health → status=ok", lambda: _verify_health(http_host, http_port))
 
     # ============================================================= V3: GET /status
-    _case("V3", "GET /status → 所有服务 alive/runs/errors",
-          lambda: _verify_status(http_host, http_port, handles))
+    _case(
+        "V3",
+        "GET /status → 所有服务 alive/runs/errors",
+        lambda: _verify_status(http_host, http_port, handles),
+    )
 
     # ============================================================= V4: GET /ready
-    _case("V4", "GET /ready → 全部 alive 或 503 退化",
-          lambda: _verify_ready(http_host, http_port))
+    _case(
+        "V4",
+        "GET /ready → 全部 alive 或 503 退化",
+        lambda: _verify_ready(http_host, http_port),
+    )
 
     # ============================================================= V5: GET /api/v1（discovery 入口）
-    _case("V5", "GET /api/v1 → 版本 + 7 端点清单",
-          lambda: _verify_api_root(http_host, api_port))
+    _case(
+        "V5",
+        "GET /api/v1 → 版本 + 7 端点清单",
+        lambda: _verify_api_root(http_host, api_port),
+    )
 
     # ============================================================= V6: GET /api/v1/task-types
-    _case("V6", "GET /api/v1/task-types → 可用任务类清单 ≥ 8",
-          lambda: _verify_task_types(http_host, api_port))
+    _case(
+        "V6",
+        "GET /api/v1/task-types → 可用任务类清单 ≥ 8",
+        lambda: _verify_task_types(http_host, api_port),
+    )
 
     # ============================================================= V7: POST /api/v1/services（动态注册）
     def _do_register() -> tuple[bool, str]:
-        status, body = _http_post(http_host, api_port, "/api/v1/services", {
-            "class": "task_engine.tasks.counter_task.CounterTask",
-            "kwargs": {"counter_name": "verify-counter"},
-            "name": post_verify_service_name,
-        })
-        return status == 201, f"status={status}, name={body.get('name') if isinstance(body, dict) else body}"
+        status, body = _http_post(
+            http_host,
+            api_port,
+            "/api/v1/services",
+            {
+                "class": "task_engine.tasks.counter_task.CounterTask",
+                "kwargs": {"counter_name": "verify-counter"},
+                "name": post_verify_service_name,
+            },
+        )
+        return (
+            status == 201,
+            f"status={status}, name={body.get('name') if isinstance(body, dict) else body}",
+        )
+
     _case("V7", "POST /api/v1/services → 201 + 新服务进入列表", _do_register)
 
     # ============================================================= V8: GET /api/v1/services/{name}（监控 + last_result）
     def _do_get_service() -> tuple[bool, str]:
-        status, body = _http_get(http_host, api_port, f"/api/v1/services/{post_verify_service_name}")
-        ok = (status == 200 and isinstance(body, dict)
-              and "snapshot" in body and "last_result" in body)
+        status, body = _http_get(
+            http_host, api_port, f"/api/v1/services/{post_verify_service_name}"
+        )
+        ok = (
+            status == 200
+            and isinstance(body, dict)
+            and "snapshot" in body
+            and "last_result" in body
+        )
         last_r = body.get("last_result") if isinstance(body, dict) else None
-        return ok, f"status={status}, snapshot_keys={list(body.get('snapshot', {}).keys())}, last_result={last_r}"
-    _case("V8", "GET /api/v1/services/{name} → 含 snapshot + last_result（线程安全）", _do_get_service)
+        return (
+            ok,
+            f"status={status}, snapshot_keys={list(body.get('snapshot', {}).keys())}, last_result={last_r}",
+        )
+
+    _case(
+        "V8",
+        "GET /api/v1/services/{name} → 含 snapshot + last_result（线程安全）",
+        _do_get_service,
+    )
 
     # ============================================================= V9: POST /api/v1/run（一次性异步执行）
     def _do_run_once() -> tuple[bool, str]:
-        status, body = _http_post(http_host, api_port, "/api/v1/run", {
-            "class": "task_engine.tasks.counter_task.CounterTask",
-            "kwargs": {"counter_name": "one-shot-verify"},
-        })
+        status, body = _http_post(
+            http_host,
+            api_port,
+            "/api/v1/run",
+            {
+                "class": "task_engine.tasks.counter_task.CounterTask",
+                "kwargs": {"counter_name": "one-shot-verify"},
+            },
+        )
         nonlocal post_verify_task_id
         if isinstance(body, dict) and "task_id" in body:
             post_verify_task_id = body["task_id"]
         return status == 202, f"status={status}, task_id={post_verify_task_id}"
+
     _case("V9", "POST /api/v1/run → 202 + 返回 task_id", _do_run_once)
 
     # ============================================================= V10: GET /api/v1/run/{task_id}（查一次性任务结果）
@@ -616,18 +696,31 @@ def verify_all(
             return False, "task_id 未生成（V9 可能失败）"
         # 等一下让后台线程跑完
         for _ in range(20):  # 最多等 2s
-            status, body = _http_get(http_host, api_port, f"/api/v1/run/{post_verify_task_id}")
+            status, body = _http_get(
+                http_host, api_port, f"/api/v1/run/{post_verify_task_id}"
+            )
             if isinstance(body, dict) and body.get("status") in ("done", "error"):
                 break
             time.sleep(0.1)
-        ok = (status == 200 and isinstance(body, dict) and body.get("status") in ("done", "error"))
-        return ok, f"status={status}, run_status={body.get('status') if isinstance(body, dict) else None}"
+        ok = (
+            status == 200
+            and isinstance(body, dict)
+            and body.get("status") in ("done", "error")
+        )
+        return (
+            ok,
+            f"status={status}, run_status={body.get('status') if isinstance(body, dict) else None}",
+        )
+
     _case("V10", "GET /api/v1/run/{task_id} → status=done", _do_query_run)
 
     # ============================================================= V11: DELETE /api/v1/services/{name}（优雅停止）
     def _do_delete() -> tuple[bool, str]:
-        status, body = _http_delete(http_host, api_port, f"/api/v1/services/{post_verify_service_name}")
+        status, body = _http_delete(
+            http_host, api_port, f"/api/v1/services/{post_verify_service_name}"
+        )
         return status == 200, f"status={status}, result={body}"
+
     _case("V11", "DELETE /api/v1/services/{name} → 200 + 服务移除", _do_delete)
 
     # ============================================================= 收尾
@@ -655,9 +748,11 @@ def _verify_request_from_dict() -> tuple[bool, str]:
         "request_id": "req-abc",
     }
     req = RunRequest.from_dict(raw)
-    ok = (req.class_path == raw["class"]
-          and req.kwargs == raw["kwargs"]
-          and req.request_id == raw["request_id"])
+    ok = (
+        req.class_path == raw["class"]
+        and req.kwargs == raw["kwargs"]
+        and req.request_id == raw["request_id"]
+    )
     return ok, f"class_path={req.class_path}, kwargs={req.kwargs}"
 
 
@@ -667,9 +762,16 @@ def _verify_health(host: str, port: int) -> tuple[bool, str]:
     return ok, f"status={status}, body={body}"
 
 
-def _verify_status(host: str, port: int, handles: EngineHandles | None) -> tuple[bool, str]:
+def _verify_status(
+    host: str, port: int, handles: EngineHandles | None
+) -> tuple[bool, str]:
     status, body = _http_get(host, port, "/status")
-    ok = status == 200 and isinstance(body, dict) and "services" in body and "count" in body
+    ok = (
+        status == 200
+        and isinstance(body, dict)
+        and "services" in body
+        and "count" in body
+    )
     count = body.get("count") if isinstance(body, dict) else None
     expected = len(handles.services) if handles else None
     return ok, f"status={status}, count={count}, expected={expected}"
@@ -679,16 +781,24 @@ def _verify_ready(host: str, port: int) -> tuple[bool, str]:
     status, body = _http_get(host, port, "/ready")
     # 所有服务 alive → 200；部分 dead → 503（退化，不算 fail）
     ok = status in (200, 503) and isinstance(body, dict) and "ready" in body
-    return ok, f"status={status}, ready={body.get('ready') if isinstance(body, dict) else None}"
+    return (
+        ok,
+        f"status={status}, ready={body.get('ready') if isinstance(body, dict) else None}",
+    )
 
 
 def _verify_api_root(host: str, port: int) -> tuple[bool, str]:
     status, body = _http_get(host, port, "/api/v1")
-    ok = (status == 200
-          and isinstance(body, dict)
-          and body.get("version") == "v1"
-          and len(body.get("endpoints", [])) >= 6)
-    return ok, f"status={status}, endpoints={len(body.get('endpoints', [])) if isinstance(body, dict) else 0}"
+    ok = (
+        status == 200
+        and isinstance(body, dict)
+        and body.get("version") == "v1"
+        and len(body.get("endpoints", [])) >= 6
+    )
+    return (
+        ok,
+        f"status={status}, endpoints={len(body.get('endpoints', [])) if isinstance(body, dict) else 0}",
+    )
 
 
 def _verify_task_types(host: str, port: int) -> tuple[bool, str]:
@@ -705,27 +815,46 @@ def _verify_task_types(host: str, port: int) -> tuple[bool, str]:
 # ==================================================================
 
 
-def run_demo_manual(*, http_host: str, http_port: int, api_port: int,
-                   redis_url: str | None = None, nng_url: str | None = None,
-                   once: bool = False) -> int:
+def run_demo_manual(
+    *,
+    http_host: str,
+    http_port: int,
+    api_port: int,
+    redis_url: str | None = None,
+    nng_url: str | None = None,
+    once: bool = False,
+) -> int:
     """手动构造模式 — 显式 API 教程，每个任务类直接 import。"""
     services = build_all_services()
     services += build_transport_consumers(redis_url=redis_url, nng_url=nng_url)
-    log.info("📦 Manual build: %d services → %s", len(services), [s.name for s in services])
-    _run_engine(services, http_host=http_host, http_port=http_port, api_port=api_port, once=once)
+    log.info(
+        "📦 Manual build: %d services → %s", len(services), [s.name for s in services]
+    )
+    _run_engine(
+        services, http_host=http_host, http_port=http_port, api_port=api_port, once=once
+    )
     return 0
 
 
-def run_demo_auto(*, http_host: str, http_port: int, api_port: int,
-                  redis_url: str | None = None, nng_url: str | None = None,
-                  once: bool = False) -> int:
+def run_demo_auto(
+    *,
+    http_host: str,
+    http_port: int,
+    api_port: int,
+    redis_url: str | None = None,
+    nng_url: str | None = None,
+    once: bool = False,
+) -> int:
     """自动发现模式 — discover_services 反射扫描 tasks/ 下所有 ThreadService 子类。"""
     descriptors = discover_services("task_engine.tasks")
-    log.info("📦 Auto-discovered: %d → %s", len(descriptors), [d.name for d in descriptors])
+    log.info(
+        "📦 Auto-discovered: %d → %s", len(descriptors), [d.name for d in descriptors]
+    )
 
     deps: dict[str, Any] = {}
     try:
         from task_engine.tasks.weather_task import _MockWeatherAPI
+
         deps["weather_api"] = _MockWeatherAPI()
     except ImportError:
         pass
@@ -734,7 +863,9 @@ def run_demo_auto(*, http_host: str, http_port: int, api_port: int,
         construct_service(d, extra_deps=deps) for d in descriptors
     ]
     services += build_transport_consumers(redis_url=redis_url, nng_url=nng_url)
-    _run_engine(services, http_host=http_host, http_port=http_port, api_port=api_port, once=once)
+    _run_engine(
+        services, http_host=http_host, http_port=http_port, api_port=api_port, once=once
+    )
     return 0
 
 
@@ -748,11 +879,21 @@ def run_verify(*, http_host: str, http_port: int, api_port: int) -> int:
     log.info("=" * 64)
     for c in report.cases:
         mark = "✅" if c.passed else "❌"
-        log.info("  %s %s %-40s [%6.1fms]  %s",
-                 mark, c.id, c.desc[:40], c.elapsed_ms, c.detail)
+        log.info(
+            "  %s %s %-40s [%6.1fms]  %s",
+            mark,
+            c.id,
+            c.desc[:40],
+            c.elapsed_ms,
+            c.detail,
+        )
     log.info("-" * 64)
-    log.info("  Total: %d/%d passed  →  %s",
-             report.passed, report.total, "✅ PASS" if report.ok else "❌ FAIL")
+    log.info(
+        "  Total: %d/%d passed  →  %s",
+        report.passed,
+        report.total,
+        "✅ PASS" if report.ok else "❌ FAIL",
+    )
     log.info("=" * 64)
 
     return 0 if report.ok else 1
@@ -777,8 +918,14 @@ def main(argv: list[str] | None = None) -> int:
   本文件为全体开发者的 API 使用范本，禁止引入 requests/pytest 等外部依赖。
 """,
     )
-    parser.add_argument("--auto", action="store_true", help="自动发现模式（默认手动构造）")
-    parser.add_argument("--verify", action="store_true", help="自测套件（启动 → 12 case → 打印汇总 → 退出）")
+    parser.add_argument(
+        "--auto", action="store_true", help="自动发现模式（默认手动构造）"
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="自测套件（启动 → 12 case → 打印汇总 → 退出）",
+    )
     parser.add_argument("--once", action="store_true", help="跑 3 秒后退出（快速冒烟）")
     parser.add_argument("--http-host", default="127.0.0.1")
     parser.add_argument("--http-port", type=int, default=8765)
@@ -789,16 +936,26 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.verify:
-        return run_verify(http_host=args.http_host, http_port=args.http_port, api_port=args.api_port)
+        return run_verify(
+            http_host=args.http_host, http_port=args.http_port, api_port=args.api_port
+        )
 
     if args.auto:
         return run_demo_auto(
-            http_host=args.http_host, http_port=args.http_port, api_port=args.api_port,
-            redis_url=args.redis_url, nng_url=args.nng_url, once=args.once,
+            http_host=args.http_host,
+            http_port=args.http_port,
+            api_port=args.api_port,
+            redis_url=args.redis_url,
+            nng_url=args.nng_url,
+            once=args.once,
         )
     return run_demo_manual(
-        http_host=args.http_host, http_port=args.http_port, api_port=args.api_port,
-        redis_url=args.redis_url, nng_url=args.nng_url, once=args.once,
+        http_host=args.http_host,
+        http_port=args.http_port,
+        api_port=args.api_port,
+        redis_url=args.redis_url,
+        nng_url=args.nng_url,
+        once=args.once,
     )
 
 

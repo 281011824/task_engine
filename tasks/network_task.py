@@ -7,12 +7,15 @@
 
 零外部依赖（只用 concurrent.futures / urllib）。
 """
+
 from __future__ import annotations
 
 import random
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutTimeout
+
 from task_engine import ThreadService
 
 
@@ -21,8 +24,15 @@ class NetworkTask(ThreadService):
 
     name = "network"
 
-    def __init__(self, *, urls: list[str] | None = None, request_timeout: float = 2.0,
-                 simulate_flake: bool = True, flake_probability: float = 0.3, **kwargs):
+    def __init__(
+        self,
+        *,
+        urls: list[str] | None = None,
+        request_timeout: float = 2.0,
+        simulate_flake: bool = True,
+        flake_probability: float = 0.3,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         # 默认用几个稳定的公共端点做示例
         self.urls = urls or [
@@ -50,7 +60,11 @@ class NetworkTask(ThreadService):
     def run_once(self):
         """并发请求所有 URL，汇总结果。"""
         # 模拟一个"不稳定"的服务，30% 概率让其中一个 URL 失败 — 演示退避
-        if self._simulate_flake and random.random() < self._flake_probability and len(self.urls) > 0:
+        if (
+            self._simulate_flake
+            and random.random() < self._flake_probability
+            and len(self.urls) > 0
+        ):
             # 抛异常让引擎的指数退避接管
             raise RuntimeError("simulated network flake in network_task")
 
@@ -66,15 +80,23 @@ class NetworkTask(ThreadService):
         self.last_result = {
             "total": len(results),
             "success": len(success),
-            "avg_latency_ms": round(sum(r[1] for r in success) / max(len(success), 1), 2),
+            "avg_latency_ms": round(
+                sum(r[1] for r in success) / max(len(success), 1), 2
+            ),
             "urls": [
-                {"url": r[0], "latency_ms": round(r[1], 1), "status": r[2], "error": r[3]}
+                {
+                    "url": r[0],
+                    "latency_ms": round(r[1], 1),
+                    "status": r[2],
+                    "error": r[3],
+                }
                 for r in results
             ],
         }
         self.logger.info(
             "network: %d/%d OK, avg_latency=%.1fms",
-            len(success), len(results),
+            len(success),
+            len(results),
             self.last_result["avg_latency_ms"],
         )
 

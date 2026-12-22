@@ -10,6 +10,7 @@ Worker 子进程承载实际任务线程；两者通过 ``multiprocessing.Pipe``
 
     python cli.py run --worker-process --http-port 8765 --api-port 8766 --daemon
 """
+
 from __future__ import annotations
 
 import copy
@@ -255,7 +256,9 @@ class WorkerProcess:
         try:
             self._send({**payload, "req_id": req_id})
             if not entry["event"].wait(timeout):
-                raise TimeoutError(f"worker command timed out after {timeout:.0f}s: {payload['cmd']}")
+                raise TimeoutError(
+                    f"worker command timed out after {timeout:.0f}s: {payload['cmd']}"
+                )
         finally:
             with self._lock:
                 self._pending.pop(req_id, None)
@@ -265,7 +268,11 @@ class WorkerProcess:
             raise RuntimeError("worker returned no response")
         if not response.get("ok", False):
             error = str(response.get("error", "worker command failed"))
-            if response.get("error_type") in ("TypeError", "ValueError", "ParamContractError"):
+            if response.get("error_type") in (
+                "TypeError",
+                "ValueError",
+                "ParamContractError",
+            ):
                 raise ValueError(error)
             raise RuntimeError(error)
         return response
@@ -304,7 +311,7 @@ class WorkerProcess:
             self._read_until_dead()
             proc = self._proc
             if proc is not None:
-                proc.join(1.0)   # 回收僵尸进程
+                proc.join(1.0)  # 回收僵尸进程
             self._fail_pending("worker exited before responding")
             if self._stop_event.is_set():
                 break
@@ -312,10 +319,12 @@ class WorkerProcess:
             if restarts > _MAX_RESTARTS:
                 logger.critical("worker crashed %d times, giving up", _MAX_RESTARTS)
                 break
-            delay = min(2 ** restarts, 10)
+            delay = min(2**restarts, 10)
             logger.error(
                 "worker exited unexpectedly (restart %d/%d in %ds)",
-                restarts, _MAX_RESTARTS, delay,
+                restarts,
+                _MAX_RESTARTS,
+                delay,
             )
             self._mark_all_dead()
             self._stop_event.wait(delay)
@@ -369,10 +378,7 @@ class WorkerProcess:
                 if conn is None or not conn.poll(0.2):
                     if proc is not None and not proc.is_alive():
                         return
-                    if (
-                        time.time() - self._last_heartbeat
-                        > self._heartbeat_timeout
-                    ):
+                    if time.time() - self._last_heartbeat > self._heartbeat_timeout:
                         logger.error("worker heartbeat timeout, terminating")
                         if proc is not None:
                             proc.terminate()
@@ -426,6 +432,7 @@ def _build_deps() -> dict[str, Any]:
     deps: dict[str, Any] = {}
     try:
         from task_engine.tasks.weather_task import _MockWeatherAPI
+
         deps["weather_api"] = _MockWeatherAPI()
     except ImportError:
         pass
@@ -560,14 +567,26 @@ def _worker_main(
             if cmd == "shutdown":
                 break
             if cmd == "snapshot":
-                send({"type": "response", "req_id": req_id, "ok": True,
-                      "services": snapshot_all()})
+                send(
+                    {
+                        "type": "response",
+                        "req_id": req_id,
+                        "ok": True,
+                        "services": snapshot_all(),
+                    }
+                )
             elif cmd in ("pause_service", "resume_service", "stop_service"):
                 name = str(message.get("name", ""))
                 svc = services.get(name)
                 if svc is None:
-                    send({"type": "response", "req_id": req_id, "ok": False,
-                          "error": f"service not found: {name}"})
+                    send(
+                        {
+                            "type": "response",
+                            "req_id": req_id,
+                            "ok": False,
+                            "error": f"service not found: {name}",
+                        }
+                    )
                     continue
                 if cmd == "pause_service":
                     svc.pause()
@@ -578,8 +597,14 @@ def _worker_main(
                         svc.stop()
                     finally:
                         services.pop(name, None)
-                send({"type": "response", "req_id": req_id, "ok": True,
-                      "snapshot": {**svc.snapshot(), "alive": svc.alive}})
+                send(
+                    {
+                        "type": "response",
+                        "req_id": req_id,
+                        "ok": True,
+                        "snapshot": {**svc.snapshot(), "alive": svc.alive},
+                    }
+                )
             elif cmd == "create_service":
                 name = str(message.get("name", ""))
                 try:
@@ -595,17 +620,36 @@ def _worker_main(
                     svc = _build_service(spec, deps)
                     start_service(name, svc)
                 except Exception as exc:
-                    send({"type": "response", "req_id": req_id, "ok": False,
-                          "error": str(exc), "error_type": type(exc).__name__})
+                    send(
+                        {
+                            "type": "response",
+                            "req_id": req_id,
+                            "ok": False,
+                            "error": str(exc),
+                            "error_type": type(exc).__name__,
+                        }
+                    )
                 else:
-                    send({"type": "response", "req_id": req_id, "ok": True,
-                          "snapshot": {**svc.snapshot(), "alive": svc.alive}})
+                    send(
+                        {
+                            "type": "response",
+                            "req_id": req_id,
+                            "ok": True,
+                            "snapshot": {**svc.snapshot(), "alive": svc.alive},
+                        }
+                    )
             elif cmd == "run_service_once":
                 name = str(message.get("name", ""))
                 svc = services.get(name)
                 if svc is None:
-                    send({"type": "response", "req_id": req_id, "ok": False,
-                          "error": f"service not found: {name}"})
+                    send(
+                        {
+                            "type": "response",
+                            "req_id": req_id,
+                            "ok": False,
+                            "error": f"service not found: {name}",
+                        }
+                    )
                 else:
                     _run_async(send, req_id, svc.execute_once)
             elif cmd == "run_class_once":
@@ -615,13 +659,26 @@ def _worker_main(
                     cls = _load_class(class_path)
                     temp = cls(**kwargs)
                 except Exception as exc:
-                    send({"type": "response", "req_id": req_id, "ok": False,
-                          "error": str(exc), "error_type": type(exc).__name__})
+                    send(
+                        {
+                            "type": "response",
+                            "req_id": req_id,
+                            "ok": False,
+                            "error": str(exc),
+                            "error_type": type(exc).__name__,
+                        }
+                    )
                 else:
                     _run_async(send, req_id, temp.execute_once)
             else:
-                send({"type": "response", "req_id": req_id, "ok": False,
-                      "error": f"unknown command: {cmd}"})
+                send(
+                    {
+                        "type": "response",
+                        "req_id": req_id,
+                        "ok": False,
+                        "error": f"unknown command: {cmd}",
+                    }
+                )
 
         now = time.time()
         if now - last_heartbeat >= _HEARTBEAT_INTERVAL:
@@ -647,14 +704,25 @@ def _run_async(send, req_id: str, func) -> None:
         try:
             result = func()
         except Exception as exc:
-            send({"type": "response", "req_id": req_id, "ok": False,
-                  "error": f"{type(exc).__name__}: {exc}"})
+            send(
+                {
+                    "type": "response",
+                    "req_id": req_id,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
             return
         try:
-            send({"type": "response", "req_id": req_id, "ok": True,
-                  "result": result})
+            send({"type": "response", "req_id": req_id, "ok": True, "result": result})
         except Exception as exc:  # 结果不可 pickle 时显式报错，而不是断开连接
-            send({"type": "response", "req_id": req_id, "ok": False,
-                  "error": f"result not serializable: {type(exc).__name__}: {exc}"})
+            send(
+                {
+                    "type": "response",
+                    "req_id": req_id,
+                    "ok": False,
+                    "error": f"result not serializable: {type(exc).__name__}: {exc}",
+                }
+            )
 
     threading.Thread(target=runner, name="worker-run-once", daemon=True).start()

@@ -1,4 +1,5 @@
 """通用 SSE 输出工具；不包含任何业务语义。"""
+
 from __future__ import annotations
 
 import json
@@ -22,7 +23,9 @@ def start(handler) -> bool:
         return False
 
 
-def send(handler, event: str, data: dict[str, Any], event_id: int | None = None) -> bool:
+def send(
+    handler, event: str, data: dict[str, Any], event_id: int | None = None
+) -> bool:
     lines = []
     if event_id is not None:
         lines.append(f"id: {event_id}")

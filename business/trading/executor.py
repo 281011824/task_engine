@@ -1,4 +1,5 @@
 """订单出口：有界队列 + 独立发送线程 + 限速 + 失败即刹车。"""
+
 from __future__ import annotations
 
 import json
@@ -80,7 +81,9 @@ class OrderExecutor:
             self._publish(intent.account, event)
             cancelled += 1
         if cancelled:
-            log.warning("order executor stopped with %d queued intents canceled", cancelled)
+            log.warning(
+                "order executor stopped with %d queued intents canceled", cancelled
+            )
 
     @property
     def queue_depth(self) -> int:
@@ -127,9 +130,7 @@ class OrderExecutor:
     def _xadd(self, event: dict[str, Any]) -> None:
         client = self._redis()
         body = json.dumps(event, ensure_ascii=False)
-        client.xadd(
-            self._stream, {"payload": body}, maxlen=100_000, approximate=True
-        )
+        client.xadd(self._stream, {"payload": body}, maxlen=100_000, approximate=True)
 
     def _redis(self):
         with self._lock:

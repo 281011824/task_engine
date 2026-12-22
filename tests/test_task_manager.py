@@ -15,6 +15,7 @@
   cd /opt/stock_pro
   PYTHONPATH=. python task_engine/tests/test_task_manager.py
 """
+
 from __future__ import annotations
 
 import json
@@ -29,13 +30,16 @@ if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 from task_engine import ThreadService
-from task_engine.core.task_manager import TaskManager, TaskStatus, TaskEntry, MAX_TASK_ENTRIES
+from task_engine.core.task_manager import (
+    TaskManager,
+)
 
 
 # ================================================================== 辅助
 # ==================================================================
 class _FakeService(ThreadService):
     """最小 ThreadService 子类（无 run_once 行为，只用来测委托）。"""
+
     name = "fake"
 
     def run_once(self) -> None:
@@ -70,8 +74,10 @@ def test_state_transitions() -> None:
 
     _assert_ok(mgr.mark_running(tid) is True, "mark_running → True")
     _assert_ok(mgr.get_task(tid)["status"] == "running", "→ RUNNING")
-    _assert_ok(mgr._metrics["tasks_pending"] == 0 and mgr._metrics["tasks_running"] == 1,
-               "metrics: pending-1 running+1")
+    _assert_ok(
+        mgr._metrics["tasks_pending"] == 0 and mgr._metrics["tasks_running"] == 1,
+        "metrics: pending-1 running+1",
+    )
 
     _assert_ok(mgr.mark_paused(tid) is True, "mark_paused → True")
     _assert_ok(mgr.get_task(tid)["status"] == "paused", "→ PAUSED")
@@ -144,17 +150,31 @@ def test_metrics_consistency() -> None:
 
     # 迁移: 2→running, 1→error, 2→terminated
     tids = list(mgr._tasks.keys())
-    mgr.mark_running(tids[0]); mgr.mark_running(tids[1])
+    mgr.mark_running(tids[0])
+    mgr.mark_running(tids[1])
     mgr.mark_error(tids[2], error="x")
-    mgr.mark_terminated(tids[3]); mgr.mark_terminated(tids[4])
+    mgr.mark_terminated(tids[3])
+    mgr.mark_terminated(tids[4])
 
     m = mgr.metrics_snapshot()
-    sum_states = (m["tasks_pending"] + m["tasks_running"] + m["tasks_paused"]
-                  + m["tasks_done"] + m["tasks_error"] + m["tasks_terminated"])
-    _assert_ok(sum_states == m["tasks_total"],
-               f"sum_states({sum_states}) == tasks_total({m['tasks_total']})")
-    _assert_ok(m["tasks_running"] == 2 and m["tasks_error"] == 1 and m["tasks_terminated"] == 2,
-               "状态分桶正确")
+    sum_states = (
+        m["tasks_pending"]
+        + m["tasks_running"]
+        + m["tasks_paused"]
+        + m["tasks_done"]
+        + m["tasks_error"]
+        + m["tasks_terminated"]
+    )
+    _assert_ok(
+        sum_states == m["tasks_total"],
+        f"sum_states({sum_states}) == tasks_total({m['tasks_total']})",
+    )
+    _assert_ok(
+        m["tasks_running"] == 2
+        and m["tasks_error"] == 1
+        and m["tasks_terminated"] == 2,
+        "状态分桶正确",
+    )
 
 
 # ================================================================== 5. get_task / list_tasks / cleanup_old_tasks
@@ -175,7 +195,10 @@ def test_query_and_cleanup() -> None:
     # 把 t1 变 DONE
     mgr.mark_done(t1, result={})
     _assert_ok(len(mgr.list_tasks()) == 1, "list_tasks 不含 done")
-    _assert_ok(len(mgr.list_tasks(include_terminal=True)) == 2, "list_tasks(include_terminal) = 2")
+    _assert_ok(
+        len(mgr.list_tasks(include_terminal=True)) == 2,
+        "list_tasks(include_terminal) = 2",
+    )
 
     # cleanup_old_tasks: 把 finished_at 改到 2h 前 → 应被清理
     with mgr._lock:
@@ -196,6 +219,7 @@ def test_max_entries_autocleanup() -> None:
     mgr = _make_mgr()
     # 临时把 MAX 调到 20 方便测
     import task_engine.core.task_manager as tm_mod
+
     old_max = tm_mod.MAX_TASK_ENTRIES
     tm_mod.MAX_TASK_ENTRIES = 20
 
@@ -213,8 +237,10 @@ def test_max_entries_autocleanup() -> None:
         for _ in range(12):
             mgr.register_task("new")
 
-        _assert_ok(len(mgr._tasks) <= tm_mod.MAX_TASK_ENTRIES,
-                   f"entry_count={len(mgr._tasks)} ≤ MAX={tm_mod.MAX_TASK_ENTRIES}")
+        _assert_ok(
+            len(mgr._tasks) <= tm_mod.MAX_TASK_ENTRIES,
+            f"entry_count={len(mgr._tasks)} ≤ MAX={tm_mod.MAX_TASK_ENTRIES}",
+        )
         # old 应该被清掉, new 应该保留
         all_gone = all(mgr.get_task(t) is None for t in old_ids)
         _assert_ok(all_gone, "旧 DONE 任务已被自动清理")
@@ -236,11 +262,16 @@ def test_service_delegation() -> None:
 
     # list_services
     lst = mgr.list_services()
-    _assert_ok(len(lst) == 2 and lst[0]["name"] in ("svc_a", "svc_b"), "list_services 2 个")
+    _assert_ok(
+        len(lst) == 2 and lst[0]["name"] in ("svc_a", "svc_b"), "list_services 2 个"
+    )
 
     # query_service
     q = mgr.query_service("svc_a")
-    _assert_ok(q is not None and q["name"] == "svc_a" and "runs" in q, "query_service 含 snapshot")
+    _assert_ok(
+        q is not None and q["name"] == "svc_a" and "runs" in q,
+        "query_service 含 snapshot",
+    )
 
     # pause
     _assert_ok(mgr.pause_service("svc_a") is True, "pause_service ok")
@@ -285,7 +316,10 @@ def test_pub_notifications() -> None:
     mgr.pause_service("svc")
     mgr.resume_service("svc")
 
-    _assert_ok(len(sent) >= 5, f"至少 5 条 PUB (3 task 状态 + 2 service 状态), 实际 {len(sent)}")
+    _assert_ok(
+        len(sent) >= 5,
+        f"至少 5 条 PUB (3 task 状态 + 2 service 状态), 实际 {len(sent)}",
+    )
 
     # 验证 payload 字段结构
     for raw in sent:
@@ -334,13 +368,15 @@ def test_concurrent_safety() -> None:
     elapsed = (time.time() - t0) * 1000
 
     _assert_ok(not errors, f"无线程安全异常 (errors={errors})")
-    _assert_ok(len(mgr._tasks) == 10, f"10 个 task 都注册了")
+    _assert_ok(len(mgr._tasks) == 10, "10 个 task 都注册了")
     # 所有任务都已 DONE (终态)
     all_done = all(e.status.is_terminal() for e in mgr._tasks.values())
     _assert_ok(all_done, "全部 mark_done 成功 → 终态")
     m = mgr.metrics_snapshot()
-    _assert_ok(m["tasks_total"] == 10 and m["tasks_done"] == 10 and m["entry_count"] == 10,
-               f"metrics: total={m['tasks_total']}, done={m['tasks_done']}, entry_count={m['entry_count']}")
+    _assert_ok(
+        m["tasks_total"] == 10 and m["tasks_done"] == 10 and m["entry_count"] == 10,
+        f"metrics: total={m['tasks_total']}, done={m['tasks_done']}, entry_count={m['entry_count']}",
+    )
     print(f"  📈 10 线程 register+running+done 耗时 {elapsed:.0f}ms")
 
 

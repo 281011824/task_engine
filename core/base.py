@@ -16,10 +16,11 @@
         def idle_seconds(self) -> float:
             return 10.0  # 每 10 秒跑一次
 """
+
 from __future__ import annotations
 
-import copy
 import asyncio
+import copy
 import functools
 import inspect
 import logging
@@ -28,7 +29,7 @@ import time
 import traceback
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any
 
 from .history import RunHistoryStore
 from .params import TaskParams, build_params
@@ -37,6 +38,7 @@ from .params import TaskParams, build_params
 def _history_recorded(func):
     """包装 run_once：记录耗时/结果/异常，再把原返回值或异常透传给调用方。"""
     if inspect.iscoroutinefunction(func):
+
         @functools.wraps(func)
         async def async_wrapper(self, *args: Any, **kwargs: Any) -> Any:
             started = time.perf_counter()
@@ -152,18 +154,20 @@ class ThreadService(ABC):
         self._max_backoff = max(max_backoff_seconds, 1.0)
         self._recovery_on_success = recovery_on_success
         self._stop_event = threading.Event()
-        self._pause_event = threading.Event()      # 🔧 暂停控制：set=运行中(未暂停), clear=暂停
-        self._pause_event.set()                    # 初始 = 未暂停
-        self._paused = False                       # 当前状态标志（线程安全读取）
-        self._thread: Optional[threading.Thread] = None
-        self._abandoned = False                    # M-5: 上次 stop 超时，禁止重启
-        self._lifecycle_lock = threading.RLock()    # M-5: 串行化 start/stop，避免并发双启
-        self._metrics_lock = threading.Lock()      # run_count / error_count 跨线程读写保护
+        self._pause_event = (
+            threading.Event()
+        )  # 🔧 暂停控制：set=运行中(未暂停), clear=暂停
+        self._pause_event.set()  # 初始 = 未暂停
+        self._paused = False  # 当前状态标志（线程安全读取）
+        self._thread: threading.Thread | None = None
+        self._abandoned = False  # M-5: 上次 stop 超时，禁止重启
+        self._lifecycle_lock = threading.RLock()  # M-5: 串行化 start/stop，避免并发双启
+        self._metrics_lock = threading.Lock()  # run_count / error_count 跨线程读写保护
         # 监控指标（HealthServer / 外部轮询会读）
         self.run_count = 0
         self.error_count = 0
-        self.last_result: Optional[object] = None  # 子类可以填 run_once 的产物
-        self.last_elapsed_ms = 0.0                  # 🆕 最近一次执行耗时（扩缩容采样用）
+        self.last_result: object | None = None  # 子类可以填 run_once 的产物
+        self.last_elapsed_ms = 0.0  # 🆕 最近一次执行耗时（扩缩容采样用）
 
         # 🆕 运行历史：启用时恢复上次成功结果，便于重启后继续查看
         self._history = RunHistoryStore.from_env()
@@ -171,7 +175,9 @@ class ThreadService(ABC):
             try:
                 previous = self._history.last_result(self.name)
             except Exception:
-                self.logger.exception("load history last_result failed for %s", self.name)
+                self.logger.exception(
+                    "load history last_result failed for %s", self.name
+                )
             else:
                 if previous is not None:
                     self.last_result = previous
@@ -189,7 +195,8 @@ class ThreadService(ABC):
                 return False
             if self._abandoned:
                 self.logger.error(
-                    "%s 上次停止超时且旧线程仍存活，禁止重启；请重建实例", self.name,
+                    "%s 上次停止超时且旧线程仍存活，禁止重启；请重建实例",
+                    self.name,
                 )
                 return False
             self._stop_event.clear()
@@ -217,12 +224,18 @@ class ThreadService(ABC):
                     self._abandoned = True
                     self.logger.error(
                         "%s did not stop within %.1fs (daemon, abandoned; restart disabled)",
-                        self.name, self._stop_timeout,
+                        self.name,
+                        self._stop_timeout,
                     )
                 else:
                     self._thread = None
             snap = self.snapshot()
-            self.logger.info("%s stopped (runs=%s errors=%s)", self.name, snap["runs"], snap["errors"])
+            self.logger.info(
+                "%s stopped (runs=%s errors=%s)",
+                self.name,
+                snap["runs"],
+                snap["errors"],
+            )
 
     @property
     def alive(self) -> bool:
@@ -284,7 +297,9 @@ class ThreadService(ABC):
                 self.name,
                 ok=ok,
                 started_at=started_at,
-                finished_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                finished_at=datetime.now(timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ),
                 elapsed_ms=(time.perf_counter() - started) * 1000,
                 result=payload,
                 error=error,
@@ -328,7 +343,8 @@ class ThreadService(ABC):
                         if consecutive_errors > 0 and self._recovery_on_success:
                             self.logger.info(
                                 "%s recovered from %d consecutive errors",
-                                self.name, consecutive_errors,
+                                self.name,
+                                consecutive_errors,
                             )
                         consecutive_errors = 0
                     except Exception:
@@ -349,7 +365,8 @@ class ThreadService(ABC):
                             self.error_count += 1
                         self.logger.warning(
                             "%s idle_seconds() returned negative (%.3fs), clamp to 0.1s",
-                            self.name, raw_delay,
+                            self.name,
+                            raw_delay,
                         )
                         delay = 0.1
                     else:
@@ -374,7 +391,9 @@ class ThreadService(ABC):
             # 这里打 critical 让运维有日志可查，而不是静默退出。
             self.logger.critical(
                 "%s _loop terminated abnormally: %s (%s)",
-                self.name, exc, type(exc).__name__,
+                self.name,
+                exc,
+                type(exc).__name__,
             )
             with self._metrics_lock:
                 self.error_count += 1

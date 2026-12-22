@@ -21,6 +21,7 @@
 
 退出码: 0=全部通过；1=有失败项；2=参数/依赖错误。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -96,8 +97,11 @@ def case_http_services(base: str, token: str, timeout: float) -> int:
 
 def case_http_run(base: str, token: str, timeout: float) -> None:
     code, body = _http(
-        "POST", f"{base}/api/v1/run",
-        {"class": DEFAULT_CLASS}, token=token, timeout=timeout,
+        "POST",
+        f"{base}/api/v1/run",
+        {"class": DEFAULT_CLASS},
+        token=token,
+        timeout=timeout,
     )
     if code not in (200, 202):
         raise RuntimeError(f"POST /api/v1/run -> {code}: {body[:200]!r}")
@@ -110,7 +114,9 @@ def case_http_run(base: str, token: str, timeout: float) -> None:
     status = "pending"
     result: Any = None
     while time.monotonic() < deadline:
-        code, body = _http("GET", f"{base}/api/v1/run/{task_id}", token=token, timeout=timeout)
+        code, body = _http(
+            "GET", f"{base}/api/v1/run/{task_id}", token=token, timeout=timeout
+        )
         if code != 200:
             raise RuntimeError(f"GET /api/v1/run/{task_id} -> {code}: {body[:200]!r}")
         data = _json(body)
@@ -124,7 +130,9 @@ def case_http_run(base: str, token: str, timeout: float) -> None:
     print(f"  PASS  POST /api/v1/run -> {task_id} status=done result={result}")
 
 
-def case_nng(host: str, pull_port: int, pub_port: int, timeout: float, warmup: float) -> None:
+def case_nng(
+    host: str, pull_port: int, pub_port: int, timeout: float, warmup: float
+) -> None:
     try:
         import pynng
     except ImportError as exc:
@@ -168,12 +176,12 @@ def case_nng(host: str, pull_port: int, pub_port: int, timeout: float, warmup: f
                 continue
             if record.get("status") != "done":
                 raise RuntimeError(f"NNG 任务失败: {record}")
-            print(f"  PASS  NNG {host}:{pull_port} -> {request_id} "
-                  f"status=done result={record.get('result')}")
+            print(
+                f"  PASS  NNG {host}:{pull_port} -> {request_id} "
+                f"status=done result={record.get('result')}"
+            )
             return
-        raise RuntimeError(
-            "NNG 结果超时；服务端需加 --nng-result-pub tcp://*:16401"
-        )
+        raise RuntimeError("NNG 结果超时；服务端需加 --nng-result-pub tcp://*:16401")
     finally:
         push.close()
         sub.close()
@@ -182,16 +190,25 @@ def case_nng(host: str, pull_port: int, pub_port: int, timeout: float, warmup: f
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="task_engine 远程链路冒烟客户端")
     parser.add_argument("--host", default=os.getenv("REMOTE_HOST", "10.66.0.2"))
-    parser.add_argument("--http-url", default=os.getenv("REMOTE_HTTP_URL", ""),
-                        help="默认 http://<host>（走 nginx 80）；可改成 http://host:8766")
-    parser.add_argument("--nng-pull-port", type=int,
-                        default=int(os.getenv("REMOTE_NNG_PULL", "16400")))
-    parser.add_argument("--nng-pub-port", type=int,
-                        default=int(os.getenv("REMOTE_NNG_PUB", "16401")))
+    parser.add_argument(
+        "--http-url",
+        default=os.getenv("REMOTE_HTTP_URL", ""),
+        help="默认 http://<host>（走 nginx 80）；可改成 http://host:8766",
+    )
+    parser.add_argument(
+        "--nng-pull-port", type=int, default=int(os.getenv("REMOTE_NNG_PULL", "16400"))
+    )
+    parser.add_argument(
+        "--nng-pub-port", type=int, default=int(os.getenv("REMOTE_NNG_PUB", "16401"))
+    )
     parser.add_argument("--auth-token", default=os.getenv("REMOTE_AUTH_TOKEN", ""))
     parser.add_argument("--timeout", type=float, default=10.0)
-    parser.add_argument("--warmup", type=float, default=1.0,
-                        help="NNG PUB/SUB 订阅预热秒数（按网络质量调整）")
+    parser.add_argument(
+        "--warmup",
+        type=float,
+        default=1.0,
+        help="NNG PUB/SUB 订阅预热秒数（按网络质量调整）",
+    )
     parser.add_argument("--skip-nng", action="store_true", help="只测 HTTP 链路")
     args = parser.parse_args(argv)
 
@@ -199,9 +216,10 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 64)
     print("  task_engine 远程链路冒烟")
     print(f"  HTTP: {base}")
-    print(f"  NNG : {args.host}:{args.nng_pull_port} -> "
-          f"{args.host}:{args.nng_pub_port}"
-          + ("（已跳过）" if args.skip_nng else ""))
+    print(
+        f"  NNG : {args.host}:{args.nng_pull_port} -> "
+        f"{args.host}:{args.nng_pub_port}" + ("（已跳过）" if args.skip_nng else "")
+    )
     print(f"  auth_token: {'已配置' if args.auth_token else '未配置'}")
     print("=" * 64)
 
@@ -212,14 +230,21 @@ def main(argv: list[str] | None = None) -> int:
         case_http_run(base, args.auth_token, args.timeout)
     except RuntimeError as exc:
         print(f"  FAIL  HTTP 链路: {exc}")
-        print("        检查：10.66.0.2 的 nginx 容器是否 healthy；"
-              "curl http://10.66.0.2/health")
+        print(
+            "        检查：10.66.0.2 的 nginx 容器是否 healthy；"
+            "curl http://10.66.0.2/health"
+        )
         failures += 1
 
     if not args.skip_nng:
         try:
-            case_nng(args.host, args.nng_pull_port, args.nng_pub_port,
-                     args.timeout, args.warmup)
+            case_nng(
+                args.host,
+                args.nng_pull_port,
+                args.nng_pub_port,
+                args.timeout,
+                args.warmup,
+            )
         except RuntimeError as exc:
             print(f"  FAIL  NNG 链路: {exc}")
             failures += 1

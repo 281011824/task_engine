@@ -11,6 +11,7 @@
         --history-db task_io_logs/run_history.db \
         --backup-dir /var/backups/task_engine --keep 7
 """
+
 from __future__ import annotations
 
 import argparse
@@ -75,20 +76,27 @@ def prune(backup_dir: Path, stem: str, keep: int) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="task_engine SQLite checkpoint / backup")
+    parser = argparse.ArgumentParser(
+        description="task_engine SQLite checkpoint / backup"
+    )
     parser.add_argument("--job-db", default="task_io_logs/jobs.db")
     parser.add_argument("--history-db", default="task_io_logs/run_history.db")
-    parser.add_argument("--backup-dir", default="",
-                        help="备份目录；为空则只做 checkpoint")
-    parser.add_argument("--keep", type=int, default=7,
-                        help="每种数据库保留的备份份数，默认 7")
-    parser.add_argument("--checkpoint-mode", default="PASSIVE",
-                        choices=sorted(_CHECKPOINT_MODES))
+    parser.add_argument(
+        "--backup-dir", default="", help="备份目录；为空则只做 checkpoint"
+    )
+    parser.add_argument(
+        "--keep", type=int, default=7, help="每种数据库保留的备份份数，默认 7"
+    )
+    parser.add_argument(
+        "--checkpoint-mode", default="PASSIVE", choices=sorted(_CHECKPOINT_MODES)
+    )
     args = parser.parse_args(argv)
 
     mode = args.checkpoint_mode.upper()
     report: dict = {"checkpoint": [], "backup": [], "skipped": [], "errors": []}
-    backup_dir = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
+    backup_dir = (
+        Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
+    )
 
     for label, raw in (("jobs", args.job_db), ("history", args.history_db)):
         if not _enabled(raw):
@@ -96,16 +104,22 @@ def main(argv: list[str] | None = None) -> int:
             continue
         path = Path(raw).expanduser().resolve()
         if not path.exists():
-            report["errors"].append({"db": label, "path": str(path), "error": "not found"})
+            report["errors"].append(
+                {"db": label, "path": str(path), "error": "not found"}
+            )
             continue
         try:
             report["checkpoint"].append(checkpoint(path, mode))
             if backup_dir is not None:
                 target = backup(path, backup_dir)
                 removed = prune(backup_dir, path.stem, args.keep)
-                report["backup"].append({
-                    "db": label, "file": str(target), "pruned": removed,
-                })
+                report["backup"].append(
+                    {
+                        "db": label,
+                        "file": str(target),
+                        "pruned": removed,
+                    }
+                )
         except sqlite3.Error as exc:
             report["errors"].append({"db": label, "path": str(path), "error": str(exc)})
 

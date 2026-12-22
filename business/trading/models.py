@@ -1,4 +1,5 @@
 """交易热路径的数据模型与输入校验。"""
+
 from __future__ import annotations
 
 import uuid
@@ -44,7 +45,9 @@ class Rule:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Rule:
-        return cls(**{key: data[key] for key in cls.__dataclass_fields__ if key in data})
+        return cls(
+            **{key: data[key] for key in cls.__dataclass_fields__ if key in data}
+        )
 
 
 @dataclass(frozen=True)
@@ -101,9 +104,13 @@ def parse_rule(payload: dict[str, Any]) -> Rule:
     take_profit = (
         _positive(take_profit, "take_profit") if take_profit is not None else None
     )
-    trailing = _positive(trailing, "trailing_distance") if trailing is not None else None
+    trailing = (
+        _positive(trailing, "trailing_distance") if trailing is not None else None
+    )
     if stop_loss is None and take_profit is None and trailing is None:
-        raise ValueError("need at least one of stop_loss / take_profit / trailing_distance")
+        raise ValueError(
+            "need at least one of stop_loss / take_profit / trailing_distance"
+        )
 
     if side == "long":
         if stop_loss is not None and stop_loss >= entry_price:

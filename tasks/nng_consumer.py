@@ -14,6 +14,7 @@ NNG 模式说明：
   - PULL 模式（默认）：引擎是 Pull socket，生产者 PUSH 进来 → 可靠、有背压
   - SUB 模式：引擎是 Sub socket，生产者 PUB 广播 → 简单但无 ACK、可能丢消息
 """
+
 from __future__ import annotations
 
 import json
@@ -37,7 +38,9 @@ _NNG_AVAILABLE = nng is not None
 
 # 超时异常类 — pynng 0.9.0 抛 pynng.Timeout，旧版抛 nng.SocketTimeout
 if nng is not None:
-    _TIMEOUT_EXCEPTION = getattr(nng, "Timeout", getattr(nng, "SocketTimeout", TimeoutError))
+    _TIMEOUT_EXCEPTION = getattr(
+        nng, "Timeout", getattr(nng, "SocketTimeout", TimeoutError)
+    )
 else:
     _TIMEOUT_EXCEPTION = TimeoutError
 
@@ -76,7 +79,9 @@ class NngConsumerTask(ThreadService):
         if not _NNG_AVAILABLE:
             # 没装依赖：把 name 设空 → discover_services 自动跳过
             self.name = ""
-            self.logger.warning("pynng package not installed — NngConsumerTask disabled (use pip install pynng)")
+            self.logger.warning(
+                "pynng package not installed — NngConsumerTask disabled (use pip install pynng)"
+            )
             return
 
         # 主 socket
@@ -101,7 +106,9 @@ class NngConsumerTask(ThreadService):
             self._sock.recv_timeout = self._recv_timeout_ms
             self.logger.info(
                 "nng_consumer: %s %s, topic=%s",
-                self._socket_type, bind_url or connect_url, self._topic,
+                self._socket_type,
+                bind_url or connect_url,
+                self._topic,
             )
         except Exception as exc:
             self.logger.error("nng_consumer: init failed: %s", exc)
@@ -139,9 +146,11 @@ class NngConsumerTask(ThreadService):
 
         # SUB 模式下消息带 topic prefix → 去掉
         if self._socket_type == "sub" and isinstance(raw, bytes):
-            topic_bytes = self._topic.encode() if isinstance(self._topic, str) else self._topic
+            topic_bytes = (
+                self._topic.encode() if isinstance(self._topic, str) else self._topic
+            )
             if raw.startswith(topic_bytes):
-                raw = raw[len(topic_bytes):]
+                raw = raw[len(topic_bytes) :]
 
         # 解析 JSON
         try:
@@ -162,13 +171,18 @@ class NngConsumerTask(ThreadService):
         except Exception as exc:
             # M-1：非对象 JSON / 构造异常等必须在此拦截，不能逃出 run_once
             self.logger.error("nng_consumer: message rejected: %s", exc)
-            self.last_result = {"last_status": "error", "last_error": type(exc).__name__}
+            self.last_result = {
+                "last_status": "error",
+                "last_error": type(exc).__name__,
+            }
             return
 
         # 结果回传
         if self._result_pub is not None and req.request_id:
             try:
-                payload_bytes = json.dumps(result.to_dict(), ensure_ascii=False).encode("utf-8")
+                payload_bytes = json.dumps(result.to_dict(), ensure_ascii=False).encode(
+                    "utf-8"
+                )
                 self._result_pub.send(payload_bytes)
             except Exception as exc:
                 self.logger.error("nng_consumer: result send failed: %s", exc)

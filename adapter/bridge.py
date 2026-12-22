@@ -31,19 +31,15 @@ import datetime as _dt
 import inspect
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 # ------------------------------------------------------------------ task_engine 核心（零修改）
 from task_engine.core.base import ThreadService as _TaskEngineThreadService
-from task_engine.core.registry import (
-    ServiceDescriptor as _ServiceDescriptor,
-    construct_service as _task_engine_construct_service,
-    discover_services as _task_engine_discover_services,
-)
-
+from task_engine.core.registry import ServiceDescriptor as _ServiceDescriptor
 
 # ================================================================== StockServiceBase
 # ==================================================================
+
 
 class StockServiceBase(_TaskEngineThreadService):
     """桥接 stock_services TaskSchedule 调度语义 + task_engine 线程安全能力。
@@ -91,8 +87,8 @@ class StockServiceBase(_TaskEngineThreadService):
         max_backoff_seconds: float = 30.0,
         recovery_on_success: bool = True,
         # ===== 桥接层参数 =====
-        schedule: Any = None,          # TaskSchedule frozen dataclass
-        calendar: Any = None,          # TradingCalendar
+        schedule: Any = None,  # TaskSchedule frozen dataclass
+        calendar: Any = None,  # TradingCalendar
         # ===== stock_services 五依赖池（按构造器签名匹配注入）=====
         db: Any = None,
         snapshots: Any = None,
@@ -149,9 +145,6 @@ class StockServiceBase(_TaskEngineThreadService):
         # 正常路径：用 TradingCalendar 判断交易时段
         try:
             now = _dt.datetime.now()
-            work_windows = getattr(self._schedule, "work_windows", None)
-            trading_day_only = getattr(self._schedule, "trading_day_only", True)
-
             # worktime.py TradingCalendar.is_trading_time 只接受 (moment=None)，
             # work_windows 和 trading_day_only 已在构造函数中存入 self._windows / self._require_trading_day
             if self._calendar.is_trading_time(now):
@@ -160,15 +153,19 @@ class StockServiceBase(_TaskEngineThreadService):
                 in_work = False
         except Exception:
             # 交易日历异常不能杀死线程 → 安全降级：按 interval 继续
-            self.logger.exception("%s calendar.is_trading_time failed, fallback interval",
-                                  self.name)
+            self.logger.exception(
+                "%s calendar.is_trading_time failed, fallback interval", self.name
+            )
             return getattr(self._schedule, "interval", 1.0)
 
         # 边界日志：进入 / 退出执行时段
         if in_work != self._last_in_work_window:
             if in_work:
-                self.logger.info("%s → 进入执行时段 (interval=%.1fs)",
-                                 self.name, getattr(self._schedule, "interval", 1.0))
+                self.logger.info(
+                    "%s → 进入执行时段 (interval=%.1fs)",
+                    self.name,
+                    getattr(self._schedule, "interval", 1.0),
+                )
             else:
                 idle = getattr(self._schedule, "idle_interval", 30.0)
                 self.logger.info("%s → 退出执行时段，进入 %.1fs 休眠", self.name, idle)
@@ -236,8 +233,18 @@ def construct_stock_service(
     # 缺失的必需依赖会在下面的反射阶段收集，默认显式报错；
     # 仅当调用方显式 allow_mock_deps=True（测试）时才用 Mock 兜底。
 
-    five_deps = {"db": db, "snapshots": snapshots, "outputs": outputs, "settings": settings}
-    all_deps: dict[str, Any] = {**bridge_params, **base_params, **five_deps, **extra_deps}
+    five_deps = {
+        "db": db,
+        "snapshots": snapshots,
+        "outputs": outputs,
+        "settings": settings,
+    }
+    all_deps: dict[str, Any] = {
+        **bridge_params,
+        **base_params,
+        **five_deps,
+        **extra_deps,
+    }
 
     # 3. 反射匹配 Service 子类 __init__ 参数
     sig = inspect.signature(service_class.__init__)
@@ -270,7 +277,8 @@ def construct_stock_service(
             filtered_deps = {k: v for k, v in all_deps.items() if v is not None}
             bound_kwargs[pname] = filtered_deps
         elif param.default is inspect.Parameter.empty and param.kind in (
-            inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         ):
             # H-4：必需参数但没在依赖池里，同样记录为缺失
@@ -294,10 +302,11 @@ def construct_stock_service(
     # 4. 构造实例
     try:
         instance = service_class(**bound_kwargs)
-    except TypeError as exc:
+    except TypeError:
         logging.getLogger("task_engine.adapter").exception(
             "construct_stock_service %s failed (bound_kwargs keys=%s)",
-            service_class.__name__, list(bound_kwargs.keys()),
+            service_class.__name__,
+            list(bound_kwargs.keys()),
         )
         raise
 
@@ -306,14 +315,19 @@ def construct_stock_service(
     #    也没有 schedule + calendar 桥接。动态 patch 这些能力。
     if not isinstance(instance, StockServiceBase):
         _patch_with_task_engine_features(
-            instance, schedule=schedule, calendar=calendar,
+            instance,
+            schedule=schedule,
+            calendar=calendar,
         )
 
     return instance
 
 
 def _patch_with_task_engine_features(
-    instance: Any, *, schedule: Any, calendar: Any,
+    instance: Any,
+    *,
+    schedule: Any,
+    calendar: Any,
 ) -> None:
     """给 stock_services ThreadService 子类动态注入 task_engine 能力层。
 
@@ -339,12 +353,13 @@ def _patch_with_task_engine_features(
     # ⑥ pause/resume 状态（**base.py v1 桥接**）
     if not hasattr(instance, "_pause_event"):
         instance._pause_event = _th.Event()
-        instance._pause_event.set()    # 初始 = 未暂停
+        instance._pause_event.set()  # 初始 = 未暂停
     if not hasattr(instance, "_paused"):
         instance._paused = False
 
     # ② snapshot() 方法（**扩展含 paused**）
     if not hasattr(instance, "snapshot"):
+
         def _snapshot() -> dict:
             lock = instance._metrics_lock
             with lock:
@@ -354,23 +369,28 @@ def _patch_with_task_engine_features(
                     "last_result": instance.last_result,
                     "paused": getattr(instance, "_paused", False),
                 }
+
         instance.snapshot = _snapshot
 
     # ⑥ pause / resume（**动态注入方法**，同时维护 instance.is_paused 属性）
     if not hasattr(instance, "pause"):
+
         def _pause() -> None:
             instance._pause_event.clear()
             instance._paused = True
             instance.is_paused = True
             logging.getLogger("task_engine.adapter").info("%s patched-pause", svc_name)
+
         instance.pause = _pause
 
     if not hasattr(instance, "resume"):
+
         def _resume() -> None:
             instance._pause_event.set()
             instance._paused = False
             instance.is_paused = False
             logging.getLogger("task_engine.adapter").info("%s patched-resume", svc_name)
+
         instance.resume = _resume
 
     # 初始化 is_paused 实例属性（简单字段，避免类级别 property 对已存在实例不生效的 Python 行为）
@@ -387,6 +407,7 @@ def _patch_with_task_engine_features(
 
     # ④ override idle_seconds
     original_idle = instance.idle_seconds if hasattr(instance, "idle_seconds") else None
+
     def _bridged_idle_seconds() -> float:
         sched = getattr(instance, "_schedule", None)
         cal = getattr(instance, "_calendar", None)
@@ -394,8 +415,6 @@ def _patch_with_task_engine_features(
             return original_idle() if original_idle else 1.0
         try:
             now = _dt.datetime.now()
-            work_windows = getattr(sched, "work_windows", None)
-            trading_day_only = getattr(sched, "trading_day_only", True)
             # worktime.py TradingCalendar.is_trading_time 只接受 (moment=None)
             in_work = cal.is_trading_time(now)
         except Exception:
@@ -420,6 +439,7 @@ def _patch_with_task_engine_features(
             if in_work
             else getattr(sched, "idle_interval", 30.0)
         )
+
     # H-3：Service 自带调度计划时保留其原生 idle_seconds，避免覆盖 config.toml 配置；
     #      只有完全没有调度计划的 Service 才使用桥接实现。
     if not had_schedule:
@@ -433,6 +453,7 @@ def _patch_with_task_engine_features(
     #    里 consecutive_errors 不变、run_count 不增 —— 与 ThreadService base.py 行为一致。
     original_run_once = instance.run_once
     if callable(original_run_once) and not hasattr(instance.run_once, "_patched_pause"):
+
         def _wrapped_run_once():
             # pause_event.clear() = 暂停中 → 跳过；set() = 正常执行
             if not instance._pause_event.is_set():
@@ -440,6 +461,7 @@ def _patch_with_task_engine_features(
             result = original_run_once()
             instance.last_result = result
             return result
+
         _wrapped_run_once._patched_pause = True  # 标记，避免重复 patch
         instance.run_once = _wrapped_run_once
 
@@ -506,9 +528,16 @@ def discover_stock_services(
 
             # 基类检测（两种都认可）
             is_thread_service = False
-            if issubclass(obj, _TaskEngineThreadService) and obj is not _TaskEngineThreadService:
+            if (
+                issubclass(obj, _TaskEngineThreadService)
+                and obj is not _TaskEngineThreadService
+            ):
                 is_thread_service = True
-            elif _StockBase is not None and issubclass(obj, _StockBase) and obj is not _StockBase:
+            elif (
+                _StockBase is not None
+                and issubclass(obj, _StockBase)
+                and obj is not _StockBase
+            ):
                 is_thread_service = True
 
             if not is_thread_service:
@@ -569,14 +598,18 @@ class _AttrAccessMock:
     def __getattr__(self, name: str) -> Any:
         # is_trading_time / is_workday 返回 True（让 idle_seconds 桥接层正常工作）
         if name in ("is_trading_time", "is_workday"):
+
             def _mock(*_args: Any, **_kwargs: Any) -> bool:
                 return True
+
             return _mock
         # 其他方法调用返回 None
         if name.startswith("_"):
             return None
+
         def _noop(*_args: Any, **_kwargs: Any) -> None:
             return None
+
         return _noop
 
     def __bool__(self) -> bool:

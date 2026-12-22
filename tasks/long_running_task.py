@@ -7,11 +7,13 @@
 
 零外部依赖（只用 multiprocessing / math）。
 """
+
 from __future__ import annotations
 
 import math
-import time
 import multiprocessing as mp
+import time
+
 from task_engine import ThreadService
 
 
@@ -41,7 +43,9 @@ class LongRunningTask(ThreadService):
 
     name = "long_running"
 
-    def __init__(self, *, prime_limit: int = 50000, process_timeout: float = 20.0, **kwargs):
+    def __init__(
+        self, *, prime_limit: int = 50000, process_timeout: float = 20.0, **kwargs
+    ):
         super().__init__(**kwargs)
         self._prime_limit = prime_limit
         self._process_timeout = process_timeout
@@ -63,8 +67,13 @@ class LongRunningTask(ThreadService):
             # 超时了，强杀
             proc.terminate()
             proc.join(1)
-            self.logger.error("long_running: timeout after %.1fs", self._process_timeout)
-            self.last_result = {"error": "timeout", "elapsed_ms": (time.time() - t0) * 1000}
+            self.logger.error(
+                "long_running: timeout after %.1fs", self._process_timeout
+            )
+            self.last_result = {
+                "error": "timeout",
+                "elapsed_ms": (time.time() - t0) * 1000,
+            }
             return
 
         try:
@@ -80,7 +89,9 @@ class LongRunningTask(ThreadService):
         }
         self.logger.info(
             "long_running: primes up to %d = %d (%.0fms)",
-            self._prime_limit, count, elapsed_ms,
+            self._prime_limit,
+            count,
+            elapsed_ms,
         )
 
     def idle_seconds(self) -> float:

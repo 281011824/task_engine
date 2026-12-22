@@ -1,4 +1,5 @@
 """规则状态持久化：单文件 JSON + 原子替换，够小而无需数据库。"""
+
 from __future__ import annotations
 
 import json

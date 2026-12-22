@@ -5,14 +5,16 @@
 2. 启动时通过 ``--extension <module>[:<Class>]`` 加载；
 3. 在 ``register_cli`` / ``register_routes`` / ``start`` 中注册自己的参数、路由和运行时。
 """
+
 from __future__ import annotations
 
 import argparse
 import importlib
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from task_engine.core.events import EventBus
 

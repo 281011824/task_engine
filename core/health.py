@@ -6,6 +6,7 @@
 - GET /ready    → 所有服务 alive + NNG + Redis 连通
 - GET /metrics  → Prometheus exposition 格式指标（零依赖手写）
 """
+
 from __future__ import annotations
 
 import json
@@ -44,13 +45,13 @@ class HealthServer:
         redis_client: object | None = None,
         auth_token: str = "",
     ) -> None:
-        self._services = services          # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
+        self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
         self._host = host
         self._port = port
         self._deps = deps_probe or {}
         self._nng_ctrl = nng_ctrl
         self._redis_client = redis_client
-        self._auth_token = auth_token      # 🔒 只读鉴权 token（空串 = 开发态）
+        self._auth_token = auth_token  # 🔒 只读鉴权 token（空串 = 开发态）
         self._bind_is_loopback = _is_loopback_host(host)
         self._actual_port = 0
         self._thread: threading.Thread | None = None
@@ -77,8 +78,12 @@ class HealthServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_text(self, status: int, body: str,
-                           content_type: str = "text/plain; charset=utf-8") -> None:
+            def _send_text(
+                self,
+                status: int,
+                body: str,
+                content_type: str = "text/plain; charset=utf-8",
+            ) -> None:
                 raw = body.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
@@ -99,12 +104,17 @@ class HealthServer:
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path == "/health":
-                    self._send_json(200, {"status": "ok", "dependencies": server_ref.deps()})
+                    self._send_json(
+                        200, {"status": "ok", "dependencies": server_ref.deps()}
+                    )
                 elif path in ("/status", "/metrics") and not self._auth_ok():
-                    self._send_json(401, {
-                        "error": "unauthorized",
-                        "hint": "set auth_token when binding non-loopback",
-                    })
+                    self._send_json(
+                        401,
+                        {
+                            "error": "unauthorized",
+                            "hint": "set auth_token when binding non-loopback",
+                        },
+                    )
                 elif path == "/status":
                     st = server_ref.status()
                     self._send_json(200, {"services": st, "count": len(st)})
@@ -115,10 +125,15 @@ class HealthServer:
                         {"ready": ready, "checks": checks},
                     )
                 elif path == "/metrics":
-                    self._send_text(200, server_ref._metrics(),
-                                    "text/plain; version=0.0.4; charset=utf-8")
+                    self._send_text(
+                        200,
+                        server_ref._metrics(),
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )
                 elif path == "/":
-                    self._send_json(200, {"endpoints": ["/health", "/status", "/ready", "/metrics"]})
+                    self._send_json(
+                        200, {"endpoints": ["/health", "/status", "/ready", "/metrics"]}
+                    )
                 else:
                     self._send_json(404, {"error": "not found"})
 
@@ -162,7 +177,9 @@ class HealthServer:
         for svc in services:
             snap = svc.snapshot()
             name = self._escape_label(svc.name)
-            lines.append(f'task_paused_gauge{{name="{name}"}} {1 if snap["paused"] else 0}')
+            lines.append(
+                f'task_paused_gauge{{name="{name}"}} {1 if snap["paused"] else 0}'
+            )
 
         # --- task_errors_total ---
         lines.append("# HELP task_errors_total Total error count per service")
@@ -173,7 +190,9 @@ class HealthServer:
             lines.append(f'task_errors_total{{name="{name}"}} {snap["errors"]}')
 
         # --- nng_control_connected ---
-        lines.append("# HELP nng_control_connected NNG control plane alive (1=alive, 0=down)")
+        lines.append(
+            "# HELP nng_control_connected NNG control plane alive (1=alive, 0=down)"
+        )
         lines.append("# TYPE nng_control_connected gauge")
         nng_val = 0
         if self._nng_ctrl is not None:
@@ -197,7 +216,9 @@ class HealthServer:
         # ≥ 1 Service alive
         # AF-01 fix: 快照避免并发 RuntimeError
         services_snap = list(self._services)
-        checks["services"] = any(svc.alive for svc in services_snap) if services_snap else False
+        checks["services"] = (
+            any(svc.alive for svc in services_snap) if services_snap else False
+        )
 
         # NNG alive（如果注入了 nng_ctrl）
         if self._nng_ctrl is not None:
@@ -245,7 +266,8 @@ class HealthServer:
             return
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
-            name="health-httpd", daemon=True,
+            name="health-httpd",
+            daemon=True,
         )
         self._thread.start()
         logger.info("HealthServer on http://%s/health", self.address)

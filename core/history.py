@@ -5,6 +5,7 @@
 
 表结构只保留最近 ``keep_per_service`` 条/服务，避免长期运行无限膨胀。
 """
+
 from __future__ import annotations
 
 import json
@@ -64,9 +65,7 @@ class RunHistoryStore:
         self._keep = keep_per_service
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(
-            self._path, check_same_thread=False, timeout=5.0
-        )
+        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -126,7 +125,9 @@ class RunHistoryStore:
             )
         return run_id
 
-    def recent(self, service: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    def recent(
+        self, service: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
         """按 id 倒序返回最近记录。"""
         if not 1 <= limit <= 500:
             raise ValueError(f"limit must be in [1, 500], got {limit}")

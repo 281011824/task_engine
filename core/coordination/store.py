@@ -17,6 +17,7 @@
 
 键前缀可配（默认 ``te``），便于多环境隔离。
 """
+
 from __future__ import annotations
 
 import json
@@ -24,7 +25,7 @@ import logging
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Callable
+from collections.abc import Callable
 
 from .models import (
     CoordEvent,
@@ -53,7 +54,9 @@ class DesiredStateStore(ABC):
 
     @abstractmethod
     def put_cas(
-        self, desired: DesiredState, expected_generation: int,
+        self,
+        desired: DesiredState,
+        expected_generation: int,
     ) -> tuple[bool, int, DesiredState | None]:
         """CAS 写入。返回 (是否成功, 新 generation, 冲突时的当前记录)。"""
 
@@ -103,17 +106,28 @@ class DesiredStateStore(ABC):
 
     @abstractmethod
     def acquire_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int, ttl_ms: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
+        ttl_ms: int,
     ) -> bool: ...
 
     @abstractmethod
     def renew_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int, ttl_ms: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
+        ttl_ms: int,
     ) -> bool: ...
 
     @abstractmethod
     def release_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
     ) -> bool: ...
 
     # ---------------------------------------------------------- observed
@@ -148,11 +162,15 @@ class MemoryDesiredStateStore(DesiredStateStore):
         self._lock = threading.RLock()
         self._desired: dict[str, DesiredState] = {}
         self._assign: dict[str, set[str]] = {}
-        self._instances: dict[str, tuple[InstanceInfo, float]] = {}  # id → (info, expire_at)
-        self._leader: tuple[str, float] | None = None                # (holder, expire_at)
-        self._locks: dict[str, tuple[int, float]] = {}              # key → (fencing, expire_at)
+        self._instances: dict[
+            str, tuple[InstanceInfo, float]
+        ] = {}  # id → (info, expire_at)
+        self._leader: tuple[str, float] | None = None  # (holder, expire_at)
+        self._locks: dict[str, tuple[int, float]] = {}  # key → (fencing, expire_at)
         self._fencing: dict[str, int] = {}
-        self._observed: dict[str, tuple[ObservedState, float]] = {}  # key → (obs, expire_at)
+        self._observed: dict[
+            str, tuple[ObservedState, float]
+        ] = {}  # key → (obs, expire_at)
         self._subscribers: list[EventCallback] = []
 
     # ---- 内部 TTL 辅助 ------------------------------------------------
@@ -173,7 +191,9 @@ class MemoryDesiredStateStore(DesiredStateStore):
             return list(self._desired.values())
 
     def put_cas(
-        self, desired: DesiredState, expected_generation: int,
+        self,
+        desired: DesiredState,
+        expected_generation: int,
     ) -> tuple[bool, int, DesiredState | None]:
         desired.validate()
         with self._lock:
@@ -185,12 +205,16 @@ class MemoryDesiredStateStore(DesiredStateStore):
             desired.updated_at = time.time()
             # 保留不可变字段语义：写一份副本
             import copy as _copy
+
             stored = _copy.deepcopy(desired)
             self._desired[desired.task] = stored
-            self.publish(CoordEvent.make(
-                CoordEvent.DESIRED_CHANGED, task=desired.task,
-                generation=stored.generation,
-            ))
+            self.publish(
+                CoordEvent.make(
+                    CoordEvent.DESIRED_CHANGED,
+                    task=desired.task,
+                    generation=stored.generation,
+                )
+            )
             return True, stored.generation, stored
 
     def delete(self, task: str) -> bool:
@@ -297,7 +321,11 @@ class MemoryDesiredStateStore(DesiredStateStore):
             return self._fencing[task]
 
     def acquire_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int, ttl_ms: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
+        ttl_ms: int,
     ) -> bool:
         key = self._k("lock", task, instance_id)
         with self._lock:
@@ -308,7 +336,11 @@ class MemoryDesiredStateStore(DesiredStateStore):
             return True
 
     def renew_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int, ttl_ms: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
+        ttl_ms: int,
     ) -> bool:
         key = self._k("lock", task, instance_id)
         with self._lock:
@@ -322,7 +354,10 @@ class MemoryDesiredStateStore(DesiredStateStore):
             return True
 
     def release_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
     ) -> bool:
         key = self._k("lock", task, instance_id)
         with self._lock:
@@ -441,8 +476,10 @@ class RedisDesiredStateStore(DesiredStateStore):
                 "install it with `pip install redis`"
             ) from exc
         self._redis = redis_client or redis.Redis.from_url(
-            redis_url, decode_responses=True,
-            socket_connect_timeout=5.0, socket_timeout=3.0,
+            redis_url,
+            decode_responses=True,
+            socket_connect_timeout=5.0,
+            socket_timeout=3.0,
         )
         self._prefix = prefix
         self._events_channel = f"{prefix}:events"
@@ -455,7 +492,7 @@ class RedisDesiredStateStore(DesiredStateStore):
         self._sub_lock = threading.RLock()
         self._sub_thread: threading.Thread | None = None
         self._sub_stop = threading.Event()
-        self._sub_ready = threading.Event()   # 订阅连接建立后置位（subscribe 同步等待）
+        self._sub_ready = threading.Event()  # 订阅连接建立后置位（subscribe 同步等待）
         self._closed = False
 
     def _k(self, *parts: str) -> str:
@@ -483,7 +520,9 @@ class RedisDesiredStateStore(DesiredStateStore):
         return out
 
     def put_cas(
-        self, desired: DesiredState, expected_generation: int,
+        self,
+        desired: DesiredState,
+        expected_generation: int,
     ) -> tuple[bool, int, DesiredState | None]:
         desired.validate()
         fields: list[str] = []
@@ -498,9 +537,13 @@ class RedisDesiredStateStore(DesiredStateStore):
         new_gen = int(res[1])
         if ok:
             stored = self.get(desired.task)
-            self.publish(CoordEvent.make(
-                CoordEvent.DESIRED_CHANGED, task=desired.task, generation=new_gen,
-            ))
+            self.publish(
+                CoordEvent.make(
+                    CoordEvent.DESIRED_CHANGED,
+                    task=desired.task,
+                    generation=new_gen,
+                )
+            )
             return True, new_gen, stored
         return False, new_gen, self.get(desired.task)
 
@@ -535,7 +578,7 @@ class RedisDesiredStateStore(DesiredStateStore):
         affected: list[str] = []
         for key in self._scan_keys(self._k("assign", "*")):
             if self._redis.srem(key, instance_id):
-                task = key[len(self._k("assign", "")):]
+                task = key[len(self._k("assign", "")) :]
                 affected.append(task)
                 self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
         return affected
@@ -568,14 +611,22 @@ class RedisDesiredStateStore(DesiredStateStore):
 
     # ------------------------------------------------------------ leader
     def acquire_leader(self, instance_id: str, ttl_ms: int) -> bool:
-        return bool(self._redis.set(
-            self._k("leader"), instance_id, nx=True, px=ttl_ms,
-        ))
+        return bool(
+            self._redis.set(
+                self._k("leader"),
+                instance_id,
+                nx=True,
+                px=ttl_ms,
+            )
+        )
 
     def renew_leader(self, instance_id: str, ttl_ms: int) -> bool:
-        return bool(self._renew(
-            keys=[self._k("leader")], args=[instance_id, str(ttl_ms)],
-        ))
+        return bool(
+            self._renew(
+                keys=[self._k("leader")],
+                args=[instance_id, str(ttl_ms)],
+            )
+        )
 
     def get_leader(self) -> str | None:
         return self._redis.get(self._k("leader"))
@@ -588,27 +639,47 @@ class RedisDesiredStateStore(DesiredStateStore):
         return int(self._redis.incr(self._k("fencing", task)))
 
     def acquire_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int, ttl_ms: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
+        ttl_ms: int,
     ) -> bool:
-        return bool(self._redis.set(
-            self._k("lock", task, instance_id), str(fencing_token),
-            nx=True, px=ttl_ms,
-        ))
+        return bool(
+            self._redis.set(
+                self._k("lock", task, instance_id),
+                str(fencing_token),
+                nx=True,
+                px=ttl_ms,
+            )
+        )
 
     def renew_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int, ttl_ms: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
+        ttl_ms: int,
     ) -> bool:
-        return bool(self._renew(
-            keys=[self._k("lock", task, instance_id)],
-            args=[str(fencing_token), str(ttl_ms)],
-        ))
+        return bool(
+            self._renew(
+                keys=[self._k("lock", task, instance_id)],
+                args=[str(fencing_token), str(ttl_ms)],
+            )
+        )
 
     def release_slot_lock(
-        self, task: str, instance_id: str, fencing_token: int,
+        self,
+        task: str,
+        instance_id: str,
+        fencing_token: int,
     ) -> bool:
-        return bool(self._release(
-            keys=[self._k("lock", task, instance_id)], args=[str(fencing_token)],
-        ))
+        return bool(
+            self._release(
+                keys=[self._k("lock", task, instance_id)],
+                args=[str(fencing_token)],
+            )
+        )
 
     # ---------------------------------------------------------- observed
     def report_observed(self, obs: ObservedState, ttl: float) -> None:
@@ -640,7 +711,9 @@ class RedisDesiredStateStore(DesiredStateStore):
     # ------------------------------------------------------------ events
     def publish(self, event: dict) -> None:
         try:
-            self._redis.publish(self._events_channel, json.dumps(event, ensure_ascii=False))
+            self._redis.publish(
+                self._events_channel, json.dumps(event, ensure_ascii=False)
+            )
         except Exception:
             logger.debug("coordination: publish event failed (ignored)")
 
@@ -655,12 +728,15 @@ class RedisDesiredStateStore(DesiredStateStore):
 
     def _start_subscriber(self) -> None:
         self._sub_thread = threading.Thread(
-            target=self._sub_loop, name="coord-sub", daemon=True,
+            target=self._sub_loop,
+            name="coord-sub",
+            daemon=True,
         )
         self._sub_thread.start()
 
     def _sub_loop(self) -> None:
         import redis as _redis
+
         while not self._sub_stop.is_set():
             try:
                 ps = self._redis.pubsub()
@@ -668,7 +744,8 @@ class RedisDesiredStateStore(DesiredStateStore):
                 self._sub_ready.set()
                 while not self._sub_stop.is_set():
                     msg = ps.get_message(
-                        ignore_subscribe_messages=True, timeout=1.0,
+                        ignore_subscribe_messages=True,
+                        timeout=1.0,
                     )
                     if msg and msg.get("type") == "message":
                         try:
@@ -721,6 +798,7 @@ def make_store(
     if redis_url or redis_client is not None:
         return RedisDesiredStateStore(
             redis_url=redis_url or "redis://localhost:6379/0",
-            prefix=prefix, redis_client=redis_client,
+            prefix=prefix,
+            redis_client=redis_client,
         )
     return MemoryDesiredStateStore(prefix=prefix)

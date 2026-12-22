@@ -1,4 +1,5 @@
 """扩展机制测试：CLI 注册、路由挂载、鉴权与业务包加载。"""
+
 from __future__ import annotations
 
 import argparse
@@ -84,7 +85,10 @@ def test_extension_cli_routes_and_lifecycle() -> None:
 
     port = _free_port()
     api = APIServer(
-        services=[], host="127.0.0.1", port=port, auth_token="",
+        services=[],
+        host="127.0.0.1",
+        port=port,
+        auth_token="",
         extension_routes=ctx.routes,
     )
     api.start()
@@ -114,7 +118,10 @@ def test_extension_routes_are_authenticated() -> None:
 
     port = _free_port()
     api = APIServer(
-        services=[], host="127.0.0.1", port=port, auth_token="secret",
+        services=[],
+        host="127.0.0.1",
+        port=port,
+        auth_token="secret",
         extension_routes=ctx.routes,
     )
     api.start()

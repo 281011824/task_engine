@@ -7,6 +7,7 @@
 
 零外部依赖（只用 pathlib / json / msvcrt）。
 """
+
 from __future__ import annotations
 
 import json
@@ -15,6 +16,7 @@ import platform
 import time
 from datetime import datetime
 from pathlib import Path
+
 from task_engine import ThreadService
 
 
@@ -30,9 +32,11 @@ class _FileLock:
         try:
             if platform.system() == "Windows":
                 import msvcrt
+
                 msvcrt.locking(self._fd.fileno(), msvcrt.LK_LOCK, 1)
             else:
                 import fcntl
+
                 fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX)
         except OSError:
             self._fd.close()
@@ -45,9 +49,11 @@ class _FileLock:
             try:
                 if platform.system() == "Windows":
                     import msvcrt
+
                     msvcrt.locking(self._fd.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     import fcntl
+
                     fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
             finally:
                 self._fd.close()
@@ -63,7 +69,7 @@ class FileIOTask(ThreadService):
         self,
         *,
         log_dir: str = "./task_io_logs",
-        max_bytes: int = 1024 * 1024,      # 1MB 轮转
+        max_bytes: int = 1024 * 1024,  # 1MB 轮转
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -97,7 +103,8 @@ class FileIOTask(ThreadService):
             "host": platform.node(),
             "pid": os.getpid(),
             "uptime_since_start": round(time.time() - self._start_time, 2)
-            if hasattr(self, "_start_time") else 0,
+            if hasattr(self, "_start_time")
+            else 0,
         }
 
         # double-check: first call sets start_time
@@ -120,7 +127,9 @@ class FileIOTask(ThreadService):
         }
         self.logger.info(
             "file_io: wrote seq=%d → %s (%d bytes)",
-            self._seq, self._log_file.name, self.last_result["size"],
+            self._seq,
+            self._log_file.name,
+            self.last_result["size"],
         )
 
     def idle_seconds(self) -> float:

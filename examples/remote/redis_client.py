@@ -35,6 +35,7 @@
 
 退出码: 0=全部符合预期；1=超时/状态不符；2=依赖缺失或连接失败。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -71,18 +72,36 @@ def _last_stream_id(redis_mod, client, stream: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Redis Stream 远程任务客户端")
     parser.add_argument("--redis-url", default="redis://127.0.0.1:6379/0")
-    parser.add_argument("--stream", default="task_engine:run_requests",
-                        help="任务 Stream（需与引擎 --redis-stream 一致）")
-    parser.add_argument("--result-stream", default="task_engine:results",
-                        help="结果 Stream（需与引擎 --redis-result-stream 一致）")
-    parser.add_argument("--class", dest="class_path", default=DEFAULT_CLASS,
-                        help=f"任务类路径（默认 {DEFAULT_CLASS}）")
-    parser.add_argument("--kwargs", type=_parse_kwargs, default={"say_hello": "remote-smoke"},
-                        help='构造参数 JSON，如 \'{"say_hello":"hi"}\'')
+    parser.add_argument(
+        "--stream",
+        default="task_engine:run_requests",
+        help="任务 Stream（需与引擎 --redis-stream 一致）",
+    )
+    parser.add_argument(
+        "--result-stream",
+        default="task_engine:results",
+        help="结果 Stream（需与引擎 --redis-result-stream 一致）",
+    )
+    parser.add_argument(
+        "--class",
+        dest="class_path",
+        default=DEFAULT_CLASS,
+        help=f"任务类路径（默认 {DEFAULT_CLASS}）",
+    )
+    parser.add_argument(
+        "--kwargs",
+        type=_parse_kwargs,
+        default={"say_hello": "remote-smoke"},
+        help='构造参数 JSON，如 \'{"say_hello":"hi"}\'',
+    )
     parser.add_argument("--count", type=int, default=3, help="提交任务数（默认 3）")
     parser.add_argument("--timeout", type=float, default=30.0, help="等待结果总秒数")
-    parser.add_argument("--expect-status", choices=("done", "error"), default="done",
-                        help="期望的终态（默认 done）")
+    parser.add_argument(
+        "--expect-status",
+        choices=("done", "error"),
+        default="done",
+        help="期望的终态（默认 done）",
+    )
     args = parser.parse_args(argv)
 
     if args.count < 1:
@@ -97,13 +116,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         client = redis.Redis.from_url(
-            args.redis_url, decode_responses=True,
-            socket_connect_timeout=5.0, socket_timeout=10.0,
+            args.redis_url,
+            decode_responses=True,
+            socket_connect_timeout=5.0,
+            socket_timeout=10.0,
         )
         client.ping()
     except Exception as exc:  # noqa: BLE001 — 启动期直接给出可读原因
-        print(f"❌ 无法连接 Redis {args.redis_url}: {type(exc).__name__}: {exc}",
-              file=sys.stderr)
+        print(
+            f"❌ 无法连接 Redis {args.redis_url}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -119,17 +142,21 @@ def main(argv: list[str] | None = None) -> int:
             pending[request_id] = time.perf_counter()
             client.xadd(args.stream, {"json": json.dumps(payload, ensure_ascii=False)})
 
-        print(f"→ 已提交 {args.count} 个任务到 {args.stream} "
-              f"(class={args.class_path}, 期望={args.expect_status})")
+        print(
+            f"→ 已提交 {args.count} 个任务到 {args.stream} "
+            f"(class={args.class_path}, 期望={args.expect_status})"
+        )
 
         results: dict[str, dict[str, Any]] = {}
         deadline = time.monotonic() + args.timeout
         while len(results) < len(pending) and time.monotonic() < deadline:
             block_ms = max(1, min(1000, int((deadline - time.monotonic()) * 1000)))
-            response = client.xread({args.result_stream: cursor}, block=block_ms, count=100)
+            response = client.xread(
+                {args.result_stream: cursor}, block=block_ms, count=100
+            )
             if not response:
                 continue
-            for _stream_name, entries in response:
+            for _, entries in response:
                 for msg_id, fields in entries:
                     cursor = msg_id
                     request_id = fields.get("request_id", "")
@@ -149,12 +176,16 @@ def main(argv: list[str] | None = None) -> int:
                 failures += 1
             mark = "✅" if status == args.expect_status else "❌"
             result_text = record.get("result") or record.get("error") or ""
-            print(f"{mark} {request_id} status={status} "
-                  f"latency={record['_latency_ms']:.1f}ms result={result_text[:120]}")
+            print(
+                f"{mark} {request_id} status={status} "
+                f"latency={record['_latency_ms']:.1f}ms result={result_text[:120]}"
+            )
 
         ok = failures == 0
-        print(f"\n{'✅ PASS' if ok else '❌ FAIL'}  "
-              f"{len(results)}/{len(pending)} 收到结果, {failures} 个不符合预期")
+        print(
+            f"\n{'✅ PASS' if ok else '❌ FAIL'}  "
+            f"{len(results)}/{len(pending)} 收到结果, {failures} 个不符合预期"
+        )
         return 0 if ok else 1
     finally:
         client.close()

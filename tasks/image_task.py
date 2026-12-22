@@ -7,13 +7,14 @@
 
 零外部依赖（只用 struct / zlib / base64）。
 """
+
 from __future__ import annotations
 
 import base64
-import io
 import struct
-import zlib
 import time
+import zlib
+
 from task_engine import ThreadService
 
 
@@ -33,18 +34,25 @@ class _PngWriter:
         sig = b"\x89PNG\r\n\x1a\n"
         ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 6, 0, 0, 0)  # 8bit RGBA
         # 每行前加一个 filter byte (0 = None)
-        raw = b"".join(b"\x00" + self.pixels[i * self.w * 4:(i + 1) * self.w * 4]
-                       for i in range(self.h))
+        raw = b"".join(
+            b"\x00" + self.pixels[i * self.w * 4 : (i + 1) * self.w * 4]
+            for i in range(self.h)
+        )
         idat = zlib.compress(raw, 9)
-        return sig + self._chunk(b"IHDR", ihdr) + self._chunk(b"IDAT", idat) + self._chunk(b"IEND", b"")
+        return (
+            sig
+            + self._chunk(b"IHDR", ihdr)
+            + self._chunk(b"IDAT", idat)
+            + self._chunk(b"IEND", b"")
+        )
 
 
 def _generate_wave(width: int, height: int, phase: float) -> bytes:
     """用正弦波生成 RGB 像素字节。"""
     import math
+
     buf = bytearray(width * height * 4)
     cx, cy = width / 2.0, height / 2.0
-    max_dist = math.sqrt(cx * cx + cy * cy)
     idx = 0
     for y in range(height):
         for x in range(width):
@@ -91,7 +99,9 @@ class ImageTask(ThreadService):
         }
         self.logger.info(
             "image: %dx%d PNG, %dB (%.1fms)",
-            self._w, self._h, len(png_bytes),
+            self._w,
+            self._h,
+            len(png_bytes),
             self.last_result["elapsed_ms"],
         )
 

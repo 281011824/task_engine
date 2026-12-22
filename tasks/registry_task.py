@@ -5,6 +5,7 @@
 - ``idle_seconds`` 控制扫描周期（默认 2s）
 - 发现变化时把差异写入 ``last_result``，可在 /services 与 /status 中查看
 """
+
 from __future__ import annotations
 
 from typing import Any

@@ -11,7 +11,9 @@
 一行 import 拿全功能。底层模块路径保持向后兼容：
 ``from task_engine.core.api_server import APIServer`` 依然有效。
 """
-from .core.base import ThreadService
+
+# 导入顺序即依赖顺序：core 内部模块会反向 import 本包，打乱会触发循环导入。
+from .core.base import ThreadService  # noqa: I001
 from .core.history import RunHistoryStore
 from .core.params import ParamContractError, TaskParams
 from .core.registry import ServiceDescriptor, construct_service, discover_services
@@ -25,7 +27,7 @@ from .core.extensions import (
     load_extensions,
 )
 from .core.transport import RunRequest, RunResult, dispatch
-from .core.task_manager import TaskManager, TaskStatus, TaskEntry
+from .core.task_manager import TaskEntry, TaskManager, TaskStatus
 
 __all__ = [
     "ThreadService",

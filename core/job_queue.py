@@ -8,6 +8,7 @@
 
 语义是 **at-least-once**：崩溃恢复可能重复执行，业务需幂等。
 """
+
 from __future__ import annotations
 
 import json
@@ -16,9 +17,10 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from task_engine.core.task_levels import (
     level_for_priority,
@@ -78,12 +80,14 @@ def _dumps(value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError) as exc:
         text = json.dumps(
-            {"_serialization_error": f"{type(exc).__name__}: {exc}",
-             "repr": repr(value)[:1_000]},
+            {
+                "_serialization_error": f"{type(exc).__name__}: {exc}",
+                "repr": repr(value)[:1_000],
+            },
             ensure_ascii=False,
         )
     if len(text) > _MAX_RESULT_CHARS:
-        text = text[: _MAX_RESULT_CHARS] + "…(truncated)"
+        text = text[:_MAX_RESULT_CHARS] + "…(truncated)"
     return text
 
 
@@ -102,7 +106,8 @@ class JobQueueStore:
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
             columns = {
-                row[1] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
             }
             if "priority" not in columns:
                 self._conn.execute(
@@ -138,10 +143,17 @@ class JobQueueStore:
                 )
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_seq ON jobs (seq)")
             self._backfill_seq_locked()
-            seq_row = self._conn.execute( "SELECT value FROM meta WHERE key = 'job_seq'" ).fetchone()
+            seq_row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'job_seq'"
+            ).fetchone()
             if seq_row is None:
-                max_seq = self._conn.execute( "SELECT COALESCE(MAX(seq), 0) FROM jobs" ).fetchone()[0]
-                self._conn.execute( "INSERT INTO meta (key, value) VALUES ('job_seq', ?)", (int(max_seq or 0),), )
+                max_seq = self._conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM jobs"
+                ).fetchone()[0]
+                self._conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('job_seq', ?)",
+                    (int(max_seq or 0),),
+                )
 
     def _backfill_seq_locked(self) -> None:
         """给升级前没有 seq 的历史任务按创建时间补号；必须持有事务。"""
@@ -165,10 +177,12 @@ class JobQueueStore:
         ).fetchone()
         if row is None:
             seq = 1
-            self._conn.execute( "INSERT INTO meta (key, value) VALUES ('job_seq', ?)", (seq,) )
+            self._conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('job_seq', ?)", (seq,)
+            )
             return seq
         seq = int(row["value"]) + 1
-        self._conn.execute( "UPDATE meta SET value = ? WHERE key = 'job_seq'", (seq,) )
+        self._conn.execute("UPDATE meta SET value = ? WHERE key = 'job_seq'", (seq,))
         return seq
 
     @property
@@ -351,7 +365,14 @@ class JobQueueStore:
                                lease_until = NULL, lease_token = NULL
                          WHERE id = ? AND lease_token = ?
                         """,
-                        (now + delay, now, error_type, error[:_MAX_ERROR_CHARS], job_id, token),
+                        (
+                            now + delay,
+                            now,
+                            error_type,
+                            error[:_MAX_ERROR_CHARS],
+                            job_id,
+                            token,
+                        ),
                     )
                 self._conn.commit()
             except Exception:
@@ -569,7 +590,7 @@ class JobRunner:
         self._stop_event = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
-        self._active: dict[str, str] = {}   # job_id -> token
+        self._active: dict[str, str] = {}  # job_id -> token
         self._renewed_at: dict[str, float] = {}  # job_id -> monotonic 续租时间
         self._active_lock = threading.Lock()
 
@@ -580,7 +601,8 @@ class JobRunner:
         if expired or recovered:
             logger.info(
                 "job queue recovery: expired_running=%d recovered=%d",
-                expired, len(recovered),
+                expired,
+                len(recovered),
             )
         self._thread = threading.Thread(
             target=self._loop, name="job-runner", daemon=True
@@ -667,7 +689,9 @@ class JobRunner:
             logger.exception("job %s failed (attempt %s)", job_id, job.get("attempts"))
             try:
                 status = self._store.fail(
-                    job_id, token, type(exc).__name__,
+                    job_id,
+                    token,
+                    type(exc).__name__,
                     f"{type(exc).__name__}: {exc}",
                 )
                 logger.info("job %s -> %s", job_id, status)

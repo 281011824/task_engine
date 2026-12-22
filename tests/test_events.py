@@ -1,8 +1,8 @@
 """通用事件总线测试：主题注册、重放、合并、缺口与订阅上限。"""
+
 from __future__ import annotations
 
 import pytest
-
 from task_engine.core.events import EventBus
 
 

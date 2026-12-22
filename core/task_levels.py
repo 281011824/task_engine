@@ -3,6 +3,7 @@
 四个等级按重要程度递增：low < normal < high < emg。
 API 使用 level 表达业务语义，内部仍用整数 priority 排序，便于兼容自定义优先级。
 """
+
 from __future__ import annotations
 
 TASK_LEVELS = ("low", "normal", "high", "emg")
