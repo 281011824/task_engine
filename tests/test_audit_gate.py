@@ -378,8 +378,8 @@ def test_private_api_contract_used_by_audit() -> None:
     """审计脚本依赖这些内部符号；生产代码改名时必须立即失败。"""
     pytest.importorskip("redis")
     from task_engine.business.trading.feed import RedisTickFeed
-    from task_engine.core.api_server import APIServer
     from task_engine.core.extensions import RouteRegistry
+    from task_engine.network.http.api_server import APIServer
 
     assert callable(getattr(RedisTickFeed, "_handle", None))
     assert callable(getattr(RedisTickFeed, "_recover_snapshots", None))

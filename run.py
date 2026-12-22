@@ -27,7 +27,6 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
 from task_engine import HealthServer, construct_service, discover_services  # noqa: E402
-from task_engine.core.api_server import APIServer  # noqa: E402
 from task_engine.core.coordination import (  # noqa: E402
     InstanceAgent,
     LeaderReconciler,
@@ -36,6 +35,7 @@ from task_engine.core.coordination import (  # noqa: E402
 from task_engine.core.hot_registry import HotTaskRegistry  # noqa: E402
 from task_engine.core.process_service import ProcessService  # noqa: E402
 from task_engine.core.registry import ServiceDescriptor, build_service_kwargs  # noqa: E402
+from task_engine.network.http.api_server import APIServer  # noqa: E402
 from task_engine.tasks.registry_task import TaskRegistryTask  # noqa: E402
 
 # ------------------------------------------------------------------ 日志

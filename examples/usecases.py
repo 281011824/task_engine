@@ -3,8 +3,8 @@
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 定位：开发者上手教程 + 功能使用示例
 运行：
-  cd /opt/stock_pro && PYTHONPATH=. python task_engine/usecases.py       # 跑全部 case
-  cd /opt/stock_pro && PYTHONPATH=. python -m pytest task_engine/usecases.py -v  # 当 pytest 收集（仅函数名以 case_/demo_ 开头的会被收集）
+  cd /opt/stock_pro && PYTHONPATH=. python task_engine/examples/usecases.py       # 跑全部 case
+  cd /opt/stock_pro && PYTHONPATH=. python -m pytest task_engine/examples/usecases.py -v  # 当 pytest 收集（仅函数名以 case_/demo_ 开头的会被收集）
 
 素材来源：
   - tests/examples.py（7 case，docs/README §9.5 官方教程）
@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 # ------------------------------------------------------------------ 路径自举
-_PKG = Path(__file__).resolve().parent.parent
+_PKG = Path(__file__).resolve().parents[2]
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 

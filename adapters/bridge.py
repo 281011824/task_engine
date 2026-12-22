@@ -61,7 +61,7 @@ class StockServiceBase(_TaskEngineThreadService):
 
     用法（stock_services Service 子类）：
     ```python
-    from task_engine.adapter import StockServiceBase, construct_stock_service
+    from task_engine.adapters import StockServiceBase, construct_stock_service
 
     class BasketWeightService(StockServiceBase):
         def __init__(self, db, snapshots, settings, *, calendar=None):
@@ -303,7 +303,7 @@ def construct_stock_service(
     try:
         instance = service_class(**bound_kwargs)
     except TypeError:
-        logging.getLogger("task_engine.adapter").exception(
+        logging.getLogger("task_engine.adapters").exception(
             "construct_stock_service %s failed (bound_kwargs keys=%s)",
             service_class.__name__,
             list(bound_kwargs.keys()),
@@ -379,7 +379,7 @@ def _patch_with_task_engine_features(
             instance._pause_event.clear()
             instance._paused = True
             instance.is_paused = True
-            logging.getLogger("task_engine.adapter").info("%s patched-pause", svc_name)
+            logging.getLogger("task_engine.adapters").info("%s patched-pause", svc_name)
 
         instance.pause = _pause
 
@@ -389,7 +389,9 @@ def _patch_with_task_engine_features(
             instance._pause_event.set()
             instance._paused = False
             instance.is_paused = False
-            logging.getLogger("task_engine.adapter").info("%s patched-resume", svc_name)
+            logging.getLogger("task_engine.adapters").info(
+                "%s patched-resume", svc_name
+            )
 
         instance.resume = _resume
 
@@ -418,18 +420,18 @@ def _patch_with_task_engine_features(
             # worktime.py TradingCalendar.is_trading_time 只接受 (moment=None)
             in_work = cal.is_trading_time(now)
         except Exception:
-            logging.getLogger("task_engine.adapter").exception(
+            logging.getLogger("task_engine.adapters").exception(
                 "%s calendar check failed, fallback original idle", svc_name
             )
             return original_idle() if original_idle else 1.0
 
         if in_work != instance._last_in_work_window:
             if in_work:
-                logging.getLogger("task_engine.adapter").info(
+                logging.getLogger("task_engine.adapters").info(
                     "%s → 进入执行时段", svc_name
                 )
             else:
-                logging.getLogger("task_engine.adapter").info(
+                logging.getLogger("task_engine.adapters").info(
                     "%s → 退出执行时段", svc_name
                 )
             instance._last_in_work_window = in_work
@@ -489,7 +491,7 @@ def discover_stock_services(
     try:
         pkg = _il.import_module(package)
     except Exception:
-        logging.getLogger("task_engine.adapter").exception(
+        logging.getLogger("task_engine.adapters").exception(
             "discover_stock_services: import %s failed", package
         )
         return []

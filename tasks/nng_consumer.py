@@ -163,7 +163,7 @@ class NngConsumerTask(ThreadService):
             return
 
         # 构造 RunRequest + dispatch
-        from task_engine.core.transport import RunRequest, dispatch
+        from task_engine.network.transport import RunRequest, dispatch
 
         try:
             req = RunRequest.from_dict(payload)

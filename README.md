@@ -6,31 +6,27 @@
 **📖 架构、教程与交付进度 →** [docs/architecture.html](docs/architecture.html)
 （整体架构 · 单机/多实例实操 · 容错与安全 · API/CLI 速查 · 45 分钟浸泡证据 · 后续路线）
 
+**📁 目录职责与新增文件落位 →** [docs/STRUCTURE.md](docs/STRUCTURE.md)
+
 ```
 task_engine/
 ├── README.md                    ← 你在看的教程
 ├── Makefile                     ← 快捷命令
+├── pyproject.toml               ← ruff / mypy 配置（非分发包，无 [project]）
 ├── run.py                       ← 引擎启动入口（main + run_engine 主逻辑）
-├── cli.py                       ← 🆕 本地 CLI（python cli.py <cmd>，零 curl）
-├── monitor.py                   ← HealthServer /status 端点轮询面板（2s 刷新）
-├── demo.py                      ← 全功能演示（V0~V12 场景化验证）
-├── usecases.py                  ← 7 类典型用法（命令式 API / Transport 层）
+├── cli.py                       ← 本地 CLI（python cli.py <cmd>，零 curl）
 ├── __init__.py                  ← 顶层 re-export（ThreadService / APIServer / EventBus / Extension 等）
-├── core/                        ← 通用核心层（零业务语义）
+├── core/                        ← ① 核心模块（零业务语义、零网络协议）
 │   ├── base.py                  │   ThreadService 基类（守护线程 + Event 唤醒 + 指数退避）
 │   ├── registry.py              │   自动发现 discover_services + 反射注入 construct_service
 │   ├── hot_registry.py          │   热发现注册表（文件 sha256 版本化 / 滚动升级）
 │   ├── process_service.py       │   子进程隔离（Pipe + heartbeat + 指数退避自动重启）
-│   ├── health.py                │   HealthServer HTTP 监控（/health /status /ready /metrics）
-│   ├── api_server.py            │   APIServer REST 管理 + 业务扩展路由兜底
 │   ├── events.py                │   通用事件总线（主题 / 重放 / 合并 / Gap）
 │   ├── extensions.py            │   扩展契约 Extension + RouteRegistry + 加载器
-│   ├── sse.py                   │   通用 SSE 输出工具（不绑定业务字段）
 │   ├── job_queue.py             │   持久化任务队列（租约 / 重试 / 死信 / 优先级）
 │   ├── worker.py                │   Worker 子进程执行器
 │   ├── worker_pool.py           │   Manager + Worker 池与自动扩缩
 │   ├── task_manager.py          │   一次性任务状态机（6 状态 + 合法迁移表）
-│   ├── transport.py             │   RunRequest / RunResult / dispatch — NNG/Redis 统一入口
 │   ├── params.py                │   任务参数契约（Pydantic/dataclass 校验）
 │   ├── task_levels.py           │   优先级 / level 映射
 │   ├── history.py               │   运行历史 SQLite
@@ -40,20 +36,16 @@ task_engine/
 │       ├── leader.py            │   Leader 选举 + 任务分配 + 故障接管
 │       ├── agent.py             │   实例 Agent（按分配收敛本地任务）
 │       └── _lifecycle.py        │   子进程任务生命周期辅助
-├── business/                    ← 业务层（通过 Extension 挂载，核心不感知）
-│   └── trading/                 │   止盈止损 / 移动止损 + tick/订单事件流
-│       ├── extension.py         │   TradingExtension：CLI / 路由 / 生命周期
-│       ├── runtime.py           │   规则索引 + 单线程评估 + 刹车 / 恢复
-│       ├── engine.py            │   触发判定（纯函数，无 I/O）
-│       ├── feed.py              │   Redis 行情订阅 + 重连快照恢复
-│       ├── executor.py          │   有界队列 + 限速 + 失败刹车
-│       ├── models.py            │   规则 / 指令 / Tick 模型与校验
-│       ├── store.py             │   规则状态原子落盘
-│       └── api.py               │   规则 CRUD + tick/订单 SSE
-├── tasks/                       ← 示例任务（全部继承 ThreadService）
+├── network/                     ← ② 网络接口模块（统一收敛 HTTP / NNG / Redis 入口）
+│   ├── transport.py             │   RunRequest / RunResult / dispatch — 协议无关的执行入口
+│   └── http/                    │   stdlib HTTP 服务端
+│       ├── api_server.py        │   APIServer REST 管理 + 业务扩展路由兜底
+│       ├── health.py            │   HealthServer（/health /status /ready /metrics）
+│       └── sse.py               │   通用 SSE 输出工具（不绑定业务字段）
+├── tasks/                       ← ③ 任务实例模块（全部继承 ThreadService）
 │   ├── counter_task.py          │   示例：简单计数器（run_count 自增）
 │   ├── weather_task.py          │   示例：需外部依赖 + 异常退避
-│   ├── hello_world.py           │   🆕 实战教程示例（每 3 秒问候 + remote_invocable）
+│   ├── hello_world.py           │   实战教程示例（每 3 秒问候 + remote_invocable）
 │   ├── file_watcher.py          │   示例：时段感知的长时任务
 │   ├── file_io_task.py          │   示例：文件 IO + events.jsonl 写入
 │   ├── network_task.py          │   示例：HTTP 请求批量抓取
@@ -64,47 +56,67 @@ task_engine/
 │   ├── nng_consumer.py          │   示例：NNG PULL 消费（跨平台）
 │   ├── nng_control.py           │   示例：NNG 控制面双向通信
 │   └── registry_task.py         │   热发现扫描任务（由引擎统一监控）
-├── adapter/                     ← 桥接层（与正式版 stock_services 对接用）
-│   └── bridge.py                │   sample ↔ 正式版依赖适配
-├── scripts/                     ← 独立运行脚本
-│   ├── nng_cross_platform_server.py  │ NNG 跨平台服务端演示
-│   └── windows_nng_producer.py       │ Windows NNG 生产者测试
-├── examples/remote/             ← 🆕 远程冒烟客户端（本地 / 跨机通用）
-│   ├── redis_client.py          │   Redis Stream 提交 + 结果回传
-│   └── nng_client.py            │   NNG PUSH/SUB 提交 + 结果回传
-├── tests/
+├── adapters/                    ← ④ 适配器模块（与正式版 stock_services 对接）
+│   └── bridge.py                │   sample ↔ 正式版依赖适配 / 契约桥接
+├── business/                    ← ⑤ 特殊功能模块（通过 Extension 挂载，核心不感知）
+│   └── trading/                 │   止盈止损 / 移动止损 + tick/订单事件流
+│       ├── extension.py         │   TradingExtension：CLI / 路由 / 生命周期
+│       ├── runtime.py           │   规则索引 + 单线程评估 + 刹车 / 恢复
+│       ├── engine.py            │   触发判定（纯函数，无 I/O）
+│       ├── feed.py              │   Redis 行情订阅 + 重连快照恢复
+│       ├── executor.py          │   有界队列 + 限速 + 失败刹车
+│       ├── models.py            │   规则 / 指令 / Tick 模型与校验
+│       ├── store.py             │   规则状态原子落盘
+│       └── api.py               │   规则 CRUD + tick/订单 SSE
+├── examples/                    ← 可运行示例（教程 / 端到端自测）
+│   ├── demo.py                  │   全功能演示（V0~V12 场景化验证）
+│   ├── usecases.py              │   7 类典型用法（命令式 API / Transport 层）
+│   └── remote/                  │   远程冒烟客户端（本地 / 跨机通用）
+│       ├── redis_client.py      │   Redis Stream 提交 + 结果回传
+│       └── nng_client.py        │   NNG PUSH/SUB 提交 + 结果回传
+├── scripts/                     ← ⑥ 脚本模块（启动 / 运维 / 演示）
+│   ├── db_maintenance.py        │   SQLite WAL checkpoint + 一致性备份
+│   ├── nng_cross_platform_server.py │ NNG 跨平台服务端演示
+│   ├── windows_nng_producer.py  │   Windows NNG 生产者测试
+│   ├── monitor.py               │   HealthServer /status 轮询面板（2s 刷新）
+│   └── deploy/
+│       └── task-engine.service.example │ systemd 单元模板
+├── tests/                       ← ⑦ 测试模块
 │   ├── conftest.py              ← pytest 夹具（fake ThreadService / deps 池）
-│   ├── test_pytest_core.py      ← pytest 核心套件（20 项：base/registry/health/api_server/transport）
-│   ├── test_coordination.py     ← 多实例协调套件（26 项：memory + Redis 双后端）
-│   ├── test_task_manager.py     ← TaskManager 状态机（9 组：迁移/非法路径/清理/指标）
-│   ├── test_consumers_and_tasks.py ← 消费端 + 任务（33 项：Redis/NNG Consumer + 任务集成）
+│   ├── test_pytest_core.py      ← 核心套件（base/registry/health/api_server/transport）
+│   ├── test_coordination.py     ← 多实例协调套件（memory + Redis 双后端）
+│   ├── test_task_manager.py     ← TaskManager 状态机（迁移/非法路径/清理/指标）
+│   ├── test_consumers_and_tasks.py ← 消费端 + 任务（Redis/NNG Consumer + 任务集成）
 │   ├── test_events.py           ← 通用事件总线（重放/合并/Gap/订阅上限）
 │   ├── test_extensions.py       ← 扩展机制（CLI/路由/鉴权/生命周期）
-│   ├── test_core_purity.py      ← 架构守护（core 禁止业务标识与反向依赖）
+│   ├── test_core_purity.py      ← 架构守护（core/network 禁止业务标识与反向依赖）
 │   ├── test_business_trading.py ← 交易业务层（规则/持久化/dry-run/API/SSE）
-│   ├── bench_task_engine.py    ← 单进程性能基准（吞吐 / p50 / p95，JSON 输出）
+│   ├── bench_task_engine.py     ← 单进程性能基准（吞吐 / p50 / p95，JSON 输出）
 │   ├── local_task.py            ← 本地 HTTP 客户端演示（4 例）
 │   ├── remote_task.py           ← 远程执行（NNG 控制面）演示
 │   ├── examples.py              ← 7 类用法示例（可独立运行）
 │   ├── test_audit_gate.py       ← SLO 门禁自测（统计/对比逻辑，秒级）
-│   └── audit/                   ← 低延迟审计与 SLO 门禁（见「低延迟 SLO 与审计门禁」）
+│   └── audit/                   ← 低延迟审计与 SLO 门禁
 ├── task_io_logs/                ← FileIOTask 写入的 events.jsonl 目录
-├── docs/                        ← 架构文档（自包含 HTML）
-│   ├── architecture.html       │   架构 + 单机/多实例教程 + 交付进度
-│   ├── multi-instance-coordination.html  │ 多实例协调详解
-│   ├── deployment_checklist.md  │ 部署检查清单
-│   └── task-engine-audit*.html  │ 审计与年度复盘（2 份）
-└── specs/
-    ├── stock-services-architecture/  ← 原重构 Spec 归档
-    ├── smoke-test-20261201/          ← 冒烟测试 Spec 归档
-    └── smoke-test-report/            ← 冒烟测试 HTML 报告（smoke-test-report.html）
+└── docs/                        ← ⑧ 文档模块（教程 / 架构 / 报告归档）
+    ├── STRUCTURE.md             │   目录职责与命名规范（重构后布局的唯一真源）
+    ├── README.md                │   完整教程 + 架构剖析
+    ├── architecture.html        │   可视化架构全景图
+    ├── multi-instance-coordination.html │ 多实例协调详解
+    ├── deployment_checklist.md  │   部署检查清单
+    ├── task-engine-audit*.html  │   审计与年度复盘（2 份）
+    ├── test_report_*.md         │   历史测试报告（归档，按当时路径记录）
+    └── specs/                   │   设计 Spec 与冒烟报告归档
+        ├── stock-services-architecture/
+        ├── smoke-test-20261201/
+        └── smoke-test-report/
 ```
 
 ---
 
 ## 🚀 5 分钟快速上手
 
-> **推荐用 `cli.py`** —— 一条命令搞定启停、监控、单任务控制，零 curl。`run.py` / `monitor.py` 作为备选（见章节末尾的"其他方式"）。
+> **推荐用 `cli.py`** —— 一条命令搞定启停、监控、单任务控制，零 curl。`run.py` / `scripts/monitor.py` 作为备选（见章节末尾的"其他方式"）。
 
 ```bash
 cd task_engine/
@@ -136,7 +148,7 @@ make test           # 含 tests/test_pytest_core.py 与 tests/test_coordination.
 > - `python run.py` — 等同于 `python cli.py run`
 > - `python run.py --once` — 跑一轮后退出（迁移验收用）
 > - `python run.py --list-services` — 只列出能发现的任务类型，不启动
-> - `python monitor.py` — 2s 刷新的简易 TUI 面板（CLI `watch` 更方便）
+> - `python scripts/monitor.py` — 2s 刷新的简易 TUI 面板（CLI `watch` 更方便）
 
 ---
 
@@ -551,10 +563,10 @@ while True:
     time.sleep(2)
 ```
 
-### 方式 4：`monitor.py`
+### 方式 4：`scripts/monitor.py`
 
 ```bash
-python monitor.py    # 2s 刷新一次的简易面板（CLI watch 更方便）
+python scripts/monitor.py    # 2s 刷新一次的简易面板（CLI watch 更方便）
 ```
 
 ---
@@ -625,7 +637,7 @@ while True: time.sleep(1)
 ## 🛰️ 远程链路：Redis Stream / NNG（可跨机）
 
 **结论：传输、执行、结果回传三条链路都已实现，并已用真实 Redis 与 pynng 本机端到端验证。**
-本轮补齐了生产入口的接线：`run.py` 之前只能用 `demo.py` 起 Consumer，且 NNG 默认不回传结果；现在两条链路都能直接在引擎进程里启用。
+本轮补齐了生产入口的接线：`run.py` 之前只能用 `examples/demo.py` 起 Consumer，且 NNG 默认不回传结果；现在两条链路都能直接在引擎进程里启用。
 
 ### 能力状态
 
@@ -757,7 +769,7 @@ construct_service(d, db=db, snapshots=snapshots, outputs=outputs, calendar=calen
 - **读接口鉴权**：`/api/v1/*` 的 GET 与写接口一致校验 token；仅 `/api`、`/api/v1`、`/api/v1/` 三个发现入口公开。
 - **空 token 限制**：`auth_token` 为空时 APIServer 只允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`），绑定 `0.0.0.0` 等非回环地址会拒绝启动。
 - **HealthServer 鉴权**：`/health`、`/ready` 保持公开；`/status`、`/metrics` 在设置 `auth_token` 时需 `Authorization: Bearer` 或 `X-Auth-Token`。空 token 时仅回环可读，非回环返回 401（不泄露 `last_result`）。
-- **桥接层**（adapter/bridge.py）：sample 与正式版 `stock_services` 的依赖适配层。sample 版本无外部依赖（零 MySQL / Redis / Tushare），正式版在 `construct_service()` 时一次性注入 `db / snapshots / outputs / calendar / settings` 等依赖；未显式声明的参数不会被塞进构造器。
+- **桥接层**（adapters/bridge.py）：sample 与正式版 `stock_services` 的依赖适配层。sample 版本无外部依赖（零 MySQL / Redis / Tushare），正式版在 `construct_service()` 时一次性注入 `db / snapshots / outputs / calendar / settings` 等依赖；未显式声明的参数不会被塞进构造器。
 
 ---
 
@@ -841,9 +853,9 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
 | 调度与可靠性 | `core/job_queue.py` | 持久队列、优先级、租约续期、重试、死信、崩溃恢复 |
 | 任务状态机 | `core/task_manager.py` / `transport.py` | 一次性任务状态迁移与统一请求/响应 |
 | 事件定义与分发 | `core/events.py` | 主题注册、单调序号、有界重放、按 key 合并、显式 Gap |
-| 实时输出 | `core/sse.py` | 通用 SSE 帧输出，不含业务字段 |
+| 实时输出 | `network/http/sse.py` | 通用 SSE 帧输出，不含业务字段 |
 | 扩展机制 | `core/extensions.py` | `Extension` 契约、`RouteRegistry`、`load_extensions` |
-| 监控与历史 | `core/health.py` / `history.py` | 健康检查、Prometheus 指标、运行历史 |
+| 监控与历史 | `network/http/health.py` / `history.py` | 健康检查、Prometheus 指标、运行历史 |
 
 ### 扩展机制
 
@@ -1162,12 +1174,12 @@ class AsyncFetchTask(ThreadService):
 
 ## 🏭 长期稳定运行（单机生产部署）
 
-单机长期运行推荐用 systemd 托管**前台进程**，不要依赖 `--daemon` 作为守护器。示例见 [deploy/task-engine.service.example](deploy/task-engine.service.example)。
+单机长期运行推荐用 systemd 托管**前台进程**，不要依赖 `--daemon` 作为守护器。示例见 [scripts/deploy/task-engine.service.example](scripts/deploy/task-engine.service.example)。
 
 ```bash
 # 如运行用户不存在（示例用户名 taskengine）
 sudo useradd --system --home /var/lib/task-engine --shell /usr/sbin/nologin taskengine
-sudo cp deploy/task-engine.service.example /etc/systemd/system/task-engine.service
+sudo cp scripts/deploy/task-engine.service.example /etc/systemd/system/task-engine.service
 # 按实际用户、路径修改 User/Group/ExecStart 后：
 sudo systemctl daemon-reload
 sudo systemctl enable --now task-engine
@@ -1300,7 +1312,7 @@ curl localhost:8772/api/v1/services/counter
   - Leader 切换 2 次（崩溃、优雅停机各一次），接管在 16s 内完成，失联实例的任务由存活节点接管
   - 最终全绿收敛；节点内存峰值 1.35x 基线且无增长趋势；退出码 0/0，遗留子进程 0，全部节点日志 0 ERROR / 0 Traceback
   - 唯一观测滞后样本 1 个（硬杀后 observed 停留在 TTL 窗口内），属预期语义，不影响收敛判定
-  - 报告路径变更说明：soak 报告原文（md）已归档，最新可查看 [specs/smoke-test-report/smoke-test-report.html](specs/smoke-test-report/smoke-test-report.html) 冒烟测试 HTML 报告
+  - 报告路径变更说明：soak 报告原文（md）已归档，最新可查看 [docs/specs/smoke-test-report/smoke-test-report.html](docs/specs/smoke-test-report/smoke-test-report.html) 冒烟测试 HTML 报告
 - 待验证：`stock_services/runner_new.py` 尚未接入 `--coordination` 开关，需在其上复跑一遍上述场景。
 
 ---
@@ -1756,16 +1768,16 @@ python3 tests/audit/run_gate.py --write-baseline /tmp/task_engine_audit_gate.jso
 |------|------------|-----------|
 | ThreadService 基类 | `task_engine/core/base.py` | `stock_services/services/base.py` |
 | 自动发现 + 反射注入 | `task_engine/core/registry.py` | `stock_services/services/registry.py` |
-| HealthServer 监控 | `task_engine/core/health.py` | `stock_services/health.py` |
+| HealthServer 监控 | `task_engine/network/http/health.py` | `stock_services/health.py` |
 | 引擎入口 runner | `task_engine/run.py` | `stock_services/runner.py` |
 | 子进程隔离 | `task_engine/core/process_service.py` | 待迁移 |
 | 多实例协调（desired/agent/leader） | `task_engine/core/coordination/` | 待迁移 |
 | 通用事件总线 | `task_engine/core/events.py` | 待迁移 |
 | 业务扩展机制 | `task_engine/core/extensions.py` | 待迁移 |
-| SSE 输出工具 | `task_engine/core/sse.py` | 待迁移 |
+| SSE 输出工具 | `task_engine/network/http/sse.py` | 待迁移 |
 | 交易业务（止盈止损） | `task_engine/business/trading/` | 待迁移 |
 | 配置 | 无（sample 硬编码） | `stock_services/config.py` |
-| 长期运行部署 | `deploy/task-engine.service.example` | 待迁移 |
+| 长期运行部署 | `scripts/deploy/task-engine.service.example` | 待迁移 |
 | SQLite 维护 | `scripts/db_maintenance.py` | 待迁移 |
 | DB/Redis 封装 | 无 | `stock_services/db.py` / `redis_store.py` |
 | 测试 | `task_engine/tests/test_pytest_core.py` + `tests/test_coordination.py` + `tests/test_core_purity.py` | `tests/test_smoke_architecture.py` |

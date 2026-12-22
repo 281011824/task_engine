@@ -6,10 +6,10 @@
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 三种运行模式
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  python demo.py                       ← 前台运行（手动构造 8+2 种任务，Ctrl+C 优雅停止）
-  python demo.py --auto                ← 自动发现模式（tasks/ 下所有 ThreadService 子类自动加载）
-  python demo.py --verify              ← 自测套件（启动 → 12 个端到端验证 → 打印汇总 → 退出码 0/1）
-  python demo.py --once                ← 快速冒烟（3 秒后自动退出）
+  python examples/demo.py                       ← 前台运行（手动构造 8+2 种任务，Ctrl+C 优雅停止）
+  python examples/demo.py --auto                ← 自动发现模式（tasks/ 下所有 ThreadService 子类自动加载）
+  python examples/demo.py --verify              ← 自测套件（启动 → 12 个端到端验证 → 打印汇总 → 退出码 0/1）
+  python examples/demo.py --once                ← 快速冒烟（3 秒后自动退出）
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 功能覆盖矩阵（--verify 模式）
@@ -64,8 +64,8 @@ from pathlib import Path
 from typing import Any
 
 # ------------------------------------------------------------------ 路径自举
-# demo.py 假设自己在 task_engine/ 目录下，项目根是父目录
-_PKG_ROOT = Path(__file__).resolve().parent.parent
+# examples/demo.py → 包根是上两级目录，让 `python examples/demo.py` 也能导入 task_engine
+_PKG_ROOT = Path(__file__).resolve().parents[2]
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
@@ -905,10 +905,10 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 三种运行模式：
-  python demo.py                     前台运行（手动构造 8+2 种任务，Ctrl+C 优雅停止）
-  python demo.py --auto              自动发现模式（tasks/ 下所有 ThreadService 子类）
-  python demo.py --verify            自测套件（12 个端到端 case，退出码 0=PASS）
-  python demo.py --once              快速冒烟（3 秒后自动退出）
+  python examples/demo.py                     前台运行（手动构造 8+2 种任务，Ctrl+C 优雅停止）
+  python examples/demo.py --auto              自动发现模式（tasks/ 下所有 ThreadService 子类）
+  python examples/demo.py --verify            自测套件（12 个端到端 case，退出码 0=PASS）
+  python examples/demo.py --once              快速冒烟（3 秒后自动退出）
 
 自测套件覆盖：
   V0-V12: HealthServer 三端点 + APIServer 七个端点 + Transport dispatch 统一入口 + RunRequest/RunResult Schema

@@ -23,7 +23,7 @@ _PKG_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
-from task_engine.core.transport import RunRequest, dispatch  # noqa: E402
+from task_engine.network.transport import RunRequest, dispatch  # noqa: E402
 
 PULL_PORT = 16300
 PUB_PORT = 16301

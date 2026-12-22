@@ -187,7 +187,7 @@ class RedisConsumerTask(ThreadService):
         else:
             payload = json.loads(payload_json)
 
-        from task_engine.core.transport import RunRequest, dispatch
+        from task_engine.network.transport import RunRequest, dispatch
 
         req = RunRequest.from_dict(payload)  # 非对象 JSON → ValueError
         req.request_id = req.request_id or msg_id

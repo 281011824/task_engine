@@ -34,7 +34,7 @@ from task_engine import ThreadService
 from task_engine.core.task_manager import TaskManager
 
 if TYPE_CHECKING:
-    from task_engine.core.health import HealthServer
+    from task_engine.network.http.health import HealthServer
 
 
 # ================================================================== helpers
@@ -97,7 +97,7 @@ def health_server() -> HealthServer:
     """启动一个 HealthServer (临时端口), yield 后自动 stop.
     yield 出来的对象带 _actual_port 属性 (port=0 自动分配后 OS 返回的真实端口).
     """
-    from task_engine.core.health import HealthServer
+    from task_engine.network.http.health import HealthServer
 
     port = _free_port()
     svc = _FakeService(name="probe")
@@ -111,7 +111,7 @@ def health_server() -> HealthServer:
 @pytest.fixture
 def api_server(tmp_log_dir) -> ThreadService:
     """启动一个 APIServer (临时端口, 空 auth_token=免鉴权), yield 后 stop。"""
-    from task_engine.core.api_server import APIServer
+    from task_engine.network.http.api_server import APIServer
 
     port = _free_port()
     svc = _FakeService(name="probe")

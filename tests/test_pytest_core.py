@@ -294,7 +294,7 @@ class TestTransportSchema:
         ],
     )
     def test_dispatch(self, class_path):
-        from task_engine.core.transport import RunRequest, RunResult, dispatch
+        from task_engine.network.transport import RunRequest, RunResult, dispatch
 
         req = RunRequest(class_path=class_path, request_id="r-pytest")
         result = dispatch(req)
@@ -307,7 +307,7 @@ class TestTransportSchema:
             assert result.status == "done"
 
     def test_run_request_from_dict(self):
-        from task_engine.core.transport import RunRequest
+        from task_engine.network.transport import RunRequest
 
         d = {"class_path": "x.y.Z", "kwargs": {"a": 1}, "request_id": "abc"}
         req = RunRequest.from_dict(d)

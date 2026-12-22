@@ -9,8 +9,8 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from task_engine.core import sse
 from task_engine.core.events import EventBus
+from task_engine.network.http import sse
 
 from .runtime import TradingRuntime
 

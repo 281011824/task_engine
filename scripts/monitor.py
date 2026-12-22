@@ -9,8 +9,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# 两种 cwd 都支持
-_PKG_ROOT = Path(__file__).resolve().parent.parent
+# scripts/monitor.py → 包根在上两级，两种 cwd 都支持
+_PKG_ROOT = Path(__file__).resolve().parents[2]
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 

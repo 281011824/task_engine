@@ -27,10 +27,10 @@ from task_engine import ThreadService  # noqa: E402
 from task_engine.business.trading.engine import evaluate  # noqa: E402
 from task_engine.business.trading.models import Rule, Tick  # noqa: E402
 from task_engine.business.trading.runtime import TradingRuntime  # noqa: E402
-from task_engine.core.api_server import APIServer  # noqa: E402
 from task_engine.core.events import EventBus  # noqa: E402
-from task_engine.core.health import HealthServer  # noqa: E402
 from task_engine.core.job_queue import JobQueueStore  # noqa: E402
+from task_engine.network.http.api_server import APIServer  # noqa: E402
+from task_engine.network.http.health import HealthServer  # noqa: E402
 
 
 def pct(values: list[float], p: float) -> float:

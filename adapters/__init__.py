@@ -8,14 +8,14 @@
 
 使用方法（runner_new.py）：
   from task_engine import HealthServer, APIServer, RunRequest, RunResult, dispatch
-  from task_engine.adapter import (
+  from task_engine.adapters import (
       StockServiceBase,
       construct_stock_service,
       discover_stock_services,
   )
 """
 
-from task_engine.adapter.bridge import (
+from task_engine.adapters.bridge import (
     StockServiceBase,
     construct_stock_service,
     discover_stock_services,

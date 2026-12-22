@@ -18,8 +18,9 @@ task_engine 目前有三份文档，**各有定位，互不替代**：
 | `README.md` | `task_engine/` | 快速上手 + 基础参考 | 初次接触、想 5 分钟跑起来的人 |
 | **`docs/README.md`（本文档）** | `task_engine/docs/` | 完整教程 + 架构剖析 | 需要深入理解架构、写新任务、调试问题的人 |
 | `docs/architecture.html` | `task_engine/docs/` | 可视化架构全景图 | 想快速建立全局认知（架构图、时序图、状态图）的人 |
+| `docs/STRUCTURE.md` | `task_engine/docs/` | 目录职责、依赖方向与落位规范 | 要新增文件、判断代码归属的人 |
 
-**读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 需要快速查 API 时翻 `README.md`。
+**读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 新增文件前查 `docs/STRUCTURE.md` → 需要快速查 API 时翻 `README.md`。
 
 ---
 
@@ -39,18 +40,18 @@ cd /opt/stock_pro/task_engine && python run.py
 # 默认监听 http://127.0.0.1:8765/status
 
 # 方式 2：显式构造所有 8 种任务（推荐用来学习）
-python demo.py              # 手动构造模式
-python demo.py --auto       # 自动发现模式
+python examples/demo.py              # 手动构造模式
+python examples/demo.py --auto       # 自动发现模式
 # Health: http://127.0.0.1:8765/status
 # API:    http://127.0.0.1:8766/api/v1/
 
 # 方式 3：跑一轮就退出（验证用）
 python run.py --once
-python demo.py --once
+python examples/demo.py --once
 
 # 辅助工具
 python run.py --list-services   # 打印发现到的所有任务
-python monitor.py               # 另开终端，2 秒刷新一次状态面板
+python scripts/monitor.py      # 另开终端，2 秒刷新一次状态面板
 ```
 
 ### 一键冒烟测试
@@ -66,22 +67,27 @@ python tests/test_engine_smoke.py
 
 ## 2. 架构总览
 
-### 三层分离架构
+### 分层架构
 
 ```
 ┌─────────────────────────────────────────────────────────┐
 │                     入口层                              │
-│  run.py    demo.py    monitor.py    Makefile            │
+│  run.py  cli.py  examples/demo.py  scripts/monitor.py   │
 │  负责：自动发现 / 依赖准备 / HealthServer / APIServer    │
 │  不写业务逻辑，只做 orchestration                        │
 ├─────────────────────────────────────────────────────────┤
 │                     核心层（core/）                     │
 │  base.py        ThreadService 基类 + 守护线程循环        │
 │  registry.py    discover_services + construct_service   │
-│  health.py      HealthServer HTTP 监控（4 端点）         │
-│  api_server.py  APIServer REST 管理（7 端点）            │
+│  events.py      通用事件总线（重放 / 合并 / Gap）       │
+│  extensions.py  扩展契约 + 路由表                       │
+│  job_queue.py   持久队列（租约 / 重试 / 死信）          │
+│  零外部依赖！全用 stdlib（threading/importlib）         │
+├─────────────────────────────────────────────────────────┤
+│                 网络接口层（network/）                  │
 │  transport.py   RunRequest/RunResult + dispatch 统一入口│
-│  零外部依赖！全用 stdlib（threading/http/importlib）     │
+│  http/health.py HealthServer HTTP 监控（4 端点）        │
+│  http/api_server.py APIServer REST 管理（7 端点）       │
 ├─────────────────────────────────────────────────────────┤
 │                     任务层（tasks/）                     │
 │  counter_task.py     最简模板                            │
@@ -97,7 +103,7 @@ python tests/test_engine_smoke.py
 └─────────────────────────────────────────────────────────┘
 ```
 
-> 上图是早期的三层视图。当前 `core/` 还包含 `events.py`（通用事件总线）、`extensions.py`（扩展契约与路由表）、`sse.py`、`job_queue.py`、`worker*.py`；具体业务放在 `business/`（如 `business/trading`），通过 `--extension` 挂载，不进入示例任务层 `tasks/`。`core/` 不允许出现具体业务标识，由 `tests/test_core_purity.py` 守护。
+> 上图是分层视图（入口层 / 核心层 / 网络接口层 / 任务层）。`core/` 只放生命周期、调度、事件、扩展与持久队列等纯逻辑；HTTP 与 Transport 归入 `network/`；具体业务放在 `business/`（如 `business/trading`），通过 `--extension` 挂载，不进入任务层 `tasks/`。`core/` 与 `network/` 都不允许出现具体业务标识或反向依赖业务包，由 `tests/test_core_purity.py` 守护。
 
 ### 核心组件职责表
 
@@ -105,9 +111,9 @@ python tests/test_engine_smoke.py
 |------|------|-------------|----------|
 | ThreadService | `core/base.py` | `class ThreadService` | `start()`, `stop()`, `alive`, `snapshot()`, `run_once()` [抽象], `idle_seconds()` |
 | 自动发现 | `core/registry.py` | `discover_services()`, `construct_service()` | 返回 `list[ServiceDescriptor]`；反射匹配构造器参数 |
-| HealthServer | `core/health.py` | `class HealthServer` | HTTP `/health`, `/status`, `/ready`, `/metrics` |
-| APIServer | `core/api_server.py` | `class APIServer` | REST `/api/v1/*` 11 端点（含 services pause/resume/terminate + tasks 子端点） |
-| Transport | `core/transport.py` | `RunRequest`, `RunResult`, `dispatch()` | 统一收敛 HTTP/Redis/NNG 三种入口 |
+| HealthServer | `network/http/health.py` | `class HealthServer` | HTTP `/health`, `/status`, `/ready`, `/metrics` |
+| APIServer | `network/http/api_server.py` | `class APIServer` | REST `/api/v1/*` 11 端点（含 services pause/resume/terminate + tasks 子端点） |
+| Transport | `network/transport.py` | `RunRequest`, `RunResult`, `dispatch()` | 统一收敛 HTTP/Redis/NNG 三种入口 |
 | EventBus | `core/events.py` | `EventBus`, `Topic`, `Subscription`, `Batch`, `Gap` | `register_topic/publish/subscribe`，支持重放与按 key 合并 |
 | Extension | `core/extensions.py` | `Extension`, `ExtensionContext`, `RouteRegistry` | 业务扩展的 CLI / 路由 / 生命周期挂载点 |
 | JobQueue | `core/job_queue.py` | 持久队列 API | 优先级、租约、重试、死信与崩溃恢复 |
@@ -625,8 +631,8 @@ def run_once(self):
 **使用**：
 
 ```python
-# demo.py 里自动根据 --redis-url 启用
-python demo.py --redis-url redis://localhost:6379/0
+# examples/demo.py 里自动根据 --redis-url 启用
+python examples/demo.py --redis-url redis://localhost:6379/0
 
 # 或手动构造
 from task_engine.tasks.redis_consumer import RedisConsumerTask
@@ -692,7 +698,7 @@ Transport 层把这些收敛到一个地方：`dispatch(RunRequest)`。
 **从 dict 构造**：
 
 ```python
-from task_engine.core.transport import RunRequest
+from task_engine.network.transport import RunRequest
 
 req = RunRequest.from_dict({
     "class": "task_engine.tasks.network_task.NetworkTask",
@@ -714,7 +720,7 @@ req = RunRequest.from_dict({
 ### dispatch() 统一入口
 
 ```python
-from task_engine.core.transport import dispatch, RunRequest, RunResult
+from task_engine.network.transport import dispatch, RunRequest, RunResult
 
 result: RunResult = dispatch(req)
 # 内部：load_task_class → cls(**kwargs) → instance.run_once() → RunResult
@@ -770,7 +776,7 @@ APIServer 提供 **11 个端点**，分为两类语义：
 
 ### 请求/响应示例（curl 可直接执行）
 
-假设 demo.py 已启动，APIServer 在 `http://127.0.0.1:8766`。
+假设 examples/demo.py 已启动，APIServer 在 `http://127.0.0.1:8766`。
 
 **① 注册一个 NetworkTask 服务**
 
@@ -905,9 +911,9 @@ task_engine 是 stock_services 任务引擎的**独立可运行副本**，核心
 |------|----------------------|-------------------------|
 | ThreadService 基类 | `core/base.py` | `stock_services/services/base.py` |
 | 自动发现 + 反射注入 | `core/registry.py` | `stock_services/services/registry.py` |
-| HealthServer 监控 | `core/health.py` | `stock_services/health.py` |
-| APIServer REST 管理 | `core/api_server.py` | `stock_services/api_server.py`（如有） |
-| Transport 消息驱动 | `core/transport.py` | `stock_services/core/transport.py`（如有） |
+| HealthServer 监控 | `network/http/health.py` | `stock_services/health.py` |
+| APIServer REST 管理 | `network/http/api_server.py` | `stock_services/api_server.py`（如有） |
+| Transport 消息驱动 | `network/transport.py` | `stock_services/core/transport.py`（如有） |
 | 引擎入口 runner | `run.py` | `stock_services/runner.py` |
 | 配置 | 无（sample 硬编码） | `stock_services/config.py` |
 | DB 封装 | 无 | `stock_services/db.py`（SQLAlchemy） |
@@ -1012,12 +1018,12 @@ ctrl._task_manager = tm    # ← 反向注入，dispatch() 才能工作
 make test
 # 预期：8/8 PASSED
 
-# 2. 跑一轮 engine + demo.py
+# 2. 跑一轮 engine + examples/demo.py
 python run.py --once
 # 预期：所有服务启动 → 日志输出 → 最终 status JSON
 
 # 3. 启动 demo + 另开终端 curl API
-python demo.py           # 终端 1
+python examples/demo.py           # 终端 1
 curl http://127.0.0.1:8765/status   # 终端 2
 # 预期：返回 alive=true + runs>0 的状态 JSON
 
@@ -1082,7 +1088,7 @@ case_1_basic_thread_service()
 
 | 脚本 | 定位 | 覆盖 | 是否需要 MySQL/Redis |
 |------|------|------|----------------------|
-| `demo.py --verify` | 官方回归门禁 | 12 条既定路径 | ✅ 需要 |
+| `examples/demo.py --verify` | 官方回归门禁 | 12 条既定路径 | ✅ 需要 |
 | `tests/examples.py` | **开发者教程** | 7 场景 + 详细注释 | 案例 7 才需要 |
 | `smoke_test_round3.py` | 压力冒烟 + 安全验证 | 19 检查项 + TPS + auth_token | ✅ 需要 |
 | `tests/test_task_manager.py` | TaskManager 状态机 | 9 组迁移 + 并发 + PUB + cleanup | ✅ 核心门禁 |
@@ -1091,7 +1097,7 @@ case_1_basic_thread_service()
 #### 新手推荐路径
 
 1. **先跑 `examples.py`** — 0 依赖即可上手，熟悉 ThreadService/HealthServer/APIServer 三件套
-2. **再跑 `demo.py --verify`** — 看官方端到端路径怎么连 MySQL/Redis/NNG
+2. **再跑 `examples/demo.py --verify`** — 看官方端到端路径怎么连 MySQL/Redis/NNG
 3. **最后跑 `smoke_test_round3.py`** — 准备部署前的压力/安全/长稳验证
 
 ---
@@ -1120,7 +1126,7 @@ watch -n 1 'curl -s http://127.0.0.1:8765/status | python3 -m json.tool'
 
 # 快速测试 Transport dispatch 单次执行
 python3 -c "
-from task_engine.core.transport import dispatch, RunRequest
+from task_engine.network.transport import dispatch, RunRequest
 r = dispatch(RunRequest.from_dict({
     'class': 'task_engine.tasks.counter_task.CounterTask',
     'kwargs': {}
@@ -1217,6 +1223,30 @@ for d in discover_services():
 ## 📝 开发日志 / Changelog
 
 本文档记录 task_engine 模块的重要变更。**每次 core/ 或 Makefile 有 breaking change 时必须追加一条。**
+
+### [2026-12-22] 目录结构重构（八类模块）
+
+**触发**：`core/` 同时放着纯逻辑与 HTTP 协议实现，入口脚本散落在仓库根，文档与 Spec 混放，
+新增文件时归属只能靠猜。按“核心 / 网络 / 文档 / 测试 / 脚本 / 任务实例 / 适配器 / 业务”八类重排。
+
+| 变更 | 说明 |
+|------|------|
+| `core/api_server.py` → `network/http/api_server.py` | HTTP 接口归入网络层 |
+| `core/health.py` → `network/http/health.py` | 健康 / 就绪 / 指标端点归入网络层 |
+| `core/sse.py` → `network/http/sse.py` | SSE 帧输出归入网络层 |
+| `core/transport.py` → `network/transport.py` | 协议无关执行入口独立成 `network/` |
+| `adapter/` → `adapters/` | 适配器目录统一复数命名，logger 同步 `task_engine.adapters` |
+| `demo.py` / `usecases.py` → `examples/` | 可运行示例集中，避免与测试混放 |
+| `monitor.py` → `scripts/monitor.py` | 运维脚本集中 |
+| `deploy/` → `scripts/deploy/` | 部署模板随脚本目录 |
+| `specs/` → `docs/specs/` | 设计与报告归档随文档目录 |
+| 新增 `docs/STRUCTURE.md` | 目录职责、依赖方向与新增文件落位规范 |
+| 兼容性 | 不保留旧导入路径 shim；全仓引用（代码 / Makefile / 文档 / CI）同步更新 |
+| 架构守护 | `test_core_purity.py` 扫描范围从 `core/` 扩到 `core/` + `network/` |
+
+**影响**：`from task_engine.core.api_server|health|sse|transport import ...` 与
+`task_engine.adapter` 失效，改用 `task_engine.network.*` 与 `task_engine.adapters.*`；
+顶层 `from task_engine import APIServer, HealthServer, dispatch` 保持不变。
 
 ### [2026-12-21] 核心与业务分层重构
 

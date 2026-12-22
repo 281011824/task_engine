@@ -147,7 +147,7 @@ python run.py --api-port 8770
 # 另一个终端
 curl http://127.0.0.1:8765/health
 curl http://127.0.0.1:8765/status
-python monitor.py
+python scripts/monitor.py
 
 # 46 项 pytest；完整工程回归使用 make test-all
 make test</code></pre>
@@ -194,7 +194,7 @@ python run.py --isolation</code></pre>
     <div class="arch-row"><div class="arch-label">ENTRY</div><div class="arch-nodes">
       <div class="node"><b>HTTP API</b><span>服务管理 / 一次性执行 / 任务类型</span></div>
       <div class="node"><b>Redis / NNG</b><span>统一 RunRequest / RunResult 通道</span></div>
-      <div class="node"><b>CLI</b><span>run.py / monitor.py / Makefile</span></div>
+      <div class="node"><b>CLI</b><span>run.py / cli.py / examples / scripts</span></div>
     </div></div>
     <div class="arch-row"><div class="arch-label">COMPOSITION</div><div class="arch-nodes">
       <div class="node core"><b>run.py</b><span>参数解析、依赖池、启动顺序、信号处理</span></div>
@@ -384,47 +384,59 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
 <section id="filetree">
   <div class="sec-head"><span class="sec-no">11</span><div><h2>目录导航</h2><p>按职责定位代码，不再以“三个核心文件”概括整个引擎。</p></div></div>
 <div class="file-tree"><span class="dir">task_engine/</span>
-├── <span class="file">run.py</span>                         <span class="comment"># 组合根：CLI、扩展加载、协调、信号与停机</span>
-├── <span class="file">monitor.py</span>                      <span class="comment"># HTTP 状态轮询面板</span>
-├── <span class="file">Makefile</span>                        <span class="comment"># run / once / test / test-all</span>
-├── <span class="dir">core/</span>                          <span class="comment"># 通用核心层：零业务语义</span>
-│   ├── <span class="file">base.py</span>                       <span class="comment"># ThreadService 执行内核</span>
-│   ├── <span class="file">registry.py</span>                   <span class="comment"># 自动发现与反射注入</span>
-│   ├── <span class="file">hot_registry.py</span>               <span class="comment"># 热发现、版本化与变更事件</span>
-│   ├── <span class="file">process_service.py</span>            <span class="comment"># 子进程隔离与监督</span>
-│   ├── <span class="file">health.py</span>                     <span class="comment"># 健康、就绪、状态与指标</span>
-│   ├── <span class="file">api_server.py</span>                 <span class="comment"># 控制 API、扩展路由兜底</span>
-│   ├── <span class="file">events.py</span>                     <span class="comment"># 通用事件总线：主题 / 重放 / 合并 / Gap</span>
-│   ├── <span class="file">extensions.py</span>                 <span class="comment"># Extension 契约、路由表与加载器</span>
-│   ├── <span class="file">sse.py</span>                        <span class="comment"># 通用 SSE 输出</span>
-│   ├── <span class="file">job_queue.py</span>                  <span class="comment"># 持久队列、租约、重试与死信</span>
+├── <span class="file">run.py</span>    <span class="comment"># 组合根：CLI、扩展加载、协调、信号与停机</span>
+├── <span class="file">cli.py</span>    <span class="comment"># 本地 CLI：启停 / 状态 / 单任务控制</span>
+├── <span class="file">Makefile</span>    <span class="comment"># run / once / test / test-all</span>
+├── <span class="dir">core/</span>    <span class="comment"># 核心模块：生命周期、调度、事件、队列（零网络协议）</span>
+│   ├── <span class="file">base.py</span>    <span class="comment"># ThreadService 执行内核</span>
+│   ├── <span class="file">registry.py</span>    <span class="comment"># 自动发现与反射注入</span>
+│   ├── <span class="file">hot_registry.py</span>    <span class="comment"># 热发现、版本化与变更事件</span>
+│   ├── <span class="file">process_service.py</span>    <span class="comment"># 子进程隔离与监督</span>
+│   ├── <span class="file">events.py</span>    <span class="comment"># 通用事件总线：主题 / 重放 / 合并 / Gap</span>
+│   ├── <span class="file">extensions.py</span>    <span class="comment"># Extension 契约、路由表与加载器</span>
+│   ├── <span class="file">job_queue.py</span>    <span class="comment"># 持久队列、租约、重试与死信</span>
 │   ├── <span class="file">worker.py</span> / <span class="file">worker_pool.py</span>     <span class="comment"># Manager + Worker 执行形态</span>
-│   ├── <span class="file">task_manager.py</span>               <span class="comment"># 一次性任务状态机</span>
-│   ├── <span class="file">transport.py</span>                  <span class="comment"># RunRequest / RunResult / dispatch</span>
-│   └── <span class="dir">coordination/</span>
-│       ├── <span class="file">models.py</span>                 <span class="comment"># desired / observed / instance / events</span>
-│       ├── <span class="file">store.py</span>                  <span class="comment"># memory + Redis、CAS、锁、TTL、Pub/Sub</span>
-│       ├── <span class="file">leader.py</span>                 <span class="comment"># 租约、分配、回收与滚动</span>
-│       └── <span class="file">agent.py</span>                  <span class="comment"># 心跳、槽位锁、本地对账与上报</span>
-├── <span class="dir">business/</span>                      <span class="comment"># 业务层：通过 Extension 挂载</span>
-│   └── <span class="dir">trading/</span>                   <span class="comment"># 止盈止损 / 移动止损 + tick/订单事件流</span>
-│       ├── <span class="file">extension.py</span>             <span class="comment"># CLI / 路由 / 生命周期</span>
-│       ├── <span class="file">runtime.py</span>               <span class="comment"># 规则索引、单线程评估、刹车</span>
-│       ├── <span class="file">engine.py</span>                <span class="comment"># 触发判定（纯函数）</span>
-│       ├── <span class="file">feed.py</span>                  <span class="comment"># Redis 行情订阅 + 快照恢复</span>
-│       ├── <span class="file">executor.py</span>              <span class="comment"># 有界队列 + 限速 + 失败刹车</span>
-│       └── <span class="file">api.py</span>                   <span class="comment"># 规则 CRUD + tick/订单 SSE</span>
-├── <span class="dir">tasks/</span>                          <span class="comment"># 业务任务、消费端与示例</span>
-├── <span class="dir">tests/</span>
-│   ├── <span class="file">test_pytest_core.py</span>          <span class="comment"># 核心 20 项</span>
-│   ├── <span class="file">test_coordination.py</span>          <span class="comment"># 协调 26 项，memory + Redis</span>
-│   ├── <span class="file">test_task_manager.py</span>          <span class="comment"># 状态机 9 组</span>
-│   ├── <span class="file">test_consumers_and_tasks.py</span>   <span class="comment"># 消费端与任务 33 项</span>
-│   ├── <span class="file">test_events.py</span>                <span class="comment"># 通用事件总线</span>
-│   ├── <span class="file">test_extensions.py</span>            <span class="comment"># 扩展机制与路由鉴权</span>
-│   ├── <span class="file">test_core_purity.py</span>           <span class="comment"># 架构守护：core 无业务硬编码</span>
-│   └── <span class="file">test_business_trading.py</span>      <span class="comment"># 交易业务层</span>
-└── <span class="dir">docs/</span>                           <span class="comment"># 架构、协调设计、进度与浸泡报告</span></div>
+│   ├── <span class="file">task_manager.py</span>    <span class="comment"># 一次性任务状态机</span>
+│   └── <span class="dir">coordination/</span>    <span class="comment"># 多实例协调</span>
+│       ├── <span class="file">models.py</span>    <span class="comment"># desired / observed / instance / events</span>
+│       ├── <span class="file">store.py</span>    <span class="comment"># memory + Redis、CAS、锁、TTL、Pub/Sub</span>
+│       ├── <span class="file">leader.py</span>    <span class="comment"># 租约、分配、回收与滚动</span>
+│       └── <span class="file">agent.py</span>    <span class="comment"># 心跳、槽位锁、本地对账与上报</span>
+├── <span class="dir">network/</span>    <span class="comment"># 网络接口模块：HTTP / Transport 协议收敛</span>
+│   ├── <span class="file">transport.py</span>    <span class="comment"># RunRequest / RunResult / dispatch</span>
+│   └── <span class="dir">http/</span>    <span class="comment"># stdlib HTTP 服务端</span>
+│       ├── <span class="file">api_server.py</span>    <span class="comment"># 控制 API、扩展路由兜底</span>
+│       ├── <span class="file">health.py</span>    <span class="comment"># 健康、就绪、状态与指标</span>
+│       └── <span class="file">sse.py</span>    <span class="comment"># 通用 SSE 输出</span>
+├── <span class="dir">tasks/</span>    <span class="comment"># 任务实例：业务任务、消费端与示例</span>
+├── <span class="dir">business/</span>    <span class="comment"># 业务层：通过 Extension 挂载</span>
+│   └── <span class="dir">trading/</span>    <span class="comment"># 止盈止损 / 移动止损 + tick/订单事件流</span>
+│       ├── <span class="file">extension.py</span>    <span class="comment"># CLI / 路由 / 生命周期</span>
+│       ├── <span class="file">runtime.py</span>    <span class="comment"># 规则索引、单线程评估、刹车</span>
+│       ├── <span class="file">engine.py</span>    <span class="comment"># 触发判定（纯函数）</span>
+│       ├── <span class="file">feed.py</span>    <span class="comment"># Redis 行情订阅 + 快照恢复</span>
+│       ├── <span class="file">executor.py</span>    <span class="comment"># 有界队列 + 限速 + 失败刹车</span>
+│       └── <span class="file">api.py</span>    <span class="comment"># 规则 CRUD + tick/订单 SSE</span>
+├── <span class="dir">adapters/</span>    <span class="comment"># 适配器模块：sample ↔ 正式版依赖桥接</span>
+│   └── <span class="file">bridge.py</span>    <span class="comment"># 依赖注入与契约桥接</span>
+├── <span class="dir">examples/</span>    <span class="comment"># 可运行示例与端到端自测</span>
+│   ├── <span class="file">demo.py</span>    <span class="comment"># 全功能演示（V0~V12）</span>
+│   ├── <span class="file">usecases.py</span>    <span class="comment"># 7 类典型用法</span>
+│   └── <span class="dir">remote/</span>    <span class="comment"># Redis / NNG 远程客户端</span>
+├── <span class="dir">scripts/</span>    <span class="comment"># 脚本模块：运维、演示与部署模板</span>
+│   ├── <span class="file">monitor.py</span>    <span class="comment"># HTTP 状态轮询面板</span>
+│   ├── <span class="file">db_maintenance.py</span>    <span class="comment"># SQLite checkpoint + 一致性备份</span>
+│   └── <span class="dir">deploy/</span>    <span class="comment"># systemd 单元模板</span>
+├── <span class="dir">tests/</span>    <span class="comment"># 测试模块：单元 / 集成 / SLO 门禁</span>
+│   ├── <span class="file">test_pytest_core.py</span>    <span class="comment"># 核心 20 项</span>
+│   ├── <span class="file">test_coordination.py</span>    <span class="comment"># 协调 26 项，memory + Redis</span>
+│   ├── <span class="file">test_task_manager.py</span>    <span class="comment"># 状态机 9 组</span>
+│   ├── <span class="file">test_consumers_and_tasks.py</span>    <span class="comment"># 消费端与任务 33 项</span>
+│   ├── <span class="file">test_events.py</span>    <span class="comment"># 通用事件总线</span>
+│   ├── <span class="file">test_extensions.py</span>    <span class="comment"># 扩展机制与路由鉴权</span>
+│   ├── <span class="file">test_core_purity.py</span>    <span class="comment"># 架构守护：core/network 无业务硬编码</span>
+│   └── <span class="file">test_business_trading.py</span>    <span class="comment"># 交易业务层</span>
+└── <span class="dir">docs/</span>    <span class="comment"># 文档：教程、架构、Spec 与报告归档（含 specs/）</span>
 </section>
 
 <section id="production">

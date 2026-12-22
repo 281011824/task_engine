@@ -8,17 +8,17 @@
     from task_engine import ThreadService, discover_services, construct_service
     from task_engine import HealthServer, APIServer, RunRequest, RunResult, dispatch
 
-一行 import 拿全功能。底层模块路径保持向后兼容：
-``from task_engine.core.api_server import APIServer`` 依然有效。
+一行 import 拿全功能。需要细粒度导入时使用分层路径，例如
+``from task_engine.network.http.api_server import APIServer``。
 """
 
-# 导入顺序即依赖顺序：core 内部模块会反向 import 本包，打乱会触发循环导入。
+# 导入顺序即依赖顺序：network / core 内部模块会反向 import 本包，打乱会触发循环导入。
 from .core.base import ThreadService  # noqa: I001
 from .core.history import RunHistoryStore
 from .core.params import ParamContractError, TaskParams
 from .core.registry import ServiceDescriptor, construct_service, discover_services
-from .core.health import HealthServer
-from .core.api_server import APIServer
+from .network.http.health import HealthServer
+from .network.http.api_server import APIServer
 from .core.events import Batch, Event, EventBus, Gap, Subscription, get_event_bus
 from .core.extensions import (
     Extension,
@@ -26,7 +26,7 @@ from .core.extensions import (
     RouteRegistry,
     load_extensions,
 )
-from .core.transport import RunRequest, RunResult, dispatch
+from .network.transport import RunRequest, RunResult, dispatch
 from .core.task_manager import TaskEntry, TaskManager, TaskStatus
 
 __all__ = [

@@ -29,7 +29,7 @@
 |---|--------|------------------|--------|:----:|
 | 1.1 | Python 3.12 环境 + Fluent Python 风格 | `python3 --version` 输出 3.12.x；所有 `.py` 均带 `from __future__ import annotations` | 架构师 | ✅ |
 | 1.2 | 无 tab 缩进 | `grep -rP '\t' /opt/stock_pro/task_engine --include='*.py' | grep -v __pycache__` 返回 0 行 | 架构师 | ✅ |
-| 1.3 | 行宽 ≤ 120 | `awk 'length($0)>120' /opt/stock_pro/task_engine/core/*.py /opt/stock_pro/task_engine/adapter/*.py /opt/stock_pro/task_engine/tasks/*.py` 返回 0 行 | 架构师 | ✅ |
+| 1.3 | 行宽 ≤ 120 | `awk 'length($0)>120' /opt/stock_pro/task_engine/core/*.py /opt/stock_pro/task_engine/adapters/*.py /opt/stock_pro/task_engine/network/*.py /opt/stock_pro/task_engine/tasks/*.py` 返回 0 行 | 架构师 | ✅ |
 | 1.4 | compileall 无 SyntaxError | `cd /opt/stock_pro && python3 -m compileall task_engine stock_services -q` 退出码 = 0 且无 `SyntaxError` 输出 | SRE | ✅ |
 | 1.5 | 生产代码无 `import *` | `grep -rn 'import \*' /opt/stock_pro/task_engine/core /opt/stock_pro/task_engine/adapter /opt/stock_pro/stock_services` 返回 0 行 | 安全工程师 | ✅ |
 | 1.6 | db.py / repository.py SQL 参数化 | `grep -nP \"(f['\\\"]SELECT|f['\\\"]INSERT|f['\\\"]UPDATE|f['\\\"]DELETE)\" /opt/stock_pro/stock_services/db.py /opt/stock_pro/stock_services/repository.py` 返回 0 行（即无 f-string SQL）；且所有 SQL 均经 `sqlalchemy.text()` + 参数字典绑定 | DBA | ✅ |
@@ -43,8 +43,8 @@
 
 | # | 检查项 | 验收标准（可执行） | 责任人 | 状态 |
 |---|--------|------------------|--------|:----:|
-| 2.1 | bridge.py adapter pytest 通过 | `cd /opt/stock_pro && python3 -m pytest task_engine/adapter/ -v` 显示 **5 passed**，退出码 0 | QA | ✅ |
-| 2.2 | demo.py 全部 verify 点 PASS | `cd /opt/stock_pro && python3 task_engine/demo.py` 输出 `12/12 PASS`（或全部 `[OK]` 标记） | QA | ✅ |
+| 2.1 | bridge.py adapter pytest 通过 | `cd /opt/stock_pro && python3 -m pytest task_engine/adapters/ -v` 显示 **5 passed**，退出码 0 | QA | ✅ |
+| 2.2 | demo.py 全部 verify 点 PASS | `cd /opt/stock_pro && python3 task_engine/examples/demo.py` 输出 `12/12 PASS`（或全部 `[OK]` 标记） | QA | ✅ |
 | 2.3 | smoke_test_round3.py 冒烟通过 | `cd /opt/stock_pro && python3 smoke_test_round3.py` 输出 **18/19 PASS**（允许 1 个非关键 skip） | QA | ✅ |
 | 2.4 | snapshot last_result deep copy 行为 | 手动验证脚本：外部对返回的 `last_result` dict 做 `del` / `update`，再次 `GET /status` 确认内部状态未被污染 | 后端 | ✅ |
 | 2.5 | idle_seconds 负数 → error_count++ | 构造返回 -1 的 mock ThreadService，挂到 HealthServer 观察 `/status` JSON 的 `error_count` 递增 | 后端 | ✅ |
@@ -171,8 +171,8 @@ mark "SQL 参数化无 f-string"   bash -c 'grep -nP "f['\''\"]?SELECT|f['\''\"]
 
 # ===== 2. 单元测试 =====
 info "2. 单元测试"
-mark "bridge pytest 5 passed"  bash -c 'python3 -m pytest task_engine/adapter/ -q 2>&1 | tail -1 | grep -q "5 passed"'
-mark "demo.py 12/12"           bash -c 'python3 task_engine/demo.py 2>&1 | tail -1 | grep -c "PASS" >/dev/null'
+mark "bridge pytest 5 passed"  bash -c 'python3 -m pytest task_engine/adapters/ -q 2>&1 | tail -1 | grep -q "5 passed"'
+mark "demo.py 12/12"           bash -c 'python3 task_engine/examples/demo.py 2>&1 | tail -1 | grep -c "PASS" >/dev/null'
 
 # ===== 3. 启动 runner_new.py 并做集成 =====
 info "3. 集成测试（需要先启动 runner_new.py）"

@@ -19,7 +19,7 @@ once:
 
 # 全功能演示：HealthServer + APIServer
 demo:
-	python demo.py
+	python examples/demo.py
 
 # 后台运行
 daemon:
@@ -27,7 +27,7 @@ daemon:
 
 # ------------------------------------------------------------------ 测试
 compileall:
-	python3 -m compileall -q core/ tasks/
+	python3 -m compileall -q core/ network/ tasks/ adapters/ business/ examples/
 	@echo "compileall OK"
 
 # 快速核心测试（pytest 核心 + 协调层 + TaskManager）
@@ -61,7 +61,7 @@ audit-gate-strict:
 
 # ------------------------------------------------------------------ 其他
 monitor:
-	python monitor.py
+	python scripts/monitor.py
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true

@@ -1,0 +1,213 @@
+# 目录结构与职责规范
+
+> 本文档是 `task_engine/` 重构后的**布局唯一真源**：新增文件前先查「落位决策表」，
+> 目录职责或边界有变化时同步更新本文档与 `README.md` 的目录树。
+
+## 1. 顶层布局
+
+```
+task_engine/
+├── __init__.py       顶层 re-export（导入顺序即依赖顺序）
+├── run.py            引擎启动入口（组合根：参数、扩展、协调、信号）
+├── cli.py            本地 CLI（启停 / 状态 / 单任务控制）
+├── Makefile          快捷命令（run / test / demo / audit-gate）
+├── pyproject.toml    ruff / mypy 配置
+├── core/             ① 核心模块
+├── network/          ② 网络接口模块
+├── docs/             ③ 文档模块（含 docs/specs/）
+├── tests/            ④ 测试模块
+├── scripts/          ⑤ 脚本模块（含 scripts/deploy/）
+├── tasks/            ⑥ 任务实例模块
+├── adapters/         ⑦ 适配器模块
+├── business/         ⑧ 特殊功能模块
+├── examples/         可运行示例（demo / usecases / remote 客户端）
+└── task_io_logs/     运行期产物（events.jsonl、jobs.db、日志）
+```
+
+`run.py` 与 `cli.py` 刻意留在仓库根：对外启动命令
+`python cli.py run --http-port 8765 ...` 与 `python run.py` 不能随重构改变。
+`examples/` 不属于八类模块，它是**可运行入口**（教程与端到端自测），
+因此不放进 `tests/`，避免被 pytest 误收集。
+
+## 2. 八个模块目录的职责
+
+### ① `core/` — 核心模块
+
+存放任务引擎的纯逻辑：生命周期、调度、发现、事件、扩展契约、持久队列与协调。
+
+| 内容 | 示例 |
+|------|------|
+| 核心基类 | `base.py`（ThreadService） |
+| 核心配置 / 契约 | `params.py`、`task_levels.py`、`extensions.py` |
+| 任务与进程管理 | `task_manager.py`、`process_service.py`、`worker*.py`、`job_queue.py` |
+| 发现与历史 | `registry.py`、`hot_registry.py`、`history.py` |
+| 事件总线 | `events.py` |
+| 多实例协调 | `coordination/` |
+
+**不存放**：HTTP handler、Socket 协议实现、任何业务字段（止盈/订单/行情等）。
+
+### ② `network/` — 网络接口模块
+
+统一归类「协议 ↔ 引擎内部对象」的转换代码。
+
+| 内容 | 示例 |
+|------|------|
+| 协议无关执行入口 | `transport.py`：`RunRequest` / `RunResult` / `dispatch()` |
+| HTTP 服务端 | `http/api_server.py`、`http/health.py`、`http/sse.py` |
+
+**边界**：
+- `transport.py` 只做「消息 → 类路径 → 实例化 → 执行」的收敛，三种入口
+  （HTTP / Redis Stream / NNG）共用同一份校验与执行逻辑。
+- `network/` 不感知业务语义，也不 import `business/`；由
+  `tests/test_core_purity.py` 同时守护 `core/` 与 `network/`。
+- **任务形态的协议客户端**（`tasks/redis_consumer.py`、`tasks/nng_consumer.py`、
+  `tasks/nng_control.py`）留在 `tasks/`：它们是「可被引擎调度、有生命周期」的
+  `ThreadService` 子类，属于任务实例而非协议层；它们只调用 `network.transport`。
+- `__init__.py` 保持零导入，避免 `transport` / `api_server` 反向引用顶层包时
+  形成循环导入；使用方写全路径 `from task_engine.network.transport import ...`。
+
+### ③ `docs/` — 文档模块
+
+| 内容 | 示例 |
+|------|------|
+| 上手与教程 | `README.md`、`../README.md` |
+| 架构与设计 | `architecture.html`、`multi-instance-coordination.html`、`STRUCTURE.md` |
+| 运维清单 | `deployment_checklist.md` |
+| 审计 / 复盘 / 测试报告 | `task-engine-audit*.html`、`test_report_*.md` |
+| 设计 Spec 与冒烟报告归档 | `specs/`（原仓库根 `specs/` 整体迁入） |
+
+日期命名的报告属于**历史证据**，按当时路径记录，不随重构回改；
+需要反映新布局的文档（README、教程、架构图、检查清单）必须同步更新。
+
+### ④ `tests/` — 测试模块
+
+| 内容 | 示例 |
+|------|------|
+| pytest 套件 | `test_*.py` |
+| 夹具与公共数据 | `conftest.py` |
+| 演示型测试客户端 | `local_task.py`、`remote_task.py`、`examples.py` |
+| 性能基准 | `bench_task_engine.py` |
+| 低延迟审计与 SLO 门禁 | `audit/`（`run_gate.py` + `bench_*.py` + `slo.json`） |
+
+测试通过 `PYTHONPATH=..`（仓库根 = 包目录）以 `task_engine.*` 全路径导入，
+不依赖 cwd；新增测试沿用该约定。
+
+### ⑤ `scripts/` — 脚本模块
+
+存放「不随引擎启动、由人或定时器触发」的可执行脚本。
+
+| 内容 | 示例 |
+|------|------|
+| 运维脚本 | `db_maintenance.py` |
+| 跨平台演示 / 联调 | `nng_cross_platform_server.py`、`windows_nng_producer.py` |
+| 状态面板 | `monitor.py` |
+| 部署模板 | `deploy/task-engine.service.example`（位于 `scripts/deploy/`） |
+
+脚本允许在文件头做 `sys.path` 自举（`parents[2]` 指向包根），
+但**不得**把业务逻辑或协议实现写进脚本。
+
+### ⑥ `tasks/` — 任务实例模块
+
+存放 `ThreadService` 子类：示例任务、消费端任务、热发现任务。
+任务发现根固定为 `task_engine.tasks`，因此该目录保持扁平（不建子包），
+新增任务直接丢 `.py` 即可被 `discover_services()` 发现。
+
+**不存放**：基类、注册表、协议实现、业务规则。
+
+### ⑦ `adapters/` — 适配器模块
+
+存放与外部系统 / 正式版 `stock_services` 的兼容层。
+
+| 内容 | 示例 |
+|------|------|
+| 依赖桥接 | `bridge.py`（`StockServiceBase`、`construct_stock_service`） |
+
+适配器可以 import `core/`，但不能被 `core/` / `network/` 反向 import。
+logger 名为 `task_engine.adapters`。
+
+### ⑧ `business/` — 特殊功能模块
+
+存放业务定制逻辑，通过 `Extension` 契约挂载，核心不感知。
+
+| 内容 | 示例 |
+|------|------|
+| 交易业务 | `trading/`（extension / runtime / engine / feed / executor / models / store / api） |
+
+挂载方式：`--extension task_engine.business.trading`。
+业务可以依赖 `core/`、`network/`，但方向不可逆。
+
+## 3. 依赖方向
+
+```
+                 ┌──────────────┐
+                 │ run.py / cli │  组合根
+                 └──────┬───────┘
+        ┌───────────────┼────────────────┐
+        ▼               ▼                ▼
+   ┌─────────┐    ┌──────────┐    ┌────────────┐
+   │business │    │ adapters │    │  examples  │
+   └────┬────┘    └────┬─────┘    └─────┬──────┘
+        │              │                │
+        └──────────────┴────────┬───────┘
+                                ▼
+                        ┌──────────────┐
+                        │   network/   │  协议收敛
+                        └──────┬───────┘
+                               ▼
+                        ┌──────────────┐
+                        │    core/     │  纯逻辑
+                        └──────────────┘
+```
+
+规则：
+1. 只允许上层依赖下层；`core/` 不 import `network/`、`business/`、`adapters/`。
+2. `network/` 不 import `business/`；业务通过 `Extension` 注册路由，而非被核心引用。
+3. 顶层 `__init__.py` 的 import 顺序是依赖顺序（`core.base` 先于
+   `network.*`），不要按字母重排；该文件已有 `# noqa: I001` 说明。
+4. 任务（`tasks/`）只依赖 `core/` 与 `network/`，不依赖 `business/`。
+
+## 4. 落位决策表
+
+| 你要新增的内容 | 放到哪里 | 关键约束 |
+|----------------|----------|----------|
+| 新的任务类型 | `tasks/<name>.py` | 继承 `ThreadService`，类名唯一，目录保持扁平 |
+| 新的协议入口（Kafka / gRPC / ZMQ） | `network/` 新增 consumer 适配 + 复用 `transport.dispatch()` | 不要复制执行逻辑 |
+| 新的 HTTP 端点 | 业务用 `Extension` + `RouteRegistry`；通用探针放 `network/http/` | 鉴权在统一入口完成 |
+| 新的核心调度能力 | `core/` | 禁止业务字段；补 `test_core_purity` 覆盖 |
+| 新的业务规则 | `business/<domain>/` | 必须经 `Extension` 挂载 |
+| 新的外部系统兼容 | `adapters/` | 单向依赖，不反向 |
+| 一次性运维 / 演示脚本 | `scripts/` | 允许 `sys.path` 自举 |
+| systemd / 部署模板 | `scripts/deploy/` | 保持 `.example` 后缀 |
+| 新的单元 / 集成测试 | `tests/test_<area>.py` | 全路径 import `task_engine.*` |
+| 性能 / SLO 基准 | `tests/audit/` | 注册到 `slo.json` 与 `run_gate.py` |
+| 教程 / 设计 / 报告 | `docs/`；历史归档进 `docs/specs/` | 活文档随代码更新 |
+
+## 5. 导入基准
+
+```python
+# 推荐：从顶层拿常用对象
+from task_engine import ThreadService, APIServer, HealthServer, dispatch
+
+# 需要细粒度时用分层路径
+from task_engine.core.base import ThreadService
+from task_engine.core.events import EventBus
+from task_engine.network.transport import RunRequest, RunResult
+from task_engine.network.http.api_server import APIServer
+from task_engine.network.http.health import HealthServer
+from task_engine.network.http import sse
+```
+
+旧路径（`task_engine.core.api_server` / `core.health` / `core.sse` /
+`core.transport` / `task_engine.adapter`）已随本次重构移除，**不提供兼容 shim**；
+如遇到旧路径，按上表替换。
+
+## 6. 重构后的验证方式
+
+```bash
+cd task_engine
+PYTHONPATH=.. python -m pytest tests/ -q          # 全量单测
+PYTHONPATH=.. python tests/audit/run_gate.py --profile quick   # SLO 门禁
+ruff check . && ruff format --check .             # 代码质量
+mypy                                              # tests/audit 类型检查
+make compileall                                   # 语法快速校验
+```

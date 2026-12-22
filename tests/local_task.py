@@ -34,8 +34,8 @@ if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 # ------------------------------------------------------------------ 导入 task_engine 核心
-from task_engine.core.api_server import APIServer
-from task_engine.core.transport import RunRequest, RunResult, dispatch
+from task_engine.network.http.api_server import APIServer
+from task_engine.network.transport import RunRequest, RunResult, dispatch
 
 
 # ================================================================== 方式 A: 通过 APIServer HTTP POST 提交

@@ -28,9 +28,9 @@ from common import (
     stat_summary,
     write_json,
 )
-from task_engine.core.api_server import APIServer
-from task_engine.core.health import HealthServer
 from task_engine.core.job_queue import JobQueueStore
+from task_engine.network.http.api_server import APIServer
+from task_engine.network.http.health import HealthServer
 
 FAST_CLASS = "bench_tasks.FastTask"
 SLEEP_CLASS = "bench_tasks.Sleep20Task"

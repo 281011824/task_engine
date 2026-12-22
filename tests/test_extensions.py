@@ -9,7 +9,6 @@ import threading
 import urllib.error
 import urllib.request
 
-from task_engine.core.api_server import APIServer
 from task_engine.core.events import EventBus
 from task_engine.core.extensions import (
     Extension,
@@ -17,6 +16,7 @@ from task_engine.core.extensions import (
     RouteRegistry,
     load_extensions,
 )
+from task_engine.network.http.api_server import APIServer
 
 
 class DummyExtension(Extension):

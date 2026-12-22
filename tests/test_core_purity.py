@@ -1,11 +1,11 @@
-"""架构守护：核心层不得出现具体业务标识或反向依赖业务包。"""
+"""架构守护：core/ 与 network/ 不得出现业务标识或反向依赖业务包。"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 _PKG = Path(__file__).resolve().parents[1]
-_CORE = _PKG / "core"
+_INFRA_DIRS = (_PKG / "core", _PKG / "network")
 _RUN = _PKG / "run.py"
 
 # 只列出足够具体、不会误伤通用英文词（如 order/ordering）的业务标识
@@ -31,22 +31,23 @@ _BUSINESS_TOKENS = (
 )
 
 
-def test_core_contains_no_business_tokens() -> None:
-    files = list(_CORE.rglob("*.py"))
-    assert files, "core 目录为空"
+def test_infrastructure_contains_no_business_tokens() -> None:
+    files = [path for d in _INFRA_DIRS for path in d.rglob("*.py")]
+    assert files, "core/network 目录为空"
     violations = []
     for path in files:
         text = path.read_text(encoding="utf-8")
         for token in _BUSINESS_TOKENS:
             if token in text:
                 violations.append(f"{path.relative_to(_PKG)} -> {token}")
-    assert not violations, "core 出现业务硬编码:\n" + "\n".join(violations)
+    assert not violations, "core/network 出现业务硬编码:\n" + "\n".join(violations)
 
 
-def test_core_does_not_import_business_layer() -> None:
-    for path in _CORE.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        assert "task_engine.business" not in text, f"{path} 反向依赖业务层"
+def test_infrastructure_does_not_import_business_layer() -> None:
+    for d in _INFRA_DIRS:
+        for path in d.rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            assert "task_engine.business" not in text, f"{path} 反向依赖业务层"
 
 
 def test_launcher_has_no_business_tokens() -> None:
