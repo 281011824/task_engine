@@ -1,0 +1,30 @@
+[Unit]
+Description=task_engine single-node task runtime
+After=network.target
+
+[Service]
+Type=simple
+# 改成实际运行用户（需具备 /opt/plugins 读取权限）
+User=taskengine
+Group=taskengine
+WorkingDirectory=/opt/plugins/task_engine
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/plugins/env/bin/python /opt/plugins/task_engine/run.py \
+    --http-port 8765 --api-port 8766 \
+    --job-db /var/lib/task-engine/jobs.db \
+    --history-db /var/lib/task-engine/run_history.db \
+    --log-file /var/log/task-engine/engine.log \
+    --worker-process --worker-max 4
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65535
+
+NoNewPrivileges=true
+PrivateDevices=true
+StateDirectory=task-engine
+LogsDirectory=task-engine
+
+[Install]
+WantedBy=multi-user.target

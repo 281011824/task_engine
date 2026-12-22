@@ -1,0 +1,457 @@
+"""子进程任务隔离。
+
+把任务放到独立子进程执行，父进程只负责监督：
+- 子进程崩溃（异常 / os._exit / OOM）不会带走引擎
+- 崩溃后按指数退避自动重启（可配置次数）
+- 支持 pause / resume / stop，状态通过 Pipe 回传
+- 对 HealthServer / APIServer / TaskManager 暴露与 ThreadService 相同的鸭子接口
+
+注意：这是**故障隔离**，不是安全沙箱；子进程仍以同一 OS 用户运行。
+"""
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import logging
+import multiprocessing as mp
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .registry import ServiceDescriptor, build_service_kwargs
+
+logger = logging.getLogger(__name__)
+
+_CTX = mp.get_context("spawn")
+
+
+# ======================================================================
+# 子进程侧
+# ======================================================================
+def _load_task_class(spec: dict) -> type:
+    file_path = spec.get("file_path")
+    if file_path:
+        path = Path(file_path)
+        alias = f"_proc_{path.stem}_{abs(hash(str(path))) & 0xFFFFFFFF:x}"
+        ispec = importlib.util.spec_from_file_location(alias, str(path))
+        if ispec is None or ispec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        module = importlib.util.module_from_spec(ispec)
+        sys.modules[alias] = module
+        ispec.loader.exec_module(module)
+        return getattr(module, spec["class_name"])
+    module_name, cls_name = spec["class_path"].rsplit(".", 1)
+    return getattr(importlib.import_module(module_name), cls_name)
+
+
+def _drain_commands(conn, state: dict) -> str | None:
+    """非阻塞处理父进程命令；返回 'stop' 表示应退出。"""
+    while True:
+        try:
+            if not conn.poll(0):
+                return None
+            msg = conn.recv()
+        except (EOFError, OSError):
+            return "stop"
+        cmd = msg.get("cmd")
+        if cmd == "stop":
+            return "stop"
+        if cmd == "pause":
+            state["paused"] = True
+            conn.send({"type": "state", "paused": True})
+        elif cmd == "resume":
+            state["paused"] = False
+            conn.send({"type": "state", "paused": False})
+        elif cmd == "ping":
+            conn.send({"type": "pong", "ts": time.time()})
+
+
+def _sleep_responsive(conn, state: dict, seconds: float) -> bool:
+    """可被命令打断的休眠；返回 True 表示收到 stop。"""
+    deadline = time.time() + max(0.0, seconds)
+    next_hb = time.time() + 5.0
+    while time.time() < deadline:
+        if _drain_commands(conn, state) == "stop":
+            return True
+        if time.time() >= next_hb:
+            try:
+                conn.send({"type": "heartbeat", "paused": state["paused"], "ts": time.time()})
+            except (BrokenPipeError, OSError):
+                return True
+            next_hb = time.time() + 5.0
+        time.sleep(0.05)
+    return False
+
+
+def _watch_parent(expected_ppid: int) -> None:
+    """父进程死亡后自退，避免遗留孤儿 worker。
+
+    不能用 PR_SET_PDEATHSIG：它绑定的是创建子进程的线程，
+    监督线程退出（正常 stop）时也会 SIGKILL 子进程，破坏优雅停机。
+    """
+    while True:
+        if os.getppid() != expected_ppid:
+            os._exit(1)
+        time.sleep(0.5)
+
+
+def _child_main(conn, spec: dict, idle_default: float, log_level: int) -> None:
+    threading.Thread(
+        target=_watch_parent, args=(os.getppid(),),
+        name="parent-watchdog", daemon=True,
+    ).start()
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s %(levelname)-7s [pid:%(process)d] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    try:
+        cls = _load_task_class(spec)
+        svc = cls(**spec.get("kwargs", {}))
+    except Exception as exc:
+        try:
+            conn.send({"type": "fatal", "error": f"{type(exc).__name__}: {exc}"})
+        except Exception:
+            pass
+        return
+
+    state = {"paused": False}
+    try:
+        conn.send({"type": "ready", "pid": os.getpid(), "name": getattr(svc, "name", "")})
+    except Exception:
+        return
+
+    consecutive_errors = 0
+    while True:
+        if _drain_commands(conn, state) == "stop":
+            break
+        if not state["paused"]:
+            try:
+                svc.execute_once()
+                consecutive_errors = 0
+                conn.send({
+                    "type": "result", "inc_runs": 1,
+                    "result": getattr(svc, "last_result", None),
+                    "ts": time.time(),
+                })
+            except Exception as exc:
+                consecutive_errors += 1
+                conn.send({
+                    "type": "error", "inc_errors": 1,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "ts": time.time(),
+                })
+                backoff = min(30.0, 2 ** min(consecutive_errors, 5))
+                if _sleep_responsive(conn, state, backoff):
+                    break
+                continue
+
+        try:
+            idle = float(svc.idle_seconds())
+        except Exception:
+            idle = idle_default
+        idle = max(0.05, min(idle, 60.0))
+        if _sleep_responsive(conn, state, idle):
+            break
+
+    try:
+        conn.send({"type": "stopped", "pid": os.getpid()})
+    except Exception:
+        pass
+
+
+# ======================================================================
+# 父进程侧
+# ======================================================================
+class ProcessService:
+    """以子进程方式运行一个 ThreadService 子类。"""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        class_path: str | None = None,
+        file_path: str | None = None,
+        class_name: str | None = None,
+        kwargs: dict[str, Any] | None = None,
+        idle_seconds: float = 1.0,
+        stop_timeout: float = 10.0,
+        max_restarts: int = 5,
+        start_timeout: float = 5.0,
+        heartbeat_timeout: float | None = None,
+        log_level: int = logging.INFO,
+    ) -> None:
+        if not name:
+            raise ValueError("ProcessService requires a non-empty name")
+        if not class_path and not (file_path and class_name):
+            raise ValueError("provide class_path, or file_path + class_name")
+        self.name = name
+        self._class_path = class_path
+        self._file_path = file_path
+        self._class_name = class_name
+        self._kwargs = dict(kwargs or {})
+        self._idle_default = max(0.05, float(idle_seconds))
+        self._stop_timeout = float(stop_timeout)
+        self._max_restarts = max(0, int(max_restarts))
+        self._start_timeout = float(start_timeout)
+        self._heartbeat_timeout = float(
+            heartbeat_timeout if heartbeat_timeout is not None
+            else max(30.0, self._idle_default * 3)
+        )
+        self._log_level = int(log_level)
+
+        self._lock = threading.RLock()
+        self._stop_evt = threading.Event()
+        self._ready_evt = threading.Event()
+        self._supervisor: threading.Thread | None = None
+        self._proc = None
+        self._conn = None
+        self._paused = False
+
+        self._runs = 0
+        self._errors = 0
+        self._restarts = 0
+        self._last_result: Any = None
+        self._last_error: str | None = None
+        self._last_heartbeat = 0.0
+        self._started_at = 0.0
+        self._exitcode: int | None = None
+
+    # ------------------------------------------------------------ 构造快捷方式
+    @classmethod
+    def from_descriptor(
+        cls,
+        descriptor: ServiceDescriptor,
+        *,
+        extra_deps: dict[str, Any] | None = None,
+        name: str | None = None,
+        **options,
+    ) -> "ProcessService":
+        kwargs = build_service_kwargs(descriptor.cls, extra_deps=extra_deps)
+        class_path = f"{descriptor.module_path}.{descriptor.cls.__name__}"
+        return cls(
+            name=name or descriptor.name,
+            class_path=class_path,
+            kwargs=kwargs,
+            **options,
+        )
+
+    @classmethod
+    def from_record(cls, record: Any, **options) -> "ProcessService":
+        """从 HotTaskRegistry 的版本记录创建（文件方式，支持热加载别名）。"""
+        return cls(
+            name=options.pop("name", None) or record.name,
+            file_path=record.file,
+            class_name=record.class_name,
+            kwargs=options.pop("kwargs", {}),
+            **options,
+        )
+
+    # ------------------------------------------------------------ 生命周期
+    def start(self) -> bool:
+        with self._lock:
+            if self._supervisor is not None and self._supervisor.is_alive() and self.alive:
+                logger.warning("%s already running", self.name)
+                return False
+            self._stop_evt.clear()
+            self._ready_evt.clear()
+            self._restarts = 0
+            self._last_error = None
+            self._supervisor = threading.Thread(
+                target=self._supervise,
+                name=f"procsvc-{self.name}",
+                daemon=True,
+            )
+            self._supervisor.start()
+
+        if not self._ready_evt.wait(self._start_timeout):
+            logger.error("%s child failed to become ready in %.1fs", self.name, self._start_timeout)
+            self.stop()
+            return False
+        logger.info("%s started (pid=%s, mode=process)", self.name, self.pid)
+        return True
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        with self._lock:
+            conn, proc, supervisor = self._conn, self._proc, self._supervisor
+        if conn is not None:
+            try:
+                conn.send({"cmd": "stop"})
+            except Exception:
+                pass
+        if proc is not None:
+            proc.join(self._stop_timeout)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(2.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(1.0)
+        if supervisor is not None and supervisor is not threading.current_thread():
+            supervisor.join(2.0)
+        with self._lock:
+            self._proc = None
+            self._conn = None
+        logger.info(
+            "%s stopped (runs=%d errors=%d restarts=%d)",
+            self.name, self._runs, self._errors, self._restarts,
+        )
+
+    def pause(self) -> bool:
+        return self._send({"cmd": "pause"}, paused=True)
+
+    def resume(self) -> bool:
+        return self._send({"cmd": "resume"}, paused=False)
+
+    def _send(self, payload: dict, *, paused: bool | None = None) -> bool:
+        with self._lock:
+            conn = self._conn
+        if conn is None:
+            return False
+        try:
+            conn.send(payload)
+            if paused is not None:
+                self._paused = paused
+            return True
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ 状态
+    @property
+    def alive(self) -> bool:
+        proc = self._proc
+        return bool(proc is not None and proc.is_alive())
+
+    @property
+    def pid(self) -> int | None:
+        proc = self._proc
+        return proc.pid if proc is not None else None
+
+    def snapshot(self) -> dict:
+        return {
+            "name": self.name,
+            "alive": self.alive,
+            "paused": self._paused,
+            "runs": self._runs,
+            "errors": self._errors,
+            "last_result": self._last_result,
+            "last_error": self._last_error,
+            "mode": "process",
+            "pid": self.pid,
+            "restarts": self._restarts,
+            "exitcode": self._exitcode,
+            "started_at": self._started_at,
+            "last_heartbeat": self._last_heartbeat,
+        }
+
+    # ------------------------------------------------------------ 监督循环
+    def _spec(self) -> dict:
+        return {
+            "class_path": self._class_path,
+            "file_path": self._file_path,
+            "class_name": self._class_name,
+            "kwargs": self._kwargs,
+        }
+
+    def _spawn_once(self):
+        parent_conn, child_conn = _CTX.Pipe(duplex=True)
+        proc = _CTX.Process(
+            target=_child_main,
+            args=(child_conn, self._spec(), self._idle_default, self._log_level),
+            name=f"task-{self.name}",
+            daemon=True,
+        )
+        proc.start()
+        child_conn.close()
+        return proc, parent_conn
+
+    def _supervise(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                proc, conn = self._spawn_once()
+            except Exception as exc:
+                self._last_error = f"spawn failed: {type(exc).__name__}: {exc}"
+                logger.exception("%s spawn failed", self.name)
+                return
+
+            with self._lock:
+                self._proc = proc
+                self._conn = conn
+                self._ready_evt.clear()
+                self._exitcode = None
+
+            ready = False
+            last_hb = time.time()
+            while not self._stop_evt.is_set():
+                try:
+                    if conn.poll(0.2):
+                        msg = conn.recv()
+                        last_hb = time.time()
+                        if msg.get("type") == "ready":
+                            ready = True
+                            self._started_at = time.time()
+                            self._ready_evt.set()
+                        self._apply(msg)
+                    elif not proc.is_alive():
+                        break
+                    elif time.time() - last_hb > self._heartbeat_timeout:
+                        self._last_error = (
+                            f"heartbeat timeout after {self._heartbeat_timeout:.0f}s"
+                        )
+                        proc.terminate()
+                        proc.join(2.0)
+                        break
+                except (EOFError, OSError):
+                    break
+
+            with self._lock:
+                self._exitcode = proc.exitcode
+                self._proc = None
+                self._conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+            if self._stop_evt.is_set():
+                break
+            if not ready and self._last_error is None:
+                self._last_error = f"child exited before ready (code={proc.exitcode})"
+            elif ready:
+                self._last_error = f"child exited unexpectedly (code={proc.exitcode})"
+
+            if self._restarts >= self._max_restarts:
+                self._last_error = f"restart limit reached: {self._last_error}"
+                logger.error("%s %s", self.name, self._last_error)
+                return
+
+            self._restarts += 1
+            delay = min(30.0, float(2 ** self._restarts))
+            logger.warning(
+                "%s child exited (code=%s), restart %d/%d in %.0fs",
+                self.name, proc.exitcode, self._restarts, self._max_restarts, delay,
+            )
+            self._stop_evt.wait(delay)
+
+    def _apply(self, msg: dict) -> None:
+        mtype = msg.get("type")
+        if mtype == "result":
+            self._runs += int(msg.get("inc_runs", 1))
+            self._last_result = msg.get("result")
+            self._last_heartbeat = time.time()
+        elif mtype == "error":
+            self._errors += int(msg.get("inc_errors", 1))
+            self._last_error = msg.get("error")
+            self._last_heartbeat = time.time()
+        elif mtype == "heartbeat":
+            self._paused = bool(msg.get("paused", self._paused))
+            self._last_heartbeat = time.time()
+        elif mtype == "state":
+            self._paused = bool(msg.get("paused", self._paused))
+        elif mtype == "fatal":
+            self._last_error = msg.get("error")
+        # ready 不清空 last_error：保留最近一次崩溃/异常原因，便于排障

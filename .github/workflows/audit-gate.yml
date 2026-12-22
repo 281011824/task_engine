@@ -1,0 +1,68 @@
+name: audit-gate
+
+# P0 阶段：报告型门禁，不阻塞合并（两个 job 都带 continue-on-error）。
+# 需要阻塞时：删除 continue-on-error，并把共享 runner 的 quick job 降级为仅报告。
+# 性能数值只在 self-hosted [perf] runner 上有效；共享 runner 的绝对数不参与抖动判定。
+# 仓库根目录 = task_engine 包目录；PYTHONPATH=.. 指向其父目录，使 import task_engine 生效。
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gate-quick:
+    name: SLO gate (quick, report-only)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install runtime deps
+        run: python -m pip install --upgrade pip redis
+      - name: Run quick gate
+        env:
+          PYTHONPATH: ..
+        run: |
+          set -o pipefail
+          python tests/audit/run_gate.py --profile quick \
+            --out "$RUNNER_TEMP/audit-gate-quick.json" 2>&1 \
+            | tee "$RUNNER_TEMP/audit-gate-quick.log"
+      - name: Publish summary
+        if: always()
+        run: cat "$RUNNER_TEMP/audit-gate-quick.log" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit-gate-quick
+          path: ${{ runner.temp }}/audit-gate-quick.*
+
+  gate-perf:
+    name: SLO gate (full + jitter, self-hosted)
+    runs-on: [self-hosted, perf]
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preflight
+        run: python3 -c "import redis; print('redis ok')"
+      # 需要真实 Redis 指标时：在仓库 Secrets 配置 AUDIT_REDIS_URL 并加 --with-redis
+      - name: Run full gate (strict thresholds + jitter, 3 rounds)
+        env:
+          PYTHONPATH: ..
+        run: |
+          set -o pipefail
+          python3 tests/audit/run_gate.py --profile full \
+            --strict --strict-jitter --repeat 3 \
+            --out /tmp/task_engine_audit_gate.json 2>&1 \
+            | tee /tmp/task_engine_audit_gate.log
+      - name: Publish summary
+        if: always()
+        run: cat /tmp/task_engine_audit_gate.log >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit-gate-full
+          path: |
+            /tmp/task_engine_audit_gate.json
+            /tmp/task_engine_audit_gate.log

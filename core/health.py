@@ -1,0 +1,260 @@
+"""轻量健康检查 HTTP 端点（纯 stdlib，无外部依赖）。
+
+暴露 4 个端点：
+- GET /health   → 依赖连通性
+- GET /status   → 各服务 alive / runs / errors
+- GET /ready    → 所有服务 alive + NNG + Redis 连通
+- GET /metrics  → Prometheus exposition 格式指标（零依赖手写）
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from task_engine.core.base import ThreadService
+
+logger = logging.getLogger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """判断监听地址是否为回环地址（空串/wildcard 都视为非回环）。"""
+    h = (host or "").strip().lower()
+    return h in ("localhost", "::1", "127.0.0.1") or h.startswith("127.")
+
+
+class HealthServer:
+    """轻量健康检查 HTTP 端点（纯 stdlib，无外部依赖）。
+
+    暴露 4 个端点：
+    - GET /health   → 依赖连通性
+    - GET /status   → 各服务 alive / runs / errors / last_result
+    - GET /ready    → 进程 + 所有服务 + NNG + Redis
+    - GET /metrics  → Prometheus exposition 格式（零外部依赖）
+    """
+
+    def __init__(
+        self,
+        services: list[ThreadService],
+        host: str = "127.0.0.1",
+        port: int = 0,
+        deps_probe: dict[str, bool] | None = None,
+        nng_ctrl: ThreadService | None = None,
+        redis_client: object | None = None,
+        auth_token: str = "",
+    ) -> None:
+        self._services = services          # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
+        self._host = host
+        self._port = port
+        self._deps = deps_probe or {}
+        self._nng_ctrl = nng_ctrl
+        self._redis_client = redis_client
+        self._auth_token = auth_token      # 🔒 只读鉴权 token（空串 = 开发态）
+        self._bind_is_loopback = _is_loopback_host(host)
+        self._actual_port = 0
+        self._thread: threading.Thread | None = None
+
+        # 🔒 非回环 + 空 token：/health /ready 保持公开，但敏感端点 /status /metrics 关闭
+        if not auth_token and not self._bind_is_loopback:
+            logger.warning(
+                "HealthServer 监听 %r 非回环且未设置 auth_token：/status 与 /metrics 将返回 401",
+                host,
+            )
+
+        # 用闭包绑定 self 到 Handler，避免类属性 _server 在多实例时互相覆盖
+        server_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # noqa: A002
+                logger.debug("health: " + fmt % args)
+
+            def _send_json(self, status: int, payload: dict) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_text(self, status: int, body: str,
+                           content_type: str = "text/plain; charset=utf-8") -> None:
+                raw = body.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _auth_ok(self) -> bool:
+                """🔒 敏感端点鉴权：有 token 时校验；无 token 时仅允许回环访问。"""
+                token = server_ref._auth_token
+                if token:
+                    auth = self.headers.get("Authorization", "")
+                    if auth.startswith("Bearer ") and auth[7:] == token:
+                        return True
+                    return self.headers.get("X-Auth-Token", "") == token
+                return server_ref._bind_is_loopback
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                if path == "/health":
+                    self._send_json(200, {"status": "ok", "dependencies": server_ref.deps()})
+                elif path in ("/status", "/metrics") and not self._auth_ok():
+                    self._send_json(401, {
+                        "error": "unauthorized",
+                        "hint": "set auth_token when binding non-loopback",
+                    })
+                elif path == "/status":
+                    st = server_ref.status()
+                    self._send_json(200, {"services": st, "count": len(st)})
+                elif path == "/ready":
+                    ready, checks = server_ref._ready_checks()
+                    self._send_json(
+                        200 if ready else 503,
+                        {"ready": ready, "checks": checks},
+                    )
+                elif path == "/metrics":
+                    self._send_text(200, server_ref._metrics(),
+                                    "text/plain; version=0.0.4; charset=utf-8")
+                elif path == "/":
+                    self._send_json(200, {"endpoints": ["/health", "/status", "/ready", "/metrics"]})
+                else:
+                    self._send_json(404, {"error": "not found"})
+
+        try:
+            self._httpd = ThreadingHTTPServer((host, port), _Handler)
+        except OSError as exc:
+            logger.warning("HealthServer bind %s:%s failed: %s", host, port, exc)
+            self._httpd = None
+            return
+        self._actual_port = self._httpd.server_address[1]
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------ 指标生成
+
+    @staticmethod
+    def _escape_label(value: str) -> str:
+        """Prometheus label value escape（仅限 \n 和 \\）。"""
+        return value.replace("\\", "\\\\").replace("\n", "\\n")
+
+    def _metrics(self) -> str:
+        """生成 Prometheus exposition 格式字符串。
+
+        零外部依赖：手写格式，不 import prometheus_client。
+        """
+        lines: list[str] = []
+
+        # AF-01 fix: 快照避免 APIServer append/remove 并发 RuntimeError
+        services = list(self._services)
+
+        # --- task_run_total ---
+        lines.append("# HELP task_run_total Total run count per service")
+        lines.append("# TYPE task_run_total counter")
+        for svc in services:
+            snap = svc.snapshot()
+            name = self._escape_label(svc.name)
+            lines.append(f'task_run_total{{name="{name}"}} {snap["runs"]}')
+
+        # --- task_paused_gauge ---
+        lines.append("# HELP task_paused_gauge Paused state (0=running, 1=paused)")
+        lines.append("# TYPE task_paused_gauge gauge")
+        for svc in services:
+            snap = svc.snapshot()
+            name = self._escape_label(svc.name)
+            lines.append(f'task_paused_gauge{{name="{name}"}} {1 if snap["paused"] else 0}')
+
+        # --- task_errors_total ---
+        lines.append("# HELP task_errors_total Total error count per service")
+        lines.append("# TYPE task_errors_total counter")
+        for svc in services:
+            snap = svc.snapshot()
+            name = self._escape_label(svc.name)
+            lines.append(f'task_errors_total{{name="{name}"}} {snap["errors"]}')
+
+        # --- nng_control_connected ---
+        lines.append("# HELP nng_control_connected NNG control plane alive (1=alive, 0=down)")
+        lines.append("# TYPE nng_control_connected gauge")
+        nng_val = 0
+        if self._nng_ctrl is not None:
+            try:
+                nng_val = 1 if self._nng_ctrl.alive else 0
+            except Exception:
+                nng_val = 0
+        lines.append(f"nng_control_connected {nng_val}")
+
+        return "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------ Ready 检查
+
+    def _ready_checks(self) -> tuple[bool, dict[str, bool]]:
+        """综合就绪性检查：进程 + 服务 + NNG + Redis。"""
+        checks: dict[str, bool] = {}
+
+        # 进程存活
+        checks["process"] = True  # self 存在即进程存活
+
+        # ≥ 1 Service alive
+        # AF-01 fix: 快照避免并发 RuntimeError
+        services_snap = list(self._services)
+        checks["services"] = any(svc.alive for svc in services_snap) if services_snap else False
+
+        # NNG alive（如果注入了 nng_ctrl）
+        if self._nng_ctrl is not None:
+            try:
+                checks["nng"] = bool(self._nng_ctrl.alive)
+            except Exception:
+                checks["nng"] = False
+        else:
+            checks["nng"] = True  # 未启用 → 跳过（不影响 ready）
+
+        # Redis ping（如果注入了 redis_client）
+        if self._redis_client is not None:
+            try:
+                checks["redis"] = bool(self._redis_client.ping())
+            except Exception:
+                checks["redis"] = False
+        else:
+            checks["redis"] = True  # 未启用 → 跳过
+
+        all_ok = all(checks.values())
+        return all_ok, checks
+
+    # ------------------------------------------------------------------ 通用接口
+
+    @property
+    def address(self) -> str:
+        return f"{self._host}:{self._actual_port}"
+
+    def status(self) -> dict[str, dict]:
+        # AF-01 fix: 快照避免 APIServer append/remove 并发 RuntimeError
+        services = list(self._services)
+        return {
+            svc.name: {
+                "alive": svc.alive,
+                **svc.snapshot(),
+            }
+            for svc in services
+        }
+
+    def deps(self) -> dict[str, bool]:
+        return dict(self._deps)
+
+    def start(self) -> None:
+        if self._httpd is None:
+            return
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            name="health-httpd", daemon=True,
+        )
+        self._thread.start()
+        logger.info("HealthServer on http://%s/health", self.address)
+
+    def stop(self) -> None:
+        # shutdown() 只能在 serve_forever 已启动时调用，否则会永久等待
+        if self._httpd is None:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            self._httpd.shutdown()
+        self._httpd.server_close()
+        self._httpd = None

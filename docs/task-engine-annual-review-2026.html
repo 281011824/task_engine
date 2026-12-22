@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>task_engine 2026 年度架构与功能考核报告</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#121a2e; --panel-2:#0f1626; --line:#243150;
+    --txt:#e7ecf7; --dim:#93a0bd; --faint:#64708c;
+    --accent:#5b8cff; --accent-2:#38d9c6;
+    --red:#ff6b6b; --orange:#ffa94d; --yellow:#ffd43b; --green:#4ade80; --purple:#a78bfa;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:
+      radial-gradient(1200px 600px at 12% -8%, rgba(91,140,255,.16), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(56,217,198,.10), transparent 55%),
+      var(--bg);
+    color:var(--txt);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",Roboto,Helvetica,Arial,sans-serif;
+    line-height:1.65; font-size:15px;
+  }
+  .wrap{max-width:1180px;margin:0 auto;padding:40px 22px 90px}
+  a{color:#9db6ff;text-decoration:none;border-bottom:1px dashed rgba(157,182,255,.35)}
+  a:hover{color:#c9d7ff}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:.9em}
+
+  /* header */
+  header.hero{
+    border:1px solid var(--line);border-radius:22px;padding:36px 34px;
+    background:linear-gradient(150deg, rgba(91,140,255,.14), rgba(56,217,198,.06) 45%, rgba(18,26,46,.2));
+    position:relative;overflow:hidden;
+  }
+  header.hero::after{content:"";position:absolute;right:-60px;top:-60px;width:240px;height:240px;border-radius:50%;
+    background:radial-gradient(circle,rgba(91,140,255,.28),transparent 70%);filter:blur(8px)}
+  .kicker{font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent-2);font-weight:700}
+  h1{font-size:34px;line-height:1.25;margin:10px 0 8px;font-weight:800;letter-spacing:.2px}
+  h1 .thin{color:var(--dim);font-weight:500}
+  .sub{color:var(--dim);max-width:820px;margin:0}
+  .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+  .meta span{font-size:12.5px;color:var(--dim);border:1px solid var(--line);background:rgba(15,22,38,.7);
+    padding:6px 12px;border-radius:999px}
+  .meta b{color:var(--txt);font-weight:600}
+
+  /* score */
+  .grid{display:grid;gap:18px}
+  .scorecard{display:grid;grid-template-columns:300px 1fr;gap:26px;margin-top:26px;
+    border:1px solid var(--line);border-radius:20px;background:var(--panel);padding:26px}
+  .ring{width:200px;height:200px;border-radius:50%;margin:6px auto 0;
+    background:conic-gradient(var(--accent-2) 0 76%, #1d2740 76% 100%);
+    display:grid;place-items:center;position:relative}
+  .ring::before{content:"";position:absolute;inset:14px;border-radius:50%;background:var(--panel-2)}
+  .ring .val{position:relative;text-align:center}
+  .ring .val b{font-size:46px;font-weight:800;letter-spacing:-1px}
+  .ring .val small{display:block;color:var(--dim);font-size:12.5px;letter-spacing:.12em}
+  .grade{display:inline-block;margin-top:10px;padding:4px 14px;border-radius:999px;
+    font-size:13px;font-weight:700;color:#07131a;background:linear-gradient(90deg,var(--accent-2),#7ee8d8)}
+  .verdict h2{margin:0 0 10px;font-size:19px}
+  .verdict ul{margin:0;padding-left:18px;color:var(--dim)}
+  .verdict li{margin:7px 0}
+  .verdict li b{color:var(--txt)}
+
+  /* sections */
+  section{margin-top:44px}
+  .sec-head{display:flex;align-items:baseline;gap:12px;margin-bottom:16px}
+  .sec-head .no{font-size:12px;color:var(--accent);font-weight:800;letter-spacing:.18em;border:1px solid var(--line);
+    padding:3px 9px;border-radius:8px;background:rgba(91,140,255,.08)}
+  h2.title{font-size:23px;margin:0;font-weight:800}
+  .sec-head p{margin:0;color:var(--faint);font-size:13px}
+
+  /* score bars */
+  .bars{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  .bar-row{display:grid;grid-template-columns:220px 1fr 64px;gap:16px;align-items:center;
+    padding:13px 20px;border-top:1px solid var(--line)}
+  .bar-row:first-child{border-top:0}
+  .bar-row .name{font-weight:600;font-size:14px}
+  .bar-row .name em{display:block;color:var(--faint);font-style:normal;font-size:12px;font-weight:400}
+  .track{height:9px;background:#1a2337;border-radius:99px;overflow:hidden}
+  .fill{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent-2))}
+  .score-num{text-align:right;font-variant-numeric:tabular-nums;font-weight:700}
+  .score-num small{color:var(--faint);font-weight:400}
+
+  /* architecture */
+  .arch{border:1px solid var(--line);border-radius:18px;background:linear-gradient(180deg,var(--panel),var(--panel-2));padding:24px}
+  .layer{display:grid;grid-template-columns:140px 1fr;gap:16px;align-items:stretch;margin:12px 0}
+  .layer .tag{display:flex;align-items:center;justify-content:center;border-radius:12px;font-size:12.5px;
+    font-weight:700;letter-spacing:.06em;border:1px solid var(--line);color:var(--dim);background:rgba(15,22,38,.7);text-align:center;padding:8px}
+  .boxes{display:flex;flex-wrap:wrap;gap:10px}
+  .box{border:1px solid var(--line);border-radius:11px;padding:10px 14px;background:#151f36;min-width:150px;flex:1 1 150px}
+  .box b{display:block;font-size:13.5px}
+  .box span{font-size:11.5px;color:var(--faint)}
+  .flow{text-align:center;color:var(--faint);font-size:12px;margin:4px 0}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:14px;font-size:12px;color:var(--dim)}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:1px}
+
+  /* tables */
+  .tbl{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--panel)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:11px 14px;border-top:1px solid var(--line);vertical-align:top}
+  thead th{background:rgba(91,140,255,.07);color:var(--dim);font-size:12px;letter-spacing:.05em;text-transform:uppercase;border-top:0}
+  tbody tr:hover{background:rgba(91,140,255,.05)}
+  td code{color:#b8c6e8;background:rgba(91,140,255,.1);padding:1px 6px;border-radius:6px}
+  .num{text-align:right;font-variant-numeric:tabular-nums}
+
+  /* findings */
+  .finding{border:1px solid var(--line);border-left-width:4px;border-radius:12px;background:var(--panel);
+    padding:16px 18px;margin:12px 0}
+  .finding.high{border-left-color:var(--red)}
+  .finding.med{border-left-color:var(--orange)}
+  .finding.low{border-left-color:var(--yellow)}
+  .f-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+  .f-id{font-family:ui-monospace,monospace;font-size:12px;color:var(--faint)}
+  .f-title{font-weight:700;font-size:15px}
+  .pill{font-size:11px;font-weight:700;letter-spacing:.05em;padding:2px 9px;border-radius:999px}
+  .pill.high{background:rgba(255,107,107,.16);color:#ff9b9b}
+  .pill.med{background:rgba(255,169,77,.16);color:#ffc078}
+  .pill.low{background:rgba(255,212,59,.14);color:#ffe066}
+  .f-body{display:grid;grid-template-columns:1fr 1fr;gap:8px 22px;color:var(--dim);font-size:13px;margin-top:6px}
+  .f-body div b{color:var(--txt);font-weight:600}
+  .f-ev{margin-top:8px;font-size:12.5px;color:var(--faint);border-top:1px dashed var(--line);padding-top:8px}
+  .f-ev code{color:#9db6ff}
+
+  /* evidence */
+  pre{background:#080d18;border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow:auto;
+    font-size:12.5px;line-height:1.6;color:#c8d4ee}
+  .ok{color:var(--green)} .bad{color:var(--red)}
+
+  /* roadmap */
+  .lanes{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .lane{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:18px}
+  .lane h3{margin:0 0 4px;font-size:15px}
+  .lane .cap{font-size:12px;color:var(--faint);margin-bottom:12px}
+  .lane ul{margin:0;padding-left:16px;color:var(--dim);font-size:13px}
+  .lane li{margin:7px 0}
+  .lane.p0{border-top:3px solid var(--red)}
+  .lane.p1{border-top:3px solid var(--orange)}
+  .lane.p2{border-top:3px solid var(--accent-2)}
+
+  .callout{border:1px solid var(--line);border-radius:14px;background:rgba(56,217,198,.06);padding:16px 18px;color:var(--dim);font-size:13.5px}
+  footer{margin-top:54px;color:var(--faint);font-size:12px;border-top:1px solid var(--line);padding-top:18px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+
+  @media (max-width:860px){
+    .scorecard{grid-template-columns:1fr}
+    .bar-row{grid-template-columns:1fr 60px}
+    .bar-row .track{grid-column:1 / -1;order:3}
+    .f-body{grid-template-columns:1fr}
+    .lanes{grid-template-columns:1fr}
+    .layer{grid-template-columns:1fr}
+    h1{font-size:26px}
+  }
+  @media print{
+    body{background:#fff;color:#111}
+    .wrap{max-width:none;padding:0}
+    header.hero,.scorecard,.bars,.arch,.tbl,.finding,.lane,.callout{background:#fff;border-color:#ccc}
+    .ring::before{background:#fff}
+    .box,.lane,.lane .cap{background:#fff}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <div class="kicker">Annual Engineering Review · 2026</div>
+  <h1>task_engine <span class="thin">/ 后台任务引擎 · 年度架构与功能考核</span></h1>
+  <p class="sub">对 <code>/opt/stock_pro/task_engine</code> 进行功能、架构、并发、容错、安全、可观测性、可测试性与工程化的全方位考核。结论基于静态审查 + 实际运行测试 + 针对性探针验证，区分“已观察”“已推断”“未验证”。</p>
+  <div class="meta">
+    <span>考核日期 <b>2026-12-13</b></span>
+    <span>代码规模 <b>≈ 1.2 万行（不含 specs/依赖）</b></span>
+    <span>Python <b>3.12.3</b></span>
+    <span>核心依赖 <b>stdlib 零外部依赖</b></span>
+    <span>可选依赖 <b>pynng 0.9 / redis 5.2</b></span>
+    <span>集成入口 <b>stock_services/runner_new.py</b></span>
+  </div>
+</header>
+
+<!-- ============ 执行摘要 ============ -->
+<section>
+  <div class="sec-head"><span class="no">01</span><h2 class="title">执行摘要</h2><p>总体评级与一句话结论</p></div>
+  <div class="scorecard">
+    <div>
+      <div class="ring"><div class="val"><b>76</b><small>/ 100</small></div></div>
+      <div style="text-align:center"><span class="grade">B · 良好（达标，需整改）</span></div>
+    </div>
+    <div class="verdict">
+      <h2>一个“骨架清晰、可观测性好、但控制面安全与集成接线存在硬伤”的通用引擎</h2>
+      <ul>
+        <li><b>架构分层是最大优点。</b><code>core</code>（线程基类/发现注入/健康/API/传输）与 <code>tasks</code>（业务任务）干净解耦，核心层零外部依赖，可整目录复制复用；<code>transport.dispatch</code> 把 HTTP / NNG / Redis 三种入口收敛为唯一执行路径，扩展成本低。</li>
+        <li><b>控制面安全是最大风险。</b>一次性执行通道可按类路径实例化<b>任意</b> <code>ThreadService</code> 子类并传入任意 <code>kwargs</code>，没有类白名单与参数校验；而 <code>auth_token</code> 默认为空串（鉴权关闭），且只保护写接口、不保护读接口。已实测通过 <code>dispatch</code> 让 <code>FileIOTask</code> 在任意目录落地文件。</li>
+        <li><b>集成接线存在功能性回归。</b><code>bridge</code> 无条件覆盖 <code>_schedule</code>，<code>runner_new</code> 的 <code>_get_schedule</code> 与 <code>Settings</code> 字段名不匹配（<code>basket</code> vs <code>basket_schedule</code>），导致 basket/subscription 由“全天运行”退化为“仅 limit 交易时段运行”，间隔也被改成 5s。</li>
+        <li><b>并发与容错有可复现缺陷。</b><code>stop()</code> 超时后再 <code>start()</code> 会产生两个线程并发执行 <code>run_once</code>（实测峰值并发 = 2）；Redis 消费遇到“合法 JSON 但非对象”的毒消息会无限重投；<code>APIServer.stop()</code> 的无超时 <code>shutdown(wait=True)</code> 可能挂死优雅退出。</li>
+        <li><b>测试底座真实但已漂移。</b>pytest 20 项、TaskManager 9 组、两组 verify 脚本均通过；但 <code>test_consumers_and_tasks.py</code> 因断言未随 AF-09 更新而中断，文档中的“84/84 全绿”当前不可复现。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 评分卡 ============ -->
+<section>
+  <div class="sec-head"><span class="no">02</span><h2 class="title">九维评分卡</h2><p>加权总分 76 / 100</p></div>
+  <div class="bars">
+    <div class="bar-row"><div class="name">架构分层与边界 <em>权重 15%</em></div><div class="track"><div class="fill" style="width:85%"></div></div><div class="score-num">8.5<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">功能完整度 <em>权重 15%</em></div><div class="track"><div class="fill" style="width:85%"></div></div><div class="score-num">8.5<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">并发与线程安全 <em>权重 15%</em></div><div class="track"><div class="fill" style="width:65%"></div></div><div class="score-num">6.5<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">错误恢复与容错 <em>权重 15%</em></div><div class="track"><div class="fill" style="width:75%"></div></div><div class="score-num">7.5<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">安全性 <em>权重 10%</em></div><div class="track"><div class="fill" style="width:55%"></div></div><div class="score-num">5.5<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">可观测性 <em>权重 10%</em></div><div class="track"><div class="fill" style="width:85%"></div></div><div class="score-num">8.5<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">可测试性 <em>权重 10%</em></div><div class="track"><div class="fill" style="width:80%"></div></div><div class="score-num">8.0<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">文档与工程化 <em>权重 5%</em></div><div class="track"><div class="fill" style="width:70%"></div></div><div class="score-num">7.0<small>/10</small></div></div>
+    <div class="bar-row"><div class="name">可维护性与演进 <em>权重 5%</em></div><div class="track"><div class="fill" style="width:75%"></div></div><div class="score-num">7.5<small>/10</small></div></div>
+  </div>
+  <div class="callout" style="margin-top:14px">
+    <b>评分口径：</b>以“生产核心基础设施”为基准，而非教学示例。安全维度因“任意类执行 + 默认免鉴权 + 读接口泄露”压到 5.5；并发维度因“可复现的双线程并发”压到 6.5。若仅作为单机、内网、受信调用方的任务框架使用，综合可上修至约 82 分。
+  </div>
+</section>
+
+<!-- ============ 架构全景 ============ -->
+<section>
+  <div class="sec-head"><span class="no">03</span><h2 class="title">架构全景</h2><p>分层、入口与数据流</p></div>
+  <div class="arch">
+    <div class="layer">
+      <div class="tag">外部入口</div>
+      <div class="boxes">
+        <div class="box"><b>HTTP Health</b><span>/health /status /ready /metrics</span></div>
+        <div class="box"><b>HTTP API</b><span>/api/v1/* 读写 · 可选 token</span></div>
+        <div class="box"><b>NNG 控制面</b><span>REP 同步命令 + PUB 状态广播</span></div>
+        <div class="box"><b>消息消费</b><span>NNG PULL/SUB · Redis Stream</span></div>
+      </div>
+    </div>
+    <div class="flow">▼ 收敛</div>
+    <div class="layer">
+      <div class="tag">core/</div>
+      <div class="boxes">
+        <div class="box"><b>base.py</b><span>ThreadService 线程生命周期</span></div>
+        <div class="box"><b>registry.py</b><span>discover + 反射注入</span></div>
+        <div class="box"><b>transport.py</b><span>RunRequest/RunResult/dispatch</span></div>
+        <div class="box"><b>task_manager.py</b><span>6 态状态机 + 清理 + 通知</span></div>
+        <div class="box"><b>api_server.py</b><span>REST 管理 + 一次性执行</span></div>
+        <div class="box"><b>health.py</b><span>健康/就绪/Prometheus</span></div>
+      </div>
+    </div>
+    <div class="flow">▼ 发现 · 实例化 · 调度</div>
+    <div class="layer">
+      <div class="tag">tasks/</div>
+      <div class="boxes">
+        <div class="box"><b>示例任务</b><span>counter · weather · file_watcher</span></div>
+        <div class="box"><b>复杂任务</b><span>network · file_io · image · long_running · timed</span></div>
+        <div class="box"><b>通道任务</b><span>nng_control · nng_consumer · redis_consumer</span></div>
+      </div>
+    </div>
+    <div class="flow">▼ 桥接（可选）</div>
+    <div class="layer">
+      <div class="tag">adapter/</div>
+      <div class="boxes">
+        <div class="box"><b>StockServiceBase</b><span>TaskSchedule → idle_seconds</span></div>
+        <div class="box"><b>construct_stock_service</b><span>五依赖反射注入 + 能力补丁</span></div>
+        <div class="box"><b>discover_stock_services</b><span>duck-typing 双基类发现</span></div>
+      </div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--green)"></i>核心层零外部依赖，可整目录复用</span>
+      <span><i class="dot" style="background:var(--accent-2)"></i>三类入口共用 dispatch() 唯一执行路径</span>
+      <span><i class="dot" style="background:var(--orange)"></i>adapter 为过渡层，反射与 Mock 兜底带来风险</span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 模块清单 ============ -->
+<section>
+  <div class="sec-head"><span class="no">04</span><h2 class="title">模块清单与职责</h2><p>按文件行数排序（不含 specs / 缓存）</p></div>
+  <div class="tbl">
+    <table>
+      <thead><tr><th>模块</th><th>行数</th><th>核心职责</th><th>考核要点</th></tr></thead>
+      <tbody>
+        <tr><td><code>core/task_manager.py</code></td><td class="num">485</td><td>一次性任务 6 态状态机、指标、两级超限清理、NNG 通知</td><td>迁移表清晰；读取共享 services 无锁</td></tr>
+        <tr><td><code>core/api_server.py</code></td><td class="num">624</td><td>REST 管理 + 一次性执行 + 可选 token 鉴权</td><td>能力最全，也是安全面最大</td></tr>
+        <tr><td><code>core/health.py</code></td><td class="num">224</td><td>/health /status /ready /metrics（Prometheus）</td><td>观测完整；deepcopy 有成本</td></tr>
+        <tr><td><code>core/base.py</code></td><td class="num">223</td><td>守护线程循环、暂停/恢复、指数退避、快照</td><td>核心稳定；重启竞态</td></tr>
+        <tr><td><code>core/transport.py</code></td><td class="num">127</td><td>统一请求/结果对象与 dispatch 执行入口</td><td>无白名单/无参数校验</td></tr>
+        <tr><td><code>core/registry.py</code></td><td class="num">117</td><td>包扫描发现 + 构造器签名反射注入</td><td>实现简洁，边界清晰</td></tr>
+        <tr><td><code>adapter/bridge.py</code></td><td class="num">570</td><td>stock_services 调度语义桥接 + 动态能力补丁</td><td>覆盖 _schedule、Mock 静默兜底</td></tr>
+        <tr><td><code>tasks/nng_control.py</code></td><td class="num">275</td><td>REP 控制 + PUB 广播 + heartbeat/鉴权</td><td>坏包不回包；PUB 多线程发送</td></tr>
+        <tr><td><code>tasks/redis_consumer.py</code></td><td class="num">207</td><td>Redis Stream 消费 → dispatch → 结果回写 + ACK</td><td>毒消息重投；异常未 ack</td></tr>
+        <tr><td><code>tasks/nng_consumer.py</code></td><td class="num">187</td><td>NNG PULL/SUB 消费 → dispatch → 结果 PUB</td><td>结构清晰；非对象 payload 异常逃逸</td></tr>
+        <tr><td><code>tests/*</code></td><td class="num">≈ 1.4k</td><td>pytest / 脚本化 / consumer mock / 示例</td><td>覆盖面好，但存在过期断言</td></tr>
+        <tr><td><code>docs/*.html</code></td><td class="num">≈ 2.1k</td><td>架构文档 + 两版审计报告</td><td>文档丰富，存在与代码漂移</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 关键发现 ============ -->
+<section>
+  <div class="sec-head"><span class="no">05</span><h2 class="title">关键发现</h2><p>共 4 High · 5 Medium · 8 Low/Info</p></div>
+
+  <h3 style="color:#ff9b9b;font-size:15px;margin:6px 0 2px">High — 需在投产前处理</h3>
+
+  <div class="finding high">
+    <div class="f-head"><span class="f-id">H-1</span><span class="f-title">一次性执行通道可实例化任意 ThreadService 子类并传入任意 kwargs，默认免鉴权</span><span class="pill high">HIGH</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>core/transport.py</code> <code>load_task_class/dispatch</code>；<code>core/api_server.py</code> <code>_handle_create_service/_handle_run_once</code>；<code>auth_token</code> 默认 <code>""</code></div>
+      <div><b>触发</b>：可访问 API / NNG PULL / Redis Stream 的任意调用方</div>
+      <div><b>影响</b>：任意目录写文件、SSRF、CPU DoS；鉴权为空时完全开放</div>
+      <div><b>建议</b>：建立类白名单 + kwargs schema 校验；生产强制非空 token 且拒绝空 token 启动</div>
+    </div>
+    <div class="f-ev">证据：实际探针 <code>dispatch(RunRequest(class_path="task_engine.tasks.file_io_task.FileIOTask", kwargs={"log_dir":"/tmp/.../pwned_dir"}))</code> → <span class="ok">status=done，目标目录被创建并写入 events.jsonl</span>。<code>_load_task_class</code> 仅校验 <code>issubclass(ThreadService)</code>，不限制具体类；<code>APIServer.__init__</code> 的 <code>auth_token: str = ""</code> 表示关闭鉴权。</div>
+  </div>
+
+  <div class="finding high">
+    <div class="f-head"><span class="f-id">H-2</span><span class="f-title">读接口未鉴权，直接暴露 last_result 与任务结果</span><span class="pill high">HIGH</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>core/api_server.py</code> <code>do_GET</code>（/services、/services/{name}、/run/{id}、/tasks）</div>
+      <div><b>触发</b>：任意能访问端口的客户端</div>
+      <div><b>影响</b>：业务数据/文件路径/base64 等敏感结果外泄，绕过写接口的 token</div>
+      <div><b>建议</b>：对读接口统一鉴权，或至少对 last_result 字段按服务做脱敏/白名单</div>
+    </div>
+    <div class="f-ev">证据：鉴权判断只出现在 <code>do_POST</code> 与 <code>do_DELETE</code> 的 <code>path.startswith("/api/v1/")</code> 分支；<code>do_GET</code> 全路径无 <code>_is_authenticated()</code> 调用。<code>GET /api/v1/services</code> 直接返回 <code>snap["last_result"]</code>。</div>
+  </div>
+
+  <div class="finding high">
+    <div class="f-head"><span class="f-id">H-3</span><span class="f-title">桥接层覆盖服务自身的 _schedule，集成后调度计划被改写</span><span class="pill high">HIGH</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>adapter/bridge.py</code> <code>_patch_with_task_engine_features</code> / <code>_bridged_idle_seconds</code>；<code>stock_services/runner_new.py</code> <code>_get_schedule</code></div>
+      <div><b>触发</b>：以 <code>runner_new.py</code> 组装启动时</div>
+      <div><b>影响</b>：basket/subscription 由设想的全天运行变为仅在 limit 交易窗口运行；配置间隔失效</div>
+      <div><b>建议</b>：<code>_get_schedule</code> 改为读取 <code>f"{name}_schedule"</code>；bridge 不得覆盖服务已设置的 <code>_schedule</code>，或仅在为空时补默认</div>
+    </div>
+    <div class="f-ev">证据：<code>Settings</code> 只有 <code>basket_schedule/limit_schedule/...</code>，实测 <code>hasattr(Settings(),"basket")==False</code>；<code>construct_stock_service</code> 在 <code>schedule=None</code> 时用最小 <code>_Sched(interval=5,idle=60)</code>，随后 <code>_patch...</code> 无条件 <code>instance._schedule = schedule</code> 覆盖服务构造器里的真实计划；<code>_bridged_idle_seconds</code> 只按 <code>calendar.is_trading_time</code>（limit 日历）判定。</div>
+  </div>
+
+  <div class="finding high">
+    <div class="f-head"><span class="f-id">H-4</span><span class="f-title">反射构造用 _AttrAccessMock 静默兜底缺失依赖，掩盖配置错误</span><span class="pill high">HIGH</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>adapter/bridge.py</code> <code>construct_stock_service</code> 必需参数分支</div>
+      <div><b>触发</b>：db/snapshots/outputs/settings 等未注入或参数名不匹配</div>
+      <div><b>影响</b>：服务“启动成功、run_once 无异常”，但实际不执行任何业务，形成静默失败</div>
+      <div><b>建议</b>：必需依赖缺失应显式抛错并中止启动；Mock 仅限测试路径显式开启</div>
+    </div>
+    <div class="f-ev">证据：构造循环对 <code>param.default is empty</code> 且不在依赖池的参数统一塞 <code>_AttrAccessMock()</code>（其方法调用返回 None）；服务随后正常进入调度循环。</div>
+  </div>
+
+  <h3 style="color:#ffc078;font-size:15px;margin:22px 0 2px">Medium — 影响稳定性/可运维性</h3>
+
+  <div class="finding med">
+    <div class="f-head"><span class="f-id">M-1</span><span class="f-title">消费端毒消息无限重投：“合法 JSON 非对象”与构造期非 TypeError 异常</span><span class="pill med">MED</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>tasks/redis_consumer.py</code> <code>run_once</code>；<code>core/transport.py</code> <code>dispatch</code></div>
+      <div><b>触发</b>：消息体为 JSON 数组/标量；或任务 <code>__init__</code> 抛非 TypeError</div>
+      <div><b>影响</b>：异常逃出 run_once、不 XACK，60s 后被 autoclaim 再次认领，形成永久重试</div>
+      <div><b>建议</b>：<code>from_dict</code> 校验入参为 dict；dispatch 捕获构造期全部异常；不可处理消息走死信并 ACK</div>
+    </div>
+    <div class="f-ev">证据：<code>RunRequest.from_dict(["not","a","dict"])</code> 实测抛 <code>AttributeError</code>；<code>dispatch</code> 仅捕获 <code>TypeError</code>；解析异常捕获范围只包 <code>json.loads</code>。</div>
+  </div>
+
+  <div class="finding med">
+    <div class="f-head"><span class="f-id">M-2</span><span class="f-title">APIServer.stop() 使用无超时 shutdown(wait=True)，可能挂死优雅退出</span><span class="pill med">MED</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>core/api_server.py</code> <code>stop()</code></div>
+      <div><b>触发</b>：存在阻塞型一次性任务（如消费者 run_once、长任务）时关闭进程</div>
+      <div><b>影响</b>：停机无限等待，systemd 只能强杀，任务结果丢失</div>
+      <div><b>建议</b>：<code>shutdown(wait=False, cancel_futures=True)</code> + 有界等待，未完成任务标记为 error</div>
+    </div>
+    <div class="f-ev">代码注释已承认“ThreadPoolExecutor.shutdown() 没有 timeout 参数”，但仍选择 <code>wait=True</code>；阻塞任务会直接占住退出流程。</div>
+  </div>
+
+  <div class="finding med">
+    <div class="f-head"><span class="f-id">M-3</span><span class="f-title">共享 services 列表存在无锁迭代（TaskManager 与 APIServer GET）</span><span class="pill med">MED</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>core/task_manager.py</code> <code>_find_service/list_services</code>；<code>core/api_server.py</code> GET /services 循环</div>
+      <div><b>触发</b>：动态注册/删除服务与查询并发</div>
+      <div><b>影响</b>：<code>RuntimeError: list changed size during iteration</code>，控制面偶发 500</div>
+      <div><b>建议</b>：统一由 APIServer 的 <code>_list_lock</code> 保护，或改传只读快照</div>
+    </div>
+    <div class="f-ev">HealthServer 已做 <code>list(self._services)</code> 快照（AF-01），但 TaskManager 与 APIServer 的 GET 列表循环未同步修复。</div>
+  </div>
+
+  <div class="finding med">
+    <div class="f-head"><span class="f-id">M-4</span><span class="f-title">一次性执行线程池无队列上限，可被大量请求堆爆内存</span><span class="pill med">MED</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>core/api_server.py</code> <code>ThreadPoolExecutor(max_workers=8)</code> + <code>submit</code></div>
+      <div><b>触发</b>：短时间大量 POST /api/v1/run</div>
+      <div><b>影响</b>：无限排队 Future，内存增长；结果缓存有上限但执行队列没有</div>
+      <div><b>建议</b>：有界队列 + 拒绝策略（429/503），或限制单客户端并发</div>
+    </div>
+  </div>
+
+  <div class="finding med">
+    <div class="f-head"><span class="f-id">M-5</span><span class="f-title">stop() 超时后再 start() 会产生双线程并发执行 run_once</span><span class="pill med">MED</span></div>
+    <div class="f-body">
+      <div><b>位置</b>：<code>core/base.py</code> <code>stop()</code>（超时仍 <code>_thread=None</code>）与 <code>start()</code>（<code>_stop_event.clear()</code>）</div>
+      <div><b>触发</b>：run_once 阻塞超过 stop_timeout，随后对同一实例再次 start</div>
+      <div><b>影响</b>：两个线程同时跑同一实例，计数器/业务状态竞态；alive 与实际不符</div>
+      <div><b>建议</b>：超时后标记“不可重启”或保留线程引用禁止 start；用 generation 令牌隔离旧循环</div>
+    </div>
+    <div class="f-ev">实测：阻塞任务 <code>stop_timeout=0.2</code> → stop 返回后 <code>alive=False</code> 但旧线程仍在；再 <code>start()</code> 后线程数=2，<span class="bad">peak_concurrent_run_once=2</span>。</div>
+  </div>
+
+  <h3 style="color:#ffe066;font-size:15px;margin:22px 0 2px">Low / Info — 建议纳入迭代</h3>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-1</span><span class="f-title">NNG REP 收到坏 JSON 时不回包，发请求的 REQ 客户端挂起</span><span class="pill low">LOW</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>tasks/nng_control.py</code> <code>run_once</code> JSON 解析失败分支</div><div><b>影响</b>：该客户端 REQ 无法再次发送，需重连；服务端仍可服务其他客户端（已实测）</div></div>
+    <div class="f-ev">建议：坏包也回一条 <code>{"status":"error","code":"BAD_REQUEST"}</code>，保持 REP 语义完整。</div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-2</span><span class="f-title">base.py 注释称异常退出后 is_alive() 仍为 True，与事实不符</span><span class="pill low">INFO</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>core/base.py</code> <code>_loop</code> 外层 BaseException 注释</div><div><b>影响</b>：误导运维对“静默退出”的判断；实际线程结束后 alive=False</div></div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-3</span><span class="f-title">snapshot() 的 deepcopy 只防赋值不防原地 mutate，且每次 /metrics 抓取都复制大对象</span><span class="pill low">LOW</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>core/base.py</code> <code>snapshot</code>；<code>core/health.py</code> <code>_metrics</code></div><div><b>影响</b>：大 last_result（如 base64）在高频抓取下产生额外 CPU/GC 开销；in-place 修改仍有竞态窗口</div></div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-4</span><span class="f-title">NNG PUB 被多线程并发 send（TaskManager 来自 API/控制线程）</span><span class="pill low">LOW</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>core/task_manager.py</code> <code>_publish</code>；<code>tasks/nng_control.py</code> <code>pub_socket</code></div><div><b>影响</b>：pynng socket 未承诺线程安全，可能偶发发送错误（被吞并计入 fail 指标）</div></div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-5</span><span class="f-title">test_consumers_and_tasks.py 断言过期导致套件中断，文档“84/84”不可复现</span><span class="pill low">LOW</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>tests/test_consumers_and_tasks.py</code> B5 <code>xautoclaim.assert_called_once()</code></div><div><b>影响</b>：AF-09 后 run_once 也会 autoclaim，实际调用 2 次 → 断言失败；C–H 段未执行</div></div>
+    <div class="f-ev">实测输出：<code>Expected 'xautoclaim' to have been called once. Called 2 times.</code> 建议改为 <code>assert_any_call</code> 或按次数断言。</div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-6</span><span class="f-title">verify_p2_fixes.py 正则把 30_000 解析成 30，输出“30ms”误导</span><span class="pill low">INFO</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>verify_p2_fixes.py</code> <code>re.search(r'min_idle_time\s*=\s*(\d+)')</code></div><div><b>影响</b>：报告打印 30ms，实际 30000ms（30s）；验证结论正确但展示错误</div></div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-7</span><span class="f-title">README 引用不存在的测试文件，文档与仓库漂移</span><span class="pill low">LOW</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>README.md</code> 提及 <code>tests/test_engine_smoke.py</code>、<code>tests/smoke_test_results.json</code>（均不存在；Makefile 存在）</div><div><b>影响</b>：新接手者按文档执行失败</div></div>
+  </div>
+
+  <div class="finding low">
+    <div class="f-head"><span class="f-id">L-8</span><span class="f-title">TaskManager 存储的 result 从不通过查询接口暴露；指标语义混用</span><span class="pill low">INFO</span></div>
+    <div class="f-body"><div><b>位置</b>：<code>core/task_manager.py</code> <code>_entry_to_dict</code> 仅返回 <code>has_result</code>；终态桶为累计值、非终态为 gauge</div><div><b>影响</b>：一次性结果无法从 TaskManager 读取；清理终态后口径不再自洽</div></div>
+  </div>
+</section>
+
+<!-- ============ 测试证据 ============ -->
+<section>
+  <div class="sec-head"><span class="no">06</span><h2 class="title">验证与实测证据</h2><p>本次考核实际执行，非引用历史结论</p></div>
+  <pre><span class="ok">$ PYTHONPATH=. python3 -m pytest task_engine/tests/test_pytest_core.py -q</span>
+20 passed in 1.19s
+
+<span class="ok">$ PYTHONPATH=. python3 task_engine/tests/test_task_manager.py</span>
+✅ TaskManager 9 组状态机测试全 PASS（10 线程并发耗时 7ms）
+
+<span class="ok">$ PYTHONPATH=. python3 task_engine/verify_fixes.py</span>
+RESULT: 13 PASS, 0 FAIL
+
+<span class="ok">$ PYTHONPATH=. python3 task_engine/verify_p2_fixes.py</span>
+RESULTS: 4/4 PASS, 0 FAIL   （注：其中一条打印“30ms”，实际为 30s，见 L-6）
+
+<span class="bad">$ PYTHONPATH=. python3 task_engine/tests/test_consumers_and_tasks.py</span>
+A/B 段 12/12 通过后中断：
+AssertionError: Expected 'xautoclaim' to have been called once. Called 2 times.
+→ 后续 C–H（FileIO/LongRunning/Image/Network/Weather/Timed）本轮未执行
+
+<span class="ok">探针 1 — dispatch 任意类 + 任意 kwargs</span>
+dispatch(FileIOTask, kwargs={"log_dir": "/tmp/.../pwned_dir"}) → status=done
+目录被创建，写入 events.jsonl / .events.lock
+
+<span class="bad">探针 2 — 非对象 JSON</span>
+RunRequest.from_dict(["not","a","dict"]) → AttributeError（run_once 内未捕获）
+
+<span class="bad">探针 3 — stop 超时后重启</span>
+stop_timeout=0.2 → stop 后 alive=False 但旧线程仍在
+再 start() → svc-hang 线程数=2，peak_concurrent_run_once=2
+
+<span class="ok">探针 4 — NNG REP 坏包后继续服务</span>
+坏包不回包：该 REQ 客户端挂起；服务端可正常接收并回复第二个客户端</pre>
+  <div class="callout" style="margin-top:14px">
+    <b>验证边界：</b>本轮未在真实 MySQL/Redis/NNG 全链路上启动 <code>runner_new.py</code> 做长稳压测，也未验证 SIGTERM 端到端时序；相关结论以静态分析与 mock 测试为据，需在完整依赖环境补做（建议纳入 P1）。
+  </div>
+</section>
+
+<!-- ============ 风险矩阵 ============ -->
+<section>
+  <div class="sec-head"><span class="no">07</span><h2 class="title">风险分布</h2><p>按“影响 × 可触发性”归类</p></div>
+  <div class="tbl">
+    <table>
+      <thead><tr><th>影响 \ 可触发性</th><th>高（无需特权即可触发）</th><th>中（需内部调用/特定条件）</th><th>低（需异常时序）</th></tr></thead>
+      <tbody>
+        <tr><td><b>高</b></td><td>H-1 任意类执行<br>H-2 读接口泄露</td><td>H-3 调度计划被改写<br>H-4 静默 Mock 兜底</td><td>—</td></tr>
+        <tr><td><b>中</b></td><td>M-4 线程池无界队列</td><td>M-2 停机挂死<br>M-3 无锁迭代</td><td>M-1 毒消息重投<br>M-5 双线程并发</td></tr>
+        <tr><td><b>低</b></td><td>L-3 指标复制开销</td><td>L-1 坏包不回包<br>L-4 PUB 并发发送</td><td>L-2/L-5/L-6/L-7/L-8 文档与测试漂移</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 整改路线 ============ -->
+<section>
+  <div class="sec-head"><span class="no">08</span><h2 class="title">整改路线图</h2><p>按投产阻断性排序</p></div>
+  <div class="lanes">
+    <div class="lane p0">
+      <h3>P0 · 投产阻断</h3>
+      <div class="cap">安全与集成正确性，必须先做</div>
+      <ul>
+        <li>H-1：类白名单 + kwargs 校验；空 token 拒绝启动（或强制仅 127.0.0.1）</li>
+        <li>H-2：读接口统一鉴权 / last_result 脱敏</li>
+        <li>H-3：修正 <code>_get_schedule</code> 字段名；bridge 不覆盖已有 <code>_schedule</code></li>
+        <li>H-4：必需依赖缺失显式失败，删除生产路径 Mock 兜底</li>
+      </ul>
+    </div>
+    <div class="lane p1">
+      <h3>P1 · 稳定性</h3>
+      <div class="cap">并发与退出路径收敛</div>
+      <ul>
+        <li>M-1：入参类型校验 + 全异常捕获 + 死信 ACK</li>
+        <li>M-2：有界 <code>shutdown</code> + 未完成任务标记 error</li>
+        <li>M-3：共享列表统一锁保护</li>
+        <li>M-5：禁止超时后重启或引入 generation 令牌</li>
+        <li>补 runner_new 真实依赖端到端 + SIGTERM 长稳</li>
+      </ul>
+    </div>
+    <div class="lane p2">
+      <h3>P2 · 工程质量</h3>
+      <div class="cap">测试与文档回归</div>
+      <ul>
+        <li>修复 L-5 过期断言，恢复套件全绿</li>
+        <li>修复 L-6 解析、L-7 文档漂移</li>
+        <li>L-3：改为按需/限大小快照，避免 /metrics 复制大对象</li>
+        <li>L-4：PUB 发送串行化</li>
+        <li>统一指标语义，暴露 TaskManager 指标</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 结论 ============ -->
+<section>
+  <div class="sec-head"><span class="no">09</span><h2 class="title">年度结论</h2></div>
+  <div class="callout">
+    <p style="margin-top:0"><b>task_engine 的设计目标是“最小可运行、零外部依赖、可整目录复制”，这一点完成得相当出色：</b>线程生命周期、自动发现注入、统一 dispatch、健康/Prometheus 观测、6 态任务状态机与两级内存清理，构成了一个边界清晰、可读性强的引擎内核。作为“内部任务框架/后台线程管理器”，它已经具备生产可用性。</p>
+    <p><b>但它目前不满足“面向不可信调用方的控制面”这一标准。</b>“按类路径实例化任意 ThreadService + 任意 kwargs + 默认免鉴权 + 读接口不鉴权”组合在一起，等于把任意文件写、SSRF 与资源耗尽能力直接暴露给任何能访问端口的人；而 bridge/runner_new 的调度接线错误会让核心业务在非预期时段停跑。这两类问题都属于“能跑、跑得也挺稳，但跑错了/被利用了才知道”的问题，必须在投产前处理。</p>
+    <p style="margin-bottom:0"><b>综合评级 B（76/100）：架构良好、功能完整、观测到位；安全与集成正确性需整改。</b>完成 P0 后预计可到 84–86 分，P1 完成并补齐真实链路长稳后可到 88–90 分。</p>
+  </div>
+</section>
+
+<footer>
+  <span>报告生成：2026-12-13 · 基于 commit <code>7436348</code> 工作区</span>
+  <span>方法：静态审查 + 4 组实际测试 + 4 项针对性探针 · 只读，未改动源码</span>
+</footer>
+
+</div>
+</body>
+</html>

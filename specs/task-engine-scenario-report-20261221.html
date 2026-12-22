@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>task_engine 场景冒烟测试报告 — 2026-12-21</title>
+<style>
+  :root {
+    --bg: #f5f6f3;
+    --surface: #ffffff;
+    --ink: #17211d;
+    --muted: #66736c;
+    --line: #dfe5df;
+    --green: #1f6f4a;
+    --green-soft: #e6f2ea;
+    --amber: #9a6a12;
+    --amber-soft: #fbf1dc;
+    --red: #a23b32;
+    --red-soft: #f8e8e5;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", sans-serif;
+    line-height: 1.68; -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 28px; }
+  .hero {
+    background:
+      radial-gradient(circle at 85% 10%, rgba(255,255,255,.12), transparent 32%),
+      linear-gradient(145deg, #173f32 0%, #103126 60%, #0b241d 100%);
+    color: #fff; padding: 60px 0 48px;
+  }
+  .eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: .18em; text-transform: uppercase; color: #a9d8c1; margin-bottom: 16px; }
+  h1 { font-size: clamp(28px, 4.5vw, 42px); line-height: 1.18; margin: 0 0 14px; letter-spacing: -.02em; }
+  .subtitle { max-width: 760px; color: #c9ddd4; font-size: 15.5px; margin: 0 0 26px; }
+  .status { display: inline-flex; align-items: center; gap: 8px; background: #d9f2e4; color: #103d2c; border-radius: 999px; padding: 7px 14px; font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: .08em; margin-bottom: 20px; }
+  .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #1f8a5b; }
+  .meta { display: flex; flex-wrap: wrap; gap: 9px 22px; font-family: var(--mono); font-size: 12px; color: #a9c7ba; }
+  .meta span::before { content: "·"; margin-right: 8px; color: #6fa78f; }
+  main { padding: 34px 0 64px; }
+  section { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 26px 28px; margin-bottom: 18px; }
+  h2 { font-size: 20px; margin: 0 0 6px; letter-spacing: -.01em; }
+  h3 { font-size: 15px; margin: 24px 0 8px; }
+  .note { color: var(--muted); font-size: 13px; margin: 0 0 18px; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 16px; }
+  .card { background: #fbfcfa; border: 1px solid var(--line); border-radius: 11px; padding: 15px; }
+  .card .num { font-family: var(--mono); font-size: 25px; font-weight: 700; line-height: 1.2; }
+  .card .label { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .card.pass .num { color: var(--green); }
+  .card.warn .num { color: var(--amber); }
+  .card.fail .num { color: var(--red); }
+  .bar-row { display: grid; grid-template-columns: 130px 1fr 90px; gap: 12px; align-items: center; margin: 9px 0; font-size: 13px; }
+  .bar-track { height: 9px; background: #edf1ed; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2b8a63, #1f6f4a); }
+  .bar-val { font-family: var(--mono); font-size: 12px; color: var(--muted); text-align: right; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-size: 10.5px; letter-spacing: .09em; text-transform: uppercase; font-weight: 700; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  .tag { display: inline-block; border-radius: 999px; padding: 2px 9px; font-family: var(--mono); font-size: 10.5px; font-weight: 700; white-space: nowrap; }
+  .tag.pass { background: var(--green-soft); color: var(--green); }
+  .tag.warn { background: var(--amber-soft); color: var(--amber); }
+  .tag.fail { background: var(--red-soft); color: var(--red); }
+  .callout { border-left: 3px solid var(--green); background: #f2f8f4; padding: 14px 16px; border-radius: 0 10px 10px 0; font-size: 13.5px; }
+  .callout.warn { border-left-color: #c58a1c; background: #fdf7e8; }
+  .callout p { margin: 0 0 6px; }
+  .callout p:last-child { margin: 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .timeline { display: flex; gap: 6px; align-items: stretch; margin: 12px 0 6px; }
+  .step { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 9px; padding: 10px; background: #fbfcfa; }
+  .step.urgent { border-color: #c58a1c; background: #fdf7e8; }
+  .step .name { font-family: var(--mono); font-size: 12px; font-weight: 700; overflow-wrap: anywhere; }
+  .step .time { color: var(--muted); font-size: 11px; margin-top: 3px; }
+  ul.clean { margin: 8px 0 0; padding-left: 20px; }
+  ul.clean li { margin: 6px 0; }
+  code { font-family: var(--mono); font-size: 12.3px; background: #eef2ee; border-radius: 5px; padding: 2px 6px; }
+  pre { background: #101b16; color: #d8e9df; padding: 15px 18px; border-radius: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12.3px; line-height: 1.55; margin: 10px 0 0; }
+  .footer { text-align: center; color: var(--muted); font-size: 12px; padding: 6px 0 38px; }
+  @media (max-width: 820px) {
+    .cards { grid-template-columns: repeat(2, 1fr); }
+    .two { grid-template-columns: 1fr; }
+    .timeline { flex-direction: column; }
+    .wrap { padding: 0 16px; }
+    section { padding: 22px 18px; }
+    .bar-row { grid-template-columns: 100px 1fr 76px; }
+  }
+  @media print {
+    body { background: #fff; }
+    .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    section { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow">Scenario Smoke Report / task_engine</div>
+    <div class="status">PASS · 4 / 4 场景</div>
+    <h1>task_engine 场景冒烟测试报告</h1>
+    <p class="subtitle">
+      模拟紧急任务插队、任务异常重试与死信恢复、I/O 密集任务闪现、CPU 密集任务频闪四类场景，
+      使用临时 SQLite 队列与独立端口运行，验证调度、优先级、重试、恢复和资源争用表现。
+    </p>
+    <div class="meta">
+      <span>2026-12-21 CST</span>
+      <span>Python 3.10.12</span>
+      <span>32 vCPU / 31 GB</span>
+      <span>临时端口 10675 / 10676</span>
+      <span>主引擎 8765 保持运行</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section>
+    <h2>执行摘要</h2>
+    <p class="note">四个场景全部通过；CPU 场景虽然任务全部完成，但观测到 API 健康检查延迟明显上升。</p>
+    <div class="cards">
+      <div class="card"><div class="num">4</div><div class="label">场景总数</div></div>
+      <div class="card pass"><div class="num">4</div><div class="label">通过</div></div>
+      <div class="card fail"><div class="num">0</div><div class="label">失败</div></div>
+      <div class="card warn"><div class="num">60ms</div><div class="label">CPU 频闪时 health p95</div></div>
+    </div>
+    <div class="two" style="margin-top:18px">
+      <div class="callout">
+        <p><strong>核心结论</strong></p>
+        <p>紧急任务可以越过等待队列；异常任务可以自动重试并进入死信；I/O 密集任务可以批量并发完成；CPU 密集任务能完成，但会争用 GIL。</p>
+      </div>
+      <div class="callout warn">
+        <p><strong>需要关注</strong></p>
+        <p>CPU 密集任务在线程池中运行时，health p95 从约 1.4ms 上升到 60ms；延迟敏感服务应使用 Worker/子进程隔离。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>场景结果总览</h2>
+    <table>
+      <thead>
+        <tr><th>场景</th><th>配置</th><th>关键结果</th><th>判定</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>紧急任务插队</td>
+          <td>job-concurrency=1；4 个低优先级 + 1 个 priority=100</td>
+          <td>执行顺序 low-0 → <strong>emergency</strong> → low-1 → low-2 → low-3；紧急任务 478ms 完成</td>
+          <td><span class="tag pass">PASS</span></td>
+        </tr>
+        <tr>
+          <td>异常任务重试与死信恢复</td>
+          <td>job-max-attempts=2；一次瞬时失败 + 一次永久失败</td>
+          <td>瞬时任务 attempts=2 后 done；永久任务 attempts=2 后 dead；retry 返回 200 并重新入队</td>
+          <td><span class="tag pass">PASS</span></td>
+        </tr>
+        <tr>
+          <td>I/O 密集任务闪现</td>
+          <td>job-concurrency=8；20 个 async_io 任务，每个 8 次请求</td>
+          <td>20/20 done；160 次异步请求全部成功；总耗时 0.26s，约 77.1 jobs/s</td>
+          <td><span class="tag pass">PASS</span></td>
+        </tr>
+        <tr>
+          <td>CPU 密集任务频闪</td>
+          <td>job-concurrency=4；12 个纯 Python 计算任务</td>
+          <td>12/12 done；总耗时 0.98s；health p50/p95 升至 17.62 / 60.03ms</td>
+          <td><span class="tag pass">PASS</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>场景一：紧急任务突然加入</h2>
+    <p class="note">先让低优先级任务占满唯一执行槽，再提交 priority=100 的紧急任务。</p>
+    <div class="timeline">
+      <div class="step"><div class="name">low-0</div><div class="time">先运行，占用 400ms</div></div>
+      <div class="step urgent"><div class="name">emergency</div><div class="time">priority=100，下一槽执行</div></div>
+      <div class="step"><div class="name">low-1</div><div class="time">等待</div></div>
+      <div class="step"><div class="name">low-2</div><div class="time">等待</div></div>
+      <div class="step"><div class="name">low-3</div><div class="time">等待</div></div>
+    </div>
+    <table style="margin-top:10px">
+      <thead><tr><th>观察项</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>实际执行顺序</td><td><code>low-0 → emergency → low-1 → low-2 → low-3</code></td></tr>
+        <tr><td>紧急任务完成延迟</td><td><strong>478.36ms</strong>（等待当前正在运行的 low-0 结束）</td></tr>
+        <tr><td>若严格 FIFO</td><td>紧急任务需排在 3 个低优先级任务之后，约 1.2s 以上</td></tr>
+        <tr><td>判定</td><td><span class="tag pass">PASS</span>：优先级插队生效，没有插到正在运行的任务之前</td></tr>
+      </tbody>
+    </table>
+    <div class="callout" style="margin-top:14px">
+      <p><strong>结论：</strong>优先级是“下一个执行槽”的抢占，不会中断已经开始的任务；这正是长时间任务场景下更安全的语义。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>场景二：任务出错、重试与死信恢复</h2>
+    <div class="two">
+      <div>
+        <h3>瞬时失败</h3>
+        <table>
+          <tbody>
+            <tr><td>任务</td><td><code>FlakyScenarioTask</code></td></tr>
+            <tr><td>第一次执行</td><td>抛出 RuntimeError</td></tr>
+            <tr><td>第二次执行</td><td>成功</td></tr>
+            <tr><td>最终状态</td><td><span class="tag pass">done</span></td></tr>
+            <tr><td>attempts</td><td><strong>2</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <h3>永久失败</h3>
+        <table>
+          <tbody>
+            <tr><td>任务</td><td><code>FailScenarioTask</code></td></tr>
+            <tr><td>最终状态</td><td><span class="tag fail">error / dead</span></td></tr>
+            <tr><td>attempts</td><td><strong>2</strong></td></tr>
+            <tr><td>错误类型</td><td><code>RuntimeError</code></td></tr>
+            <tr><td>死信数量</td><td>1</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <h3>死信重新入队</h3>
+    <table>
+      <thead><tr><th>操作</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /api/v1/jobs?status=dead</code></td><td>返回死信任务，包含错误类型和 attempts</td></tr>
+        <tr><td><code>POST /api/v1/jobs/&lt;id&gt;/retry</code></td><td>HTTP 200，返回 <code>status=pending</code>、<code>requeued=true</code></td></tr>
+        <tr><td>重试后状态</td><td>立即被调度，观测到 <code>in_progress</code></td></tr>
+        <tr><td>判定</td><td><span class="tag pass">PASS</span>：记录、死信、重新入队链路闭环</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>场景三：I/O 密集任务闪现</h2>
+    <p class="note">20 个 async_io 任务同时提交，每个任务并发 8 次 HTTP 请求，访问主引擎 /health。</p>
+    <div class="cards">
+      <div class="card pass"><div class="num">20/20</div><div class="label">任务完成</div></div>
+      <div class="card"><div class="num">160</div><div class="label">异步请求成功</div></div>
+      <div class="card"><div class="num">0.26s</div><div class="label">提交到全部完成</div></div>
+      <div class="card"><div class="num">77.1</div><div class="label">jobs/s</div></div>
+    </div>
+    <div class="bar-row" style="margin-top:18px"><span>提交阶段</span><div class="bar-track"><div class="bar-fill" style="width:29%"></div></div><span class="bar-val">0.076s</span></div>
+    <div class="bar-row"><span>执行阶段</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">0.26s</span></div>
+    <div class="callout" style="margin-top:14px">
+      <p><strong>结论：</strong>异步 I/O 任务适合批量闪现；请求由 asyncio 并发发出，任务层由 <code>--job-concurrency 8</code> 控制。20 个任务全部完成，没有出现 429 或错误。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>场景四：CPU 密集任务频闪</h2>
+    <p class="note">12 个纯 Python 计算任务同时出现，执行并发 4；期间持续探测 /health。</p>
+    <table>
+      <thead><tr><th>指标</th><th>结果</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>任务完成</td><td><strong>12/12</strong></td><td>全部 done，0 error</td></tr>
+        <tr><td>总耗时</td><td>0.98s</td><td>提交 0.30s + 执行</td></tr>
+        <tr><td>health p50</td><td>17.62ms</td><td>空闲基线约 0.86ms</td></tr>
+        <tr><td>health p95 / max</td><td><strong>60.03ms</strong></td><td>GIL 与线程调度争用</td></tr>
+        <tr><td>判定</td><td><span class="tag pass">PASS</span></td><td>任务正确性通过，但 API 延迟明显退化</td></tr>
+      </tbody>
+    </table>
+    <div class="callout warn" style="margin-top:14px">
+      <p><strong>结论：</strong>线程池可以接住 CPU 任务，但不能提供 CPU 并行。CPU 密集任务应使用 <code>--worker-process</code> 或 <code>--isolation</code>；同时避免与延迟敏感的 API 共用一个执行池。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>评估与建议</h2>
+    <ul class="clean">
+      <li><strong>紧急任务插队：满足。</strong>优先级在“下一个执行槽”生效；不会中断正在运行的任务，符合安全抢占语义。</li>
+      <li><strong>异常任务恢复：满足。</strong>瞬时失败自动重试成功；永久失败进入死信；支持查询和手动重新入队。</li>
+      <li><strong>I/O 密集闪现：满足。</strong>20 个异步任务、160 次请求全部成功；建议 I/O 场景保持 <code>--job-concurrency 8</code>，突增时再评估 16。</li>
+      <li><strong>CPU 密集频闪：功能满足，隔离不足。</strong>任务能完成，但 health p95 达 60ms；生产环境应使用 Worker/子进程，并单独限制 CPU 并发。</li>
+      <li><strong>建议：</strong>延迟敏感 API 与 CPU 任务分离；为 CPU 任务设置独立引擎实例或 Worker 池；I/O 任务保留在默认池。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>测试方法与说明</h2>
+    <pre>临时引擎：10675(health) / 10676(api)
+队列：/tmp/scenario_jobs.db（每个场景重建）
+紧急任务：--job-concurrency 1，4 个 sleep=0.4s 低优先级 + 1 个 priority=100
+异常任务：--job-max-attempts 2，瞬时失败一次后成功；永久失败进入死信
+I/O 闪现：--job-concurrency 8，20 个 async_io；每个 requests=8, concurrency=4
+CPU 频闪：--job-concurrency 4，12 个纯 Python 计算任务
+
+主引擎 8765 保持运行，I/O 任务访问其 /health；测试结束后临时任务、队列和日志已清理。</pre>
+    <p class="note" style="margin-top:12px">
+      本报告为单机本机回环场景冒烟，不代表生产 SLA；CPU 延迟数据受机器负载与 Python GIL 影响。
+      相关实现：<code>tasks/async_io.py</code>、SQLite 队列、优先级与死信恢复接口。
+    </p>
+  </section>
+
+</main>
+
+<div class="footer wrap">task_engine scenario smoke report · 2026-12-21</div>
+
+</body>
+</html>

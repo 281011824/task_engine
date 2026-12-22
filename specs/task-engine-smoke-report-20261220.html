@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>task_engine 冒烟测试报告 — 2026-12-20</title>
+<style>
+  :root {
+    --bg: #f6f7f4;
+    --surface: #ffffff;
+    --ink: #17211d;
+    --muted: #66736c;
+    --line: #dfe5df;
+    --green: #1f6f4a;
+    --green-soft: #e6f2ea;
+    --amber: #9a6a12;
+    --amber-soft: #fbf1dc;
+    --red: #a23b32;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", sans-serif;
+    line-height: 1.65; -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 28px; }
+  .hero {
+    background:
+      radial-gradient(circle at 85% 10%, rgba(255,255,255,.12), transparent 32%),
+      linear-gradient(145deg, #143f31 0%, #0f2f26 60%, #0b241e 100%);
+    color: #fff; padding: 64px 0 52px;
+  }
+  .eyebrow {
+    font-family: var(--mono); font-size: 12px; letter-spacing: .18em;
+    text-transform: uppercase; color: #a9d8c1; margin-bottom: 18px;
+  }
+  h1 { font-size: clamp(28px, 4.5vw, 44px); line-height: 1.18; margin: 0 0 14px; letter-spacing: -.02em; }
+  .subtitle { max-width: 720px; color: #c9ddd4; font-size: 16px; margin: 0 0 28px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 10px 22px; font-family: var(--mono); font-size: 12px; color: #a9c7ba; }
+  .meta span::before { content: "·"; margin-right: 8px; color: #6fa78f; }
+  .status {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: #d9f2e4; color: #103d2c; border-radius: 999px;
+    padding: 7px 14px; font-family: var(--mono); font-size: 12px;
+    font-weight: 700; letter-spacing: .08em; margin-bottom: 22px;
+  }
+  .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #1f8a5b; }
+  main { padding: 36px 0 64px; }
+  section {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 26px 28px; margin-bottom: 18px;
+  }
+  h2 { font-size: 20px; margin: 0 0 6px; letter-spacing: -.01em; }
+  .section-note { color: var(--muted); font-size: 13px; margin: 0 0 20px; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 18px; }
+  .card { border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: #fbfcfa; }
+  .card .num { font-family: var(--mono); font-size: 26px; font-weight: 700; line-height: 1.15; }
+  .card .label { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .card.pass .num { color: var(--green); }
+  .card.skip .num { color: var(--amber); }
+  .card.fail .num { color: var(--red); }
+  .gauge-row { display: grid; grid-template-columns: 168px 1fr; gap: 26px; align-items: center; margin-top: 22px; }
+  .gauge {
+    width: 156px; height: 156px; border-radius: 50%;
+    background: conic-gradient(var(--green) 0 93.46%, #e8ede8 93.46% 100%);
+    display: grid; place-items: center; position: relative;
+  }
+  .gauge::after {
+    content: ""; position: absolute; inset: 18px; border-radius: 50%; background: var(--surface);
+  }
+  .gauge-text { position: relative; z-index: 1; text-align: center; }
+  .gauge-text strong { display: block; font-family: var(--mono); font-size: 26px; line-height: 1.1; color: var(--green); }
+  .gauge-text span { font-size: 11px; color: var(--muted); }
+  .legend p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+  .legend strong { color: var(--ink); }
+  .bar { height: 8px; border-radius: 999px; background: #edf1ed; overflow: hidden; margin: 6px 0 14px; }
+  .bar > i { display: block; height: 100%; border-radius: inherit; background: var(--green); }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; font-weight: 700; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  .tag {
+    display: inline-block; border-radius: 999px; padding: 2px 9px;
+    font-family: var(--mono); font-size: 11px; font-weight: 700; white-space: nowrap;
+  }
+  .tag.pass { background: var(--green-soft); color: var(--green); }
+  .tag.skip { background: var(--amber-soft); color: var(--amber); }
+  .tag.info { background: #e9eef7; color: #38557f; }
+  .callout {
+    border-left: 3px solid var(--green); background: #f2f8f4;
+    padding: 14px 16px; border-radius: 0 10px 10px 0; font-size: 13.5px;
+  }
+  .callout.warn { border-left-color: #c58a1c; background: #fdf7e8; }
+  .callout p { margin: 0 0 6px; }
+  .callout p:last-child { margin-bottom: 0; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .kv { display: grid; grid-template-columns: 150px 1fr; gap: 8px 12px; font-size: 13.5px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+  code, pre { font-family: var(--mono); font-size: 12.5px; }
+  code { background: #eef2ee; border-radius: 5px; padding: 2px 6px; }
+  pre {
+    background: #101b16; color: #d8e9df; border-radius: 10px;
+    padding: 16px 18px; overflow-x: auto; line-height: 1.55; margin: 12px 0 0;
+  }
+  ul.clean { margin: 8px 0 0; padding-left: 20px; }
+  ul.clean li { margin: 6px 0; }
+  .footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 0 40px; }
+  @media (max-width: 800px) {
+    .cards { grid-template-columns: repeat(2, 1fr); }
+    .gauge-row, .two-col { grid-template-columns: 1fr; }
+    .wrap { padding: 0 18px; }
+    section { padding: 22px 18px; }
+    .kv { grid-template-columns: 120px 1fr; }
+  }
+  @media print {
+    body { background: #fff; }
+    .hero { background: #143f31 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    section { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow">Smoke Test Report / task_engine</div>
+    <div class="status">PASS</div>
+    <h1>task_engine 冒烟测试报告</h1>
+    <p class="subtitle">
+      基于仓库现有 pytest 用例执行完整冒烟测试，并补充运行中引擎的 health / ready / 服务发现 / 一次性任务检查。
+      本轮无失败用例；7 个 Redis 协调用例因测试环境未提供可用 Redis 自动跳过。
+    </p>
+    <div class="meta">
+      <span>2026-12-20 21:12 CST</span>
+      <span>Python 3.10.12</span>
+      <span>pytest 9.2.0</span>
+      <span>32 vCPU / 31 GB</span>
+      <span>主机 xr-Legion-Y9000P-IRX9</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section>
+    <h2>执行摘要</h2>
+    <p class="section-note">最终有效执行：引擎停止、8765/8766 端口空闲时运行完整测试套件。</p>
+    <div class="cards">
+      <div class="card"><div class="num">110</div><div class="label">收集用例</div></div>
+      <div class="card pass"><div class="num">103</div><div class="label">通过</div></div>
+      <div class="card fail"><div class="num">0</div><div class="label">失败</div></div>
+      <div class="card skip"><div class="num">7</div><div class="label">跳过</div></div>
+    </div>
+
+    <div class="gauge-row">
+      <div class="gauge" aria-label="总体通过率 93.64%">
+        <div class="gauge-text"><strong>93.6%</strong><span>总体通过率</span></div>
+      </div>
+      <div class="legend">
+        <p><strong>执行用例通过率 100%</strong>：103 个实际执行用例全部通过，0 失败。</p>
+        <div class="bar"><i style="width:100%"></i></div>
+        <p><strong>总体通过率 93.6%</strong>：7 个 Redis 用例被 skip，未计入实际执行。</p>
+        <div class="bar"><i style="width:93.64%"></i></div>
+        <p>总耗时 <strong>33.50s</strong>；最慢用例为依赖外部网络的 <code>test_network_task</code>（22.05s）。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>测试范围与分层结果</h2>
+    <p class="section-note">仓库现有测试文件全部纳入，不新增、不修改测试用例。</p>
+    <table>
+      <thead>
+        <tr>
+          <th>测试文件</th>
+          <th>覆盖重点</th>
+          <th class="num">用例</th>
+          <th class="num">通过</th>
+          <th class="num">跳过</th>
+          <th class="num">耗时</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>test_cli.py</code></td>
+          <td>CLI 路由、任务控制、引擎离线/在线行为、真实 HealthServer 回退</td>
+          <td class="num">44</td><td class="num">44</td><td class="num">0</td><td class="num">1.03s</td>
+        </tr>
+        <tr>
+          <td><code>test_pytest_core.py</code></td>
+          <td>TaskManager、服务委派、NNG/Redis Consumer、health/metrics、transport schema</td>
+          <td class="num">23</td><td class="num">23</td><td class="num">0</td><td class="num">1.09s</td>
+        </tr>
+        <tr>
+          <td><code>test_coordination.py</code></td>
+          <td>协调存储、Leader、Agent、故障切换、CAS/租约/事件</td>
+          <td class="num">26</td><td class="num">19</td><td class="num">7</td><td class="num">2.79s</td>
+        </tr>
+        <tr>
+          <td><code>test_task_manager.py</code></td>
+          <td>状态机、终态不可逆、指标一致性、并发安全</td>
+          <td class="num">9</td><td class="num">9</td><td class="num">0</td><td class="num">0.02s</td>
+        </tr>
+        <tr>
+          <td><code>test_consumers_and_tasks.py</code></td>
+          <td>内置任务集成：file_io、image、network、weather、long_running、timed</td>
+          <td class="num">8</td><td class="num">8</td><td class="num">0</td><td class="num">28.44s</td>
+        </tr>
+        <tr>
+          <td><strong>合计</strong></td>
+          <td>现有测试套件全量</td>
+          <td class="num"><strong>110</strong></td>
+          <td class="num"><strong>103</strong></td>
+          <td class="num"><strong>7</strong></td>
+          <td class="num"><strong>33.50s</strong></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col" style="margin-top:20px">
+      <div class="callout">
+        <p><strong>核心结论</strong></p>
+        <p>103 个实际执行用例全部通过，未发现任务调度、CLI/API、状态机、进程恢复相关回归。</p>
+      </div>
+      <div class="callout warn">
+        <p><strong>跳过原因</strong></p>
+        <p>7 项均为 <code>test_coordination.py</code> 的 Redis 后端用例，fixture 判定“redis not available”后 skip；内存协调用例已通过。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>运行中引擎冒烟检查</h2>
+    <p class="section-note">测试套件完成后重新启动 8765/8766 引擎，执行最小运行时检查。</p>
+    <table>
+      <thead>
+        <tr><th>检查项</th><th>请求 / 操作</th><th>结果</th><th>判定</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>健康检查</td><td><code>GET /health</code></td><td><code>{"status":"ok"}</code></td><td><span class="tag pass">PASS</span></td></tr>
+        <tr><td>就绪检查</td><td><code>GET /ready</code></td><td>process/services/nng/redis 全部 true</td><td><span class="tag pass">PASS</span></td></tr>
+        <tr><td>服务发现</td><td><code>GET /api/v1/services</code></td><td>11 个服务，11 个 alive</td><td><span class="tag pass">PASS</span></td></tr>
+        <tr><td>一次性任务</td><td><code>POST /api/v1/run</code> image_proc</td><td>202 → done，attempts=1，threshold=69</td><td><span class="tag pass">PASS</span></td></tr>
+        <tr><td>参数校验</td><td><code>threshold=999</code></td><td>HTTP 400 <code>bad kwargs</code></td><td><span class="tag pass">PASS</span></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>关键说明</h2>
+    <div class="callout warn" style="margin-bottom:16px">
+      <p><strong>CLI 测试要求 8765/8766 空闲</strong></p>
+      <p>
+        首次执行时主引擎正在运行，<code>test_engine_down_global</code>、<code>test_engine_down_task</code>
+        和 <code>test_list_against_health_server</code> 把真实引擎误判为测试 fixture，产生 3 个环境性失败。
+        停止主引擎后原样复跑，结果为 <strong>103 passed / 7 skipped / 0 failed</strong>。
+      </p>
+    </div>
+    <ul class="clean">
+      <li>测试期间未修改任何用例；执行命令为 <code>PYTHONPATH=/opt/plugins python -m pytest tests -q --junitxml=...</code>。</li>
+      <li>按文件统计耗时：<code>test_consumers_and_tasks</code> 占 29.29s，其中外部网络用例 22.05s；其余套件均低于 3s。</li>
+      <li><code>test_coordination.py</code> 的内存后端用例全部通过；Redis 用例跳过不构成产品质量失败。</li>
+      <li>建议 CI 中固定“先停引擎/使用随机端口”再跑 CLI 套件，避免端口占用造成假失败。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>复现方式</h2>
+    <pre>cd /opt/plugins/task_engine
+
+# 1) 确保测试端口空闲（CLI 用例会访问默认 8765/8766）
+python cli.py stop
+
+# 2) 运行现有全量测试
+PYTHONPATH=/opt/plugins /opt/plugins/env/bin/python \
+  -m pytest tests -q --junitxml=/tmp/task_engine_smoke.xml
+
+# 3) 重新启动引擎并做运行时冒烟
+python cli.py run --http-port 8765 --api-port 8766 --daemon
+curl http://127.0.0.1:8765/ready</pre>
+  </section>
+
+  <section>
+    <h2>结论</h2>
+    <div class="callout">
+      <p><strong>本轮冒烟测试通过。</strong>现有测试用例覆盖 CLI、API、任务状态机、内置任务、协调层和传输层；实际执行 103 项全部通过，未发现阻塞性问题。</p>
+      <p>7 个 Redis 协调用例因环境缺少可用 Redis 客户端连接而跳过，建议在具备 Redis 的 CI 环境补齐；同时建议把 CLI 测试的端口隔离固化到测试入口。</p>
+    </div>
+  </section>
+
+</main>
+
+<div class="footer wrap">
+  task_engine smoke report · 生成于 2026-12-20 · 基于仓库现有测试用例
+</div>
+
+</body>
+</html>

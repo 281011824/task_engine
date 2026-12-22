@@ -1,0 +1,130 @@
+"""服务自动发现 + 依赖注入。
+
+引擎启动时扫描 ``tasks_package`` 下所有 .py 文件，
+找出继承 ThreadService 的子类，按构造器签名反射注入依赖。
+
+新增任务的最小接入清单：
+1. 在 ``tasks/`` 下放一个 .py 文件
+2. 定义 ``ThreadService`` 子类 + 设置 ``name`` 类属性
+3. Done — runner 自动发现、自动注入、自动启动
+"""
+from __future__ import annotations
+
+import importlib
+import inspect
+import logging
+import pkgutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Type
+
+from .base import ThreadService
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ServiceDescriptor:
+    """发现到的服务元信息。"""
+    name: str                    # = ThreadService.name 类属性
+    cls: Type[ThreadService]
+    module_path: str
+
+
+_SKIP_FILES = {"__init__.py", "base.py", "registry.py", "health.py"}
+
+
+def discover_services(
+    tasks_package: str = "task_engine.tasks",
+) -> list[ServiceDescriptor]:
+    """扫描包，返回所有 ThreadService 子类。
+
+    返回顺序按 name 排序，保证稳定。
+    """
+    pkg = importlib.import_module(tasks_package)
+    pkg_path = Path(pkg.__file__).parent  # type: ignore[arg-type]
+    results: list[ServiceDescriptor] = []
+    seen_names: set[str] = set()
+
+    for module_info in pkgutil.iter_modules([str(pkg_path)]):
+        if module_info.name.startswith("_") or module_info.name in _SKIP_FILES:
+            continue
+        try:
+            mod = importlib.import_module(f"{tasks_package}.{module_info.name}")
+        except Exception:
+            logger.debug("failed to import %s, skip", module_info.name, exc_info=True)
+            continue
+
+        for attr_name in dir(mod):
+            if attr_name.startswith("_"):
+                continue
+            try:
+                obj = getattr(mod, attr_name)
+            except Exception:
+                continue
+            if (
+                inspect.isclass(obj)
+                and issubclass(obj, ThreadService)
+                and obj is not ThreadService
+                and obj.__module__ == mod.__name__
+                and getattr(obj, "name", "")
+            ):
+                svc_name = obj.name
+                if svc_name in seen_names:
+                    continue
+                seen_names.add(svc_name)
+                results.append(
+                    ServiceDescriptor(
+                        name=svc_name,
+                        cls=obj,
+                        module_path=mod.__name__,
+                    )
+                )
+
+    results.sort(key=lambda d: d.name)
+    return results
+
+
+def build_service_kwargs(
+    cls: Type[ThreadService],
+    *,
+    stop_timeout: float = 10.0,
+    max_backoff_seconds: float = 30.0,
+    recovery_on_success: bool = True,
+    extra_deps: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按构造器签名筛选可注入参数（供线程内/子进程构造共用）。"""
+    sig = inspect.signature(cls.__init__)
+    bound = dict(extra_deps or {})
+    bound.setdefault("stop_timeout", stop_timeout)
+    bound.setdefault("max_backoff_seconds", max_backoff_seconds)
+    bound.setdefault("recovery_on_success", recovery_on_success)
+
+    kwargs: dict[str, Any] = {}
+    # 严格只传构造器签名显式声明的 + 在 bound 里有值的参数
+    # 不在构造器签名里的 bound 项（如 weather_api）不会被传给不需要它的 Service
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "name"):
+            continue
+        if param_name in bound:
+            kwargs[param_name] = bound[param_name]
+    return kwargs
+
+
+def construct_service(
+    descriptor: ServiceDescriptor,
+    *,
+    stop_timeout: float = 10.0,
+    max_backoff_seconds: float = 30.0,
+    recovery_on_success: bool = True,
+    extra_deps: dict[str, Any] | None = None,
+) -> ThreadService:
+    """按构造器签名反射注入依赖，创建服务实例。"""
+    kwargs = build_service_kwargs(
+        descriptor.cls,
+        stop_timeout=stop_timeout,
+        max_backoff_seconds=max_backoff_seconds,
+        recovery_on_success=recovery_on_success,
+        extra_deps=extra_deps,
+    )
+    return descriptor.cls(**kwargs)

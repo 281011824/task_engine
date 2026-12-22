@@ -1,0 +1,68 @@
+# task_engine — 快捷命令
+# 用法: make <target>
+# PYTHONPATH 自动包含项目根（task_engine 是子模块）
+
+PYTHONPATH:=..
+
+.PHONY: list run demo once monitor test test-all bench compileall clean \
+        audit-gate audit-gate-full audit-gate-strict
+
+# ------------------------------------------------------------------ 基础运行
+list:
+	python run.py --list-services
+
+run:
+	python run.py
+
+once:
+	python run.py --once
+
+# 全功能演示：HealthServer + APIServer
+demo:
+	python demo.py
+
+# 后台运行
+daemon:
+	python run.py &
+
+# ------------------------------------------------------------------ 测试
+compileall:
+	python3 -m compileall -q core/ tasks/
+	@echo "compileall OK"
+
+# 快速核心测试（pytest 核心 + 协调层 + TaskManager）
+test: compileall
+	PYTHONPATH=$(PYTHONPATH) python3 -m pytest tests/test_pytest_core.py -q
+	PYTHONPATH=$(PYTHONPATH) python3 -m pytest tests/test_coordination.py -q
+	PYTHONPATH=$(PYTHONPATH) python3 tests/test_task_manager.py
+
+# 全量回归（Redis 不可用时协调用例自动 skip 内存子集）
+test-all: compileall
+	PYTHONPATH=$(PYTHONPATH) python3 -m pytest tests/ -q
+
+# 单进程性能基准（吞吐 / p50 / p95，结果同时写 JSON）
+bench:
+	PYTHONPATH=$(PYTHONPATH) python3 tests/bench_task_engine.py /tmp/task_engine_bench.json
+
+# ------------------------------------------------------------------ 低延迟 SLO 门禁
+# 默认 report-only：产出对比表但不用退出码阻塞合并（quick 档，约 40s）
+audit-gate:
+	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile quick
+
+# 完整基线档（约 90s），对比表写入固定路径便于 PR 附件
+audit-gate-full:
+	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile full \
+		--out /tmp/task_engine_audit_gate.json
+
+# 严格档：must-encode 阈值失败或 p99 抖动 > 30% 时非零退出（连续 3 轮）
+audit-gate-strict:
+	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile full \
+		--strict --strict-jitter --repeat 3
+
+# ------------------------------------------------------------------ 其他
+monitor:
+	python monitor.py
+
+clean:
+	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+	find . -type f -name "*.pyc" -delete 2>/dev/null || true

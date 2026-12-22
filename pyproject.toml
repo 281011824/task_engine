@@ -1,0 +1,25 @@
+# 工具配置（ruff / mypy）。
+# task_engine 不是可分发包，因此不声明 [project] / [build-system]。
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+# 默认正则会放过所有 _ 前缀名，导致 F811/F841 对私有名失效；
+# 收紧为「只有裸 _ 才算丢弃变量」，代价是 `_unused = ...` 会被报出来。
+dummy-variable-rgx = "^_$"
+
+[tool.ruff.lint.per-file-ignores]
+# 测量脚本必须先注入 sys.path 才能 import 同级模块，E402 是刻意为之。
+"tests/audit/*.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.10"
+disallow_untyped_defs = true
+ignore_missing_imports = true
+# 只对审计脚本报错；导入的生产模块按其自身注解使用，但不在这里重复报 noise
+follow_imports = "silent"
+warn_unused_ignores = true
+files = ["tests/audit"]

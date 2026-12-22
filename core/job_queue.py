@@ -1,0 +1,686 @@
+"""Phase 3：一次性任务持久队列（SQLite）。
+
+特性：
+- 入队即落盘；Manager 崩溃后重启可继续执行
+- 租约 + lease_token 栅栏，避免旧执行者回写覆盖新执行者
+- 失败指数退避重试；超过次数进入死信（dead）
+- 记录 attempts / result / error，API 可查询
+
+语义是 **at-least-once**：崩溃恢复可能重复执行，业务需幂等。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from task_engine.core.task_levels import (
+    level_for_priority,
+    normalize_level,
+    priority_for_level,
+)
+
+logger = logging.getLogger(__name__)
+
+_MAX_RESULT_CHARS = 20_000
+_MAX_ERROR_CHARS = 8_000
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id            TEXT PRIMARY KEY,
+    seq           INTEGER,
+    label         TEXT NOT NULL,
+    class_path    TEXT,
+    service_name  TEXT,
+    kwargs_json   TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    level         TEXT NOT NULL DEFAULT 'normal',
+    priority      INTEGER NOT NULL DEFAULT 0,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    max_attempts  INTEGER NOT NULL DEFAULT 3,
+    available_at  REAL NOT NULL,
+    lease_until   REAL,
+    lease_token   TEXT,
+    created_at    REAL NOT NULL,
+    started_at    REAL,
+    heartbeat_at  REAL,
+    finished_at   REAL,
+    result_json   TEXT,
+    error_type    TEXT,
+    error_text    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs (status, available_at, created_at);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+"""
+
+
+def _iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return (
+        datetime.fromtimestamp(float(epoch), tz=timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _dumps(value: Any) -> str:
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError) as exc:
+        text = json.dumps(
+            {"_serialization_error": f"{type(exc).__name__}: {exc}",
+             "repr": repr(value)[:1_000]},
+            ensure_ascii=False,
+        )
+    if len(text) > _MAX_RESULT_CHARS:
+        text = text[: _MAX_RESULT_CHARS] + "…(truncated)"
+    return text
+
+
+class JobQueueStore:
+    """SQLite 持久队列；所有方法线程安全。"""
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = str(Path(path).expanduser().resolve())
+        Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock, self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.executescript(_SCHEMA)
+            columns = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "priority" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
+                )
+            if "level" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN level TEXT NOT NULL DEFAULT 'normal'"
+                )
+                self._conn.execute(
+                    """
+                    UPDATE jobs SET level = CASE
+                        WHEN priority >= 30 THEN 'emg'
+                        WHEN priority >= 20 THEN 'high'
+                        WHEN priority = 10 THEN 'low'
+                        WHEN priority >= 0 THEN 'normal'
+                        ELSE 'low'
+                    END
+                    """
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_priority_claim "
+                "ON jobs (status, available_at, priority DESC, created_at)"
+            )
+            # 兼容旧库：补 seq / heartbeat_at 列，并按创建时间回填 seq
+            if "seq" not in columns:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN seq INTEGER")
+            if "heartbeat_at" not in columns:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN heartbeat_at REAL")
+                self._conn.execute(
+                    "UPDATE jobs SET heartbeat_at = "
+                    "COALESCE(finished_at, started_at, created_at)"
+                )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_seq ON jobs (seq)")
+            self._backfill_seq_locked()
+            seq_row = self._conn.execute( "SELECT value FROM meta WHERE key = 'job_seq'" ).fetchone()
+            if seq_row is None:
+                max_seq = self._conn.execute( "SELECT COALESCE(MAX(seq), 0) FROM jobs" ).fetchone()[0]
+                self._conn.execute( "INSERT INTO meta (key, value) VALUES ('job_seq', ?)", (int(max_seq or 0),), )
+
+    def _backfill_seq_locked(self) -> None:
+        """给升级前没有 seq 的历史任务按创建时间补号；必须持有事务。"""
+        missing = self._conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE seq IS NULL"
+        ).fetchone()[0]
+        if not missing:
+            return
+        rows = self._conn.execute(
+            "SELECT id FROM jobs ORDER BY created_at, id"
+        ).fetchall()
+        self._conn.executemany(
+            "UPDATE jobs SET seq = ? WHERE id = ?",
+            [(index, row["id"]) for index, row in enumerate(rows, 1)],
+        )
+
+    def _next_seq_locked(self) -> int:
+        """取下一个单调递增的任务序号；持久化在 meta 表，不受清理影响。"""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'job_seq'"
+        ).fetchone()
+        if row is None:
+            seq = 1
+            self._conn.execute( "INSERT INTO meta (key, value) VALUES ('job_seq', ?)", (seq,) )
+            return seq
+        seq = int(row["value"]) + 1
+        self._conn.execute( "UPDATE meta SET value = ? WHERE key = 'job_seq'", (seq,) )
+        return seq
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def enqueue(
+        self,
+        *,
+        class_path: str | None = None,
+        service_name: str | None = None,
+        kwargs: dict[str, Any] | None = None,
+        label: str = "",
+        max_attempts: int = 3,
+        priority: int = 0,
+        level: str | None = None,
+    ) -> str:
+        if not class_path and not service_name:
+            raise ValueError("enqueue needs class_path or service_name")
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise ValueError(f"priority must be an integer, got {priority!r}")
+        if level is not None:
+            level = normalize_level(level)
+            priority = priority_for_level(level)
+        else:
+            level = level_for_priority(priority)
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                seq = self._next_seq_locked()
+                self._conn.execute(
+                    """
+                    INSERT INTO jobs
+                        (id, seq, label, class_path, service_name, kwargs_json,
+                         status, level, priority, attempts, max_attempts,
+                         available_at, created_at, heartbeat_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        seq,
+                        label or f"job:{job_id[:8]}",
+                        class_path,
+                        service_name,
+                        _dumps(kwargs or {}),
+                        level,
+                        priority,
+                        max_attempts,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                self._prune_locked()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return job_id
+
+    def claim(self, owner: str, lease_seconds: float) -> dict[str, Any] | None:
+        """原子领取一个到期任务；返回带 lease_token 的任务行。"""
+        now = time.time()
+        token = uuid.uuid4().hex
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM jobs
+                     WHERE status = 'pending' AND available_at <= ?
+                     ORDER BY
+                       CASE level
+                         WHEN 'emg' THEN 4
+                         WHEN 'high' THEN 3
+                         WHEN 'normal' THEN 2
+                         WHEN 'low' THEN 1
+                         ELSE 0
+                       END DESC,
+                       priority DESC,
+                       created_at ASC
+                     LIMIT 1
+                    """,
+                    (now,),
+                ).fetchone()
+                if row is None:
+                    self._conn.commit()
+                    return None
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                       SET status = 'running', attempts = attempts + 1,
+                           started_at = ?, heartbeat_at = ?,
+                           lease_until = ?, lease_token = ?
+                     WHERE id = ?
+                    """,
+                    (now, now, now + lease_seconds, token, row["id"]),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        claimed = dict(row)
+        claimed["status"] = "running"
+        claimed["attempts"] = int(row["attempts"]) + 1
+        claimed["lease_token"] = token
+        claimed["owner"] = owner
+        claimed["started_at"] = now
+        claimed["heartbeat_at"] = now
+        claimed["kwargs"] = json.loads(row["kwargs_json"] or "{}")
+        return claimed
+
+    def renew(self, job_id: str, token: str, lease_seconds: float) -> bool:
+        now = time.time()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE jobs SET lease_until = ?, heartbeat_at = ?
+                 WHERE id = ? AND lease_token = ? AND status = 'running'
+                """,
+                (now + lease_seconds, now, job_id, token),
+            )
+            return cursor.rowcount > 0
+
+    def succeed(self, job_id: str, token: str, result: Any) -> bool:
+        now = time.time()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE jobs
+                   SET status = 'succeeded', finished_at = ?, heartbeat_at = ?,
+                       result_json = ?,
+                       error_type = NULL, error_text = NULL,
+                       lease_until = NULL, lease_token = NULL
+                 WHERE id = ? AND lease_token = ? AND status = 'running'
+                """,
+                (now, now, _dumps(result), job_id, token),
+            )
+            return cursor.rowcount > 0
+
+    def fail(self, job_id: str, token: str, error_type: str, error: str) -> str | None:
+        """失败：未超次数 → 回到 pending；否则 → dead。返回新状态。"""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT attempts, max_attempts FROM jobs "
+                    "WHERE id = ? AND lease_token = ? AND status = 'running'",
+                    (job_id, token),
+                ).fetchone()
+                if row is None:
+                    self._conn.commit()
+                    return None
+                if int(row["attempts"]) >= int(row["max_attempts"]):
+                    status = "dead"
+                    self._conn.execute(
+                        """
+                        UPDATE jobs
+                           SET status = 'dead', finished_at = ?, heartbeat_at = ?,
+                               error_type = ?, error_text = ?,
+                               lease_until = NULL, lease_token = NULL
+                         WHERE id = ? AND lease_token = ?
+                        """,
+                        (now, now, error_type, error[:_MAX_ERROR_CHARS], job_id, token),
+                    )
+                else:
+                    status = "pending"
+                    delay = min(2 ** (int(row["attempts"]) - 1) * 5, 60)
+                    self._conn.execute(
+                        """
+                        UPDATE jobs
+                           SET status = 'pending', available_at = ?,
+                               heartbeat_at = ?,
+                               error_type = ?, error_text = ?,
+                               lease_until = NULL, lease_token = NULL
+                         WHERE id = ? AND lease_token = ?
+                        """,
+                        (now + delay, now, error_type, error[:_MAX_ERROR_CHARS], job_id, token),
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return status
+
+    def recover_expired(self) -> list[str]:
+        """回收租约过期的 running 任务；返回被回收的 job id。"""
+        now = time.time()
+        recovered: list[str] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT id, attempts, max_attempts FROM jobs "
+                    "WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?",
+                    (now,),
+                ).fetchall()
+                for row in rows:
+                    recovered.append(row["id"])
+                    if int(row["attempts"]) >= int(row["max_attempts"]):
+                        self._conn.execute(
+                            """
+                            UPDATE jobs
+                               SET status = 'dead', finished_at = ?,
+                                   error_type = 'LeaseExpired',
+                                   error_text = 'lease expired before completion',
+                                   lease_until = NULL, lease_token = NULL
+                             WHERE id = ?
+                            """,
+                            (now, row["id"]),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE jobs
+                               SET status = 'pending', available_at = ?,
+                                   error_type = 'LeaseExpired',
+                                   error_text = 'lease expired, retry scheduled',
+                                   lease_until = NULL, lease_token = NULL
+                             WHERE id = ?
+                            """,
+                            (now, row["id"]),
+                        )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return recovered
+
+    def expire_all_running(self) -> int:
+        """启动时强制回收上一个 Manager 遗留的 running 任务（单 Manager 场景）。"""
+        now = time.time()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE jobs SET lease_until = ? WHERE status = 'running'",
+                (now - 1,),
+            )
+            return cursor.rowcount
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        return self._to_api(row) if row is not None else None
+
+    def list(self, limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 500:
+            raise ValueError(f"limit must be in [1, 500], got {limit}")
+        allowed = {"pending", "running", "succeeded", "dead"}
+        if status is not None and status not in allowed:
+            raise ValueError(f"status must be one of {sorted(allowed)}, got {status!r}")
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs WHERE status = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+        return [self._to_api(row) for row in rows]
+
+    def requeue(self, job_id: str) -> bool:
+        """把死信任务重新放回 pending；保留原 max_attempts，重置尝试次数。"""
+        now = time.time()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE jobs
+                   SET status = 'pending', attempts = 0, available_at = ?,
+                       started_at = NULL, finished_at = NULL, heartbeat_at = NULL,
+                       lease_until = NULL, lease_token = NULL,
+                       result_json = NULL, error_type = NULL, error_text = NULL
+                 WHERE id = ? AND status = 'dead'
+                """,
+                (now, job_id),
+            )
+        return cursor.rowcount > 0
+
+    def reprioritize(
+        self, job_id: str, priority: int | None = None, *, level: str | None = None
+    ) -> bool:
+        """调整待执行任务的等级/优先级；运行中/终态任务不允许改。"""
+        if level is not None:
+            level = normalize_level(level)
+            priority = priority_for_level(level)
+        elif priority is not None:
+            if isinstance(priority, bool) or not isinstance(priority, int):
+                raise ValueError(f"priority must be an integer, got {priority!r}")
+            level = level_for_priority(priority)
+        else:
+            raise ValueError("reprioritize needs priority or level")
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE jobs SET priority = ?, level = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (priority, level, job_id),
+            )
+        return cursor.rowcount > 0
+
+    def pending_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('pending', 'running')"
+            ).fetchone()
+        return int(row["n"])
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @staticmethod
+    def _to_api(row: sqlite3.Row) -> dict[str, Any]:
+        status_map = {
+            "pending": "pending",
+            "running": "in_progress",
+            "succeeded": "done",
+            "dead": "error",
+        }
+        result = None
+        if row["result_json"]:
+            try:
+                result = json.loads(row["result_json"])
+            except json.JSONDecodeError:
+                result = {"_invalid_json": True}
+        error = None
+        if row["status"] == "dead":
+            error = {
+                "type": row["error_type"] or "JobFailed",
+                # 沿用 API 的错误脱敏策略，完整异常只写服务端日志
+                "message": "task execution failed",
+                "attempts": row["attempts"],
+                "dead": True,
+            }
+        return {
+            "task_id": row["id"],
+            "seq": row["seq"],
+            "label": row["label"],
+            "status": status_map.get(row["status"], row["status"]),
+            "level": row["level"],
+            "priority": row["priority"],
+            "result": result,
+            "error": error,
+            "attempts": row["attempts"],
+            "max_attempts": row["max_attempts"],
+            "created_at": _iso(row["created_at"]),
+            "started_at": _iso(row["started_at"]),
+            "heartbeat_at": _iso(row["heartbeat_at"]),
+            "finished_at": _iso(row["finished_at"]),
+        }
+
+    def _prune_locked(self) -> None:
+        """只保留最近 2000 条终态任务，避免无限增长。"""
+        self._conn.execute(
+            """
+            DELETE FROM jobs
+             WHERE status IN ('succeeded', 'dead')
+               AND id NOT IN (
+                   SELECT id FROM jobs
+                    WHERE status IN ('succeeded', 'dead')
+                    ORDER BY finished_at DESC LIMIT 2000
+               )
+            """
+        )
+
+
+class JobRunner:
+    """从持久队列领取任务并执行；失败重试，超限进死信。"""
+
+    def __init__(
+        self,
+        store: JobQueueStore,
+        execute: Callable[[dict[str, Any]], Any],
+        *,
+        concurrency: int = 8,
+        lease_seconds: float = 300.0,
+        max_attempts: int = 3,
+        poll_interval: float = 0.5,
+    ) -> None:
+        if concurrency < 1:
+            raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+        if lease_seconds <= 0:
+            raise ValueError(f"lease_seconds must be > 0, got {lease_seconds}")
+        self._store = store
+        self._execute = execute
+        self._concurrency = concurrency
+        self._lease = lease_seconds
+        self._max_attempts = max_attempts
+        self._poll = poll_interval
+        self._stop_event = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active: dict[str, str] = {}   # job_id -> token
+        self._renewed_at: dict[str, float] = {}  # job_id -> monotonic 续租时间
+        self._active_lock = threading.Lock()
+
+    def start(self) -> None:
+        # 单 Manager 场景：启动时立即回收上次遗留的 running 任务
+        expired = self._store.expire_all_running()
+        recovered = self._store.recover_expired()
+        if expired or recovered:
+            logger.info(
+                "job queue recovery: expired_running=%d recovered=%d",
+                expired, len(recovered),
+            )
+        self._thread = threading.Thread(
+            target=self._loop, name="job-runner", daemon=True
+        )
+        self._thread.start()
+        self._wake.set()
+
+    def wake(self) -> None:
+        """有新任务入队或任务完成时唤醒调度线程，避免等轮询间隔。"""
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(2.0)
+        # 给在跑任务一点时间写回结果；超时后保留租约，重启按 at-least-once 恢复
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self._active_lock:
+                if not self._active:
+                    break
+            time.sleep(0.05)
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake.wait(self._poll)
+            self._wake.clear()
+            if self._stop_event.is_set():
+                break
+            try:
+                self._store.recover_expired()
+                self._renew_active()
+                self._pump()
+            except Exception:
+                logger.exception("job runner loop failed")
+
+    def _renew_active(self) -> None:
+        # 租约较长时无需每个轮询周期都写 SQLite；按 1/3 租约续租即可，
+        # 既保证安全余量，也避免长期运行任务的 WAL 写放大。
+        interval = max(self._lease / 3.0, 0.05)
+        now = time.monotonic()
+        with self._active_lock:
+            active = list(self._active.items())
+            renewed = dict(self._renewed_at)
+        for job_id, token in active:
+            if now - renewed.get(job_id, 0.0) < interval:
+                continue
+            try:
+                ok = self._store.renew(job_id, token, self._lease)
+            except Exception:
+                logger.exception("job lease renew failed: %s", job_id)
+                continue
+            if ok:
+                with self._active_lock:
+                    self._renewed_at[job_id] = now
+            else:
+                logger.warning("job %s lease lost before renewal", job_id)
+
+    def _pump(self) -> None:
+        while not self._stop_event.is_set():
+            with self._active_lock:
+                if len(self._active) >= self._concurrency:
+                    return
+            job = self._store.claim("manager", self._lease)
+            if job is None:
+                return
+            job["max_attempts"] = job.get("max_attempts", self._max_attempts)
+            job_id = str(job["id"])
+            token = str(job["lease_token"])
+            with self._active_lock:
+                self._active[job_id] = token
+                self._renewed_at[job_id] = time.monotonic()
+            threading.Thread(
+                target=self._run_one, args=(job,), name=f"job-{job_id[:8]}", daemon=True
+            ).start()
+
+    def _run_one(self, job: dict[str, Any]) -> None:
+        job_id = str(job["id"])
+        token = str(job["lease_token"])
+        try:
+            result = self._execute(job)
+        except Exception as exc:
+            logger.exception("job %s failed (attempt %s)", job_id, job.get("attempts"))
+            try:
+                status = self._store.fail(
+                    job_id, token, type(exc).__name__,
+                    f"{type(exc).__name__}: {exc}",
+                )
+                logger.info("job %s -> %s", job_id, status)
+            except Exception:
+                logger.exception("job %s fail bookkeeping failed", job_id)
+        else:
+            try:
+                if not self._store.succeed(job_id, token, result):
+                    logger.warning("job %s completion ignored (stale lease)", job_id)
+            except Exception:
+                logger.exception("job %s success bookkeeping failed", job_id)
+        finally:
+            with self._active_lock:
+                self._active.pop(job_id, None)
+                self._renewed_at.pop(job_id, None)
+            self._wake.set()

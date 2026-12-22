@@ -1,0 +1,1968 @@
+# 🛠️ task_engine — 最小可运行的后台任务引擎
+
+`stock_services` 任务引擎的**独立副本**。核心层零业务依赖：单机 sample 模式不需要 MySQL / Redis / Tushare；多实例协调模式需要 Redis；业务扩展（如 `business/trading`）按需引入自己的依赖（`redis`），核心代码不随之改变。
+复制整个 `task_engine/` 目录到任意 Python 3.10+ 项目即可使用。
+
+**📖 架构、教程与交付进度 →** [docs/architecture.html](docs/architecture.html)
+（整体架构 · 单机/多实例实操 · 容错与安全 · API/CLI 速查 · 45 分钟浸泡证据 · 后续路线）
+
+```
+task_engine/
+├── README.md                    ← 你在看的教程
+├── Makefile                     ← 快捷命令
+├── run.py                       ← 引擎启动入口（main + run_engine 主逻辑）
+├── cli.py                       ← 🆕 本地 CLI（python cli.py <cmd>，零 curl）
+├── monitor.py                   ← HealthServer /status 端点轮询面板（2s 刷新）
+├── demo.py                      ← 全功能演示（V0~V12 场景化验证）
+├── usecases.py                  ← 7 类典型用法（命令式 API / Transport 层）
+├── __init__.py                  ← 顶层 re-export（ThreadService / APIServer / EventBus / Extension 等）
+├── core/                        ← 通用核心层（零业务语义）
+│   ├── base.py                  │   ThreadService 基类（守护线程 + Event 唤醒 + 指数退避）
+│   ├── registry.py              │   自动发现 discover_services + 反射注入 construct_service
+│   ├── hot_registry.py          │   热发现注册表（文件 sha256 版本化 / 滚动升级）
+│   ├── process_service.py       │   子进程隔离（Pipe + heartbeat + 指数退避自动重启）
+│   ├── health.py                │   HealthServer HTTP 监控（/health /status /ready /metrics）
+│   ├── api_server.py            │   APIServer REST 管理 + 业务扩展路由兜底
+│   ├── events.py                │   通用事件总线（主题 / 重放 / 合并 / Gap）
+│   ├── extensions.py            │   扩展契约 Extension + RouteRegistry + 加载器
+│   ├── sse.py                   │   通用 SSE 输出工具（不绑定业务字段）
+│   ├── job_queue.py             │   持久化任务队列（租约 / 重试 / 死信 / 优先级）
+│   ├── worker.py                │   Worker 子进程执行器
+│   ├── worker_pool.py           │   Manager + Worker 池与自动扩缩
+│   ├── task_manager.py          │   一次性任务状态机（6 状态 + 合法迁移表）
+│   ├── transport.py             │   RunRequest / RunResult / dispatch — NNG/Redis 统一入口
+│   ├── params.py                │   任务参数契约（Pydantic/dataclass 校验）
+│   ├── task_levels.py           │   优先级 / level 映射
+│   ├── history.py               │   运行历史 SQLite
+│   └── coordination/            │   多实例协调（DesiredState / Store / Leader / Agent）
+│       ├── models.py            │   DesiredState / ObservedState 数据结构
+│       ├── store.py             │   CAS 期望状态存储（Redis + memory 双后端）
+│       ├── leader.py            │   Leader 选举 + 任务分配 + 故障接管
+│       ├── agent.py             │   实例 Agent（按分配收敛本地任务）
+│       └── _lifecycle.py        │   子进程任务生命周期辅助
+├── business/                    ← 业务层（通过 Extension 挂载，核心不感知）
+│   └── trading/                 │   止盈止损 / 移动止损 + tick/订单事件流
+│       ├── extension.py         │   TradingExtension：CLI / 路由 / 生命周期
+│       ├── runtime.py           │   规则索引 + 单线程评估 + 刹车 / 恢复
+│       ├── engine.py            │   触发判定（纯函数，无 I/O）
+│       ├── feed.py              │   Redis 行情订阅 + 重连快照恢复
+│       ├── executor.py          │   有界队列 + 限速 + 失败刹车
+│       ├── models.py            │   规则 / 指令 / Tick 模型与校验
+│       ├── store.py             │   规则状态原子落盘
+│       └── api.py               │   规则 CRUD + tick/订单 SSE
+├── tasks/                       ← 示例任务（全部继承 ThreadService）
+│   ├── counter_task.py          │   示例：简单计数器（run_count 自增）
+│   ├── weather_task.py          │   示例：需外部依赖 + 异常退避
+│   ├── hello_world.py           │   🆕 实战教程示例（每 3 秒问候 + remote_invocable）
+│   ├── file_watcher.py          │   示例：时段感知的长时任务
+│   ├── file_io_task.py          │   示例：文件 IO + events.jsonl 写入
+│   ├── network_task.py          │   示例：HTTP 请求批量抓取
+│   ├── image_task.py            │   示例：图片处理（PIL 依赖可选）
+│   ├── long_running_task.py     │   示例：长周期监控类任务
+│   ├── timed_task.py            │   示例：定时触发（非 daemon，到点退出）
+│   ├── redis_consumer.py        │   示例：Redis Stream 消费（收到消息即 dispatch）
+│   ├── nng_consumer.py          │   示例：NNG PULL 消费（跨平台）
+│   ├── nng_control.py           │   示例：NNG 控制面双向通信
+│   └── registry_task.py         │   热发现扫描任务（由引擎统一监控）
+├── adapter/                     ← 桥接层（与正式版 stock_services 对接用）
+│   └── bridge.py                │   sample ↔ 正式版依赖适配
+├── scripts/                     ← 独立运行脚本
+│   ├── nng_cross_platform_server.py  │ NNG 跨平台服务端演示
+│   └── windows_nng_producer.py       │ Windows NNG 生产者测试
+├── examples/remote/             ← 🆕 远程冒烟客户端（本地 / 跨机通用）
+│   ├── redis_client.py          │   Redis Stream 提交 + 结果回传
+│   └── nng_client.py            │   NNG PUSH/SUB 提交 + 结果回传
+├── tests/
+│   ├── conftest.py              ← pytest 夹具（fake ThreadService / deps 池）
+│   ├── test_pytest_core.py      ← pytest 核心套件（20 项：base/registry/health/api_server/transport）
+│   ├── test_coordination.py     ← 多实例协调套件（26 项：memory + Redis 双后端）
+│   ├── test_task_manager.py     ← TaskManager 状态机（9 组：迁移/非法路径/清理/指标）
+│   ├── test_consumers_and_tasks.py ← 消费端 + 任务（33 项：Redis/NNG Consumer + 任务集成）
+│   ├── test_events.py           ← 通用事件总线（重放/合并/Gap/订阅上限）
+│   ├── test_extensions.py       ← 扩展机制（CLI/路由/鉴权/生命周期）
+│   ├── test_core_purity.py      ← 架构守护（core 禁止业务标识与反向依赖）
+│   ├── test_business_trading.py ← 交易业务层（规则/持久化/dry-run/API/SSE）
+│   ├── bench_task_engine.py    ← 单进程性能基准（吞吐 / p50 / p95，JSON 输出）
+│   ├── local_task.py            ← 本地 HTTP 客户端演示（4 例）
+│   ├── remote_task.py           ← 远程执行（NNG 控制面）演示
+│   ├── examples.py              ← 7 类用法示例（可独立运行）
+│   ├── test_audit_gate.py       ← SLO 门禁自测（统计/对比逻辑，秒级）
+│   └── audit/                   ← 低延迟审计与 SLO 门禁（见「低延迟 SLO 与审计门禁」）
+├── task_io_logs/                ← FileIOTask 写入的 events.jsonl 目录
+├── docs/                        ← 架构文档（自包含 HTML）
+│   ├── architecture.html       │   架构 + 单机/多实例教程 + 交付进度
+│   ├── multi-instance-coordination.html  │ 多实例协调详解
+│   ├── deployment_checklist.md  │ 部署检查清单
+│   └── task-engine-audit*.html  │ 审计与年度复盘（2 份）
+└── specs/
+    ├── stock-services-architecture/  ← 原重构 Spec 归档
+    ├── smoke-test-20261201/          ← 冒烟测试 Spec 归档
+    └── smoke-test-report/            ← 冒烟测试 HTML 报告（smoke-test-report.html）
+```
+
+---
+
+## 🚀 5 分钟快速上手
+
+> **推荐用 `cli.py`** —— 一条命令搞定启停、监控、单任务控制，零 curl。`run.py` / `monitor.py` 作为备选（见章节末尾的"其他方式"）。
+
+```bash
+cd task_engine/
+
+# 1. 启动引擎（默认 http 8765 / api 8766，8 个示例任务自动启动）
+python cli.py run
+
+# 2. 另开终端 —— 实时看全引擎状态（CLI 表格化输出）
+python cli.py status      # ✅ 引擎健康 + Ready checks + 所有服务列表
+python cli.py list        # 📋 只列服务（名称 / alive / paused / runs / errors）
+
+# 3. 控制单个任务（start / pause / resume / once / watch / stop / restart）
+python cli.py hello_world start        # 启动 hello_world
+python cli.py hello_world watch --interval 1   # 每秒刷新（Ctrl+C 退出）
+
+# 4. 优雅停机（两种方式都可以）
+python cli.py stop                    # 方式 A：CLI 优先（无论前台/daemon 都能用）
+# 或 Ctrl+C                           # 方式 B：在前台引擎终端里直接按
+
+# （可选）生产环境用 daemon 后台模式：
+python cli.py run --http-port 8765 --api-port 8766 --daemon
+# 退出终端后引擎继续跑；后续仍用 python cli.py stop 停止
+
+# 5. 一键核心测试（pytest 核心 + 协调层）
+make test           # 含 tests/test_pytest_core.py 与 tests/test_coordination.py
+```
+
+> 其他启动方式（不推荐，CLI 已封装）：
+> - `python run.py` — 等同于 `python cli.py run`
+> - `python run.py --once` — 跑一轮后退出（迁移验收用）
+> - `python run.py --list-services` — 只列出能发现的任务类型，不启动
+> - `python monitor.py` — 2s 刷新的简易 TUI 面板（CLI `watch` 更方便）
+
+---
+
+## 📟 CLI 完整命令速查（必读）
+
+`cli.py` 是引擎的**首选操作入口**——单文件、零外部依赖、自然语言语法（任务名当命令、操作当参数）。引擎启动后，所有控制都通过 `cli.py` 完成。
+
+### 全局命令（不指定任务名）
+
+| 命令 | 等价 curl / run.py | 作用 |
+|------|-------------------|------|
+| `python cli.py run [--http-port N --api-port N ...] [--daemon]` | `python run.py ...` | **启动引擎进程**（Ctrl+C 优雅停机；`--daemon` 后台运行，日志默认 `task_io_logs/task_engine_<port>.log`，按大小轮转） |
+| `python cli.py stop` | —（信号控制） | **停止引擎进程**（读 PID 文件 → SIGTERM → 等 10s → SIGKILL；回退端口查找） |
+| `python cli.py pause` | 批量 `POST /services/*/pause` | **引擎级暂停**所有已注册服务（逐个调 pause，跳过已暂停的） |
+| `python cli.py resume` | 批量 `POST /services/*/resume` | **引擎级恢复**所有被暂停服务（跳过未暂停的） |
+| `python cli.py list` | `GET /api/v1/services` | 列出所有已启动的任务（名称 / alive / paused / runs / errors） |
+| `python cli.py status` | `GET /health` + `GET /ready` + `GET /status` | 引擎就绪检查 + 服务状态总览（最全面的健康检查） |
+| `python cli.py types` | `GET /api/v1/task-types` | 列出引擎能发现的所有任务类（Python 类路径） |
+| `python cli.py discover` | `POST /api/v1/discover` | 强制触发热发现扫描（跳过 scan_interval） |
+
+> 💡 `run` 成功启动后会写 `/tmp/task_engine_<http_port>.pid`（引擎正常退出时自动清理）。`stop` 优先读 PID 文件停止——即使 HealthServer 没启动也能用。PID 文件丢失时回退到 `fuser` / `ss` 查找端口占用。
+
+### 单任务控制（`python cli.py <任务名> <操作>`）
+
+| 操作 | 等价 REST | 作用 |
+|------|----------|------|
+| `python cli.py <name> start [--kwargs key=val]` | `POST /api/v1/services` | **启动/注册**一个任务实例（引擎自动发现类路径） |
+| `python cli.py <name> stop` | `DELETE /api/v1/services/{name}` | 停止并移除（⚠️ 引擎没有"只 stop 不 remove"粒度） |
+| `python cli.py <name> pause` | `POST /api/v1/services/{name}/pause` | 暂停执行（ThreadService 下一个 idle 检查点生效） |
+| `python cli.py <name> resume` | `POST /api/v1/services/{name}/resume` | 恢复执行 |
+| `python cli.py <name> terminate` | 同 stop | 别名（= stop + remove） |
+| `python cli.py <name> once` | `POST /api/v1/run` + `GET /api/v1/run/{id}` | 触发一次性 run_once() 并等待结果 |
+| `python cli.py <name> restart` | stop + start | 便捷：先停再起（热发现新版本） |
+| `python cli.py <name> watch [--interval N]` | 循环 `GET /status` | 实时监控（每秒刷新，Ctrl+C 退出） |
+| `python cli.py <name> status` | `GET /api/v1/services/{name}` | 单个任务的健康快照 |
+
+### 全局参数（放在全局命令或任务操作之前）
+
+| 参数 | 作用 | 默认 |
+|------|------|------|
+| `--health-url HOST:PORT` | HealthServer 地址 | `127.0.0.1:8765` |
+| `--api-url HOST:PORT` | APIServer 地址 | `127.0.0.1:8766` |
+| `--kwargs key=val`（可重复） | start 时给任务传 kwargs（支持 JSON 智能类型） | 无 |
+| `--interval N` | watch 模式刷新秒数 | `2.0` |
+
+> `--extension`、`--job-*`、`--trading-*` 等是 `run` 子命令的启动参数，会直接透传给 `run.py`。业务扩展参数只有加载对应扩展后才存在，例如 `python cli.py run --extension task_engine.business.trading --trading-live`。
+
+### 远程服务器用法
+
+```bash
+# SSH 到引擎所在机器执行（CLI 需要能访问 HealthServer/APIServer 端口）
+ssh user@engine-host 'cd /opt/stock_pro && python -m task_engine.cli list'
+ssh user@engine-host 'python -m task_engine.cli counter watch --interval 1'
+
+# 或者直接指定远程地址（确保 HealthServer 绑定 0.0.0.0 且 auth_token 一致）
+python cli.py --health-url 10.0.0.5:8765 --api-url 10.0.0.5:8766 list
+python cli.py --health-url 10.0.0.5:8765 --api-url 10.0.0.5:8766 status
+```
+
+> 🔒 安全提示：HealthServer 绑定非回环地址（`0.0.0.0` / `::`）时必须设置 `--auth-token`，否则 `/status` / `/metrics` 返回 401。
+
+---
+
+## 🎯 实战：一个新任务从创建到控制全流程（10 分钟）
+
+下面完整演示一遍：**写代码 → 启动引擎 → 让引擎发现 → 动态启动 → 实时监控 → 暂停/恢复 → 终止/移除**。所有命令可直接复制运行。
+
+### Step 0：启动引擎
+
+```bash
+cd task_engine/
+
+# 方式 A — CLI 前台（推荐，便于看日志 + 跟随后续命令）
+python cli.py run --http-port 8765 --api-port 8766 --no-hot-registry
+
+# 方式 B — CLI daemon 后台（临时/单机快速启动）
+python cli.py run --http-port 8765 --api-port 8766 --no-hot-registry --daemon
+# 日志 → task_io_logs/task_engine_8765.log（10MB 轮转，保留 5 份）
+# PID   → /tmp/task_engine_8765.pid
+
+# 方式 C — 直接 run.py（等价于方式 A 的 cli.py run 封装）
+python run.py --http-port 8765 --api-port 8766 --no-hot-registry
+```
+
+> 💡 引擎启动后会自动写 `/tmp/task_engine_8765.pid`，后续用 `python cli.py stop` 即可优雅停止（前台模式也能 stop，不必 Ctrl+C）。daemon 日志默认在 `task_io_logs/task_engine_8765.log`，可用 `--log-file` 覆盖，`--log-max-bytes` / `--log-backups` 控制轮转。
+>
+> 🔒 生产环境请加 `--auth-token mysecret123`，否则非回环地址无法绑定。
+
+---
+
+### Step 1：写一个新任务文件
+
+在 `task_engine/tasks/` 下创建 `hello_world.py`（**已存在**于仓库中，直接跳过即可）：
+
+```python
+# task_engine/tasks/hello_world.py
+from task_engine import ThreadService
+
+class HelloWorldTask(ThreadService):
+    # ① 必须：引擎用这个名字做监控 key 和 API 查找
+    name = "hello_world"
+    # ② 可选：标记为 True 后，才允许被 POST /api/v1/run 一次性远程执行
+    remote_invocable = True
+
+    def __init__(self, *, say_hello: str = "hi", **kwargs):
+        super().__init__(**kwargs)
+        self.say_hello = say_hello
+        self._count = 0
+
+    def run_once(self):
+        # ③ 核心业务逻辑：每被调用一次，计数 +1，存一份结果
+        self._count += 1
+        self.last_result = {
+            "msg": self.say_hello,
+            "count": self._count,
+            "at": __import__("time").time(),
+        }
+        self.logger.info("hello_world #%d: %s", self._count, self.say_hello)
+        return self.last_result
+
+    def idle_seconds(self) -> float:
+        # ④ 可选：默认 1.0s，覆盖后每 N 秒跑一次
+        return 3.0   # 每 3 秒执行一轮
+```
+
+---
+
+### Step 2：让引擎发现这个任务
+
+两种方式：
+
+**方式 A — 重启引擎让启动时就自动加载**（最简单，实战教程用这个）
+```bash
+# 优雅停掉引擎（无论前台还是 daemon 都能用）
+python cli.py stop
+# 重启
+python cli.py run --http-port 8765 --api-port 8766
+# 启动日志里会看到 hello_world 在发现列表里
+```
+
+**方式 B — 引擎已经启动但开了热发现**
+```bash
+python cli.py discover          # 立即触发扫描（跳过 scan_interval）
+python cli.py types             # 查看任务类型列表，应该能看到 hello_world
+```
+
+> 如果没看到 hello_world，检查文件里有没有 `name = "hello_world"`，或者看引擎日志有没有 error 行。
+
+---
+
+### Step 3：启动这个任务（动态注册 + start）
+
+```bash
+# CLI 会自动推导类路径 task_engine.tasks.hello_world.HelloWorldTask
+python cli.py hello_world start
+# ✅ 启动成功  name=hello_world
+
+# 或者带自定义参数
+python cli.py hello_world start --kwargs say_hello=bonjour
+# ✅ 启动成功  name=hello_world
+```
+
+> 如果引擎启动时就已经自动加载了 hello_world，再 start 会返回 `[409] service already exists`，正常——直接跳到 Step 4。
+
+---
+
+### Step 4：实时监控它
+
+```bash
+# 最常用：表格化列出所有任务状态
+python cli.py list
+# NAME        │ ALIVE │ PAUSED │ RUNS │ ERRORS │ LAST_RESULT
+# hello_world │ 🟢 运行  │ ⬜ —    │ 42   │ 0      │ msg=hi, count=42...
+
+# 单任务详情（等价于 list 里过滤出 hello_world）
+python cli.py hello_world status
+
+# 实时监控（Ctrl+C 退出，默认 2s 刷新）
+python cli.py hello_world watch --interval 1
+
+# 引擎就绪检查（含健康检查 + ready checks + 完整列表）
+python cli.py status
+```
+
+> 远程服务器上想看表格？`ssh user@host 'python cli.py list'` 就能用。
+
+---
+
+### Step 5：暂停 / 恢复
+
+```bash
+python cli.py hello_world pause
+# ✅ 已暂停（下一个 idle 检查点生效）  name=hello_world
+
+python cli.py hello_world resume
+# ✅ 已恢复执行  name=hello_world
+
+# 验证效果
+python cli.py hello_world status
+# 如果暂停：runs 不再增长 + PAUSED 列显示 🟡 暂停
+# 恢复后：runs 继续增长 + PAUSED 列显示 ⬜ —
+```
+
+---
+
+### Step 6：一次性执行（不等常驻）
+
+如果只想让任务 **跑一次就返回结果**（不等它周期循环）：
+```bash
+python cli.py hello_world once
+# 🔵  一次性执行 hello_world ... (最多等 15s)
+# ✅  完成  result={'msg': 'hi', 'count': 5, 'at': 1734356123.45}
+```
+
+---
+
+### Step 7：停止 / 移除 / 清理
+
+```bash
+# 停止并移除（引擎没有只 stop 不 remove 的粒度）
+python cli.py hello_world stop
+# ✅ 已停止并移除  name=hello_world
+#     当前共 8 个服务在跑
+
+# 验证已移除（返回未找到）
+python cli.py hello_world status
+# ❌  服务 'hello_world' 未找到（共 8 个服务）
+
+# 便捷：重启（自动 stop + start）
+python cli.py hello_world restart
+
+# 引擎整体优雅停机
+python cli.py stop        # 读 PID 文件 → SIGTERM → 端口释放 → PID 清理
+```
+
+---
+
+### Step 8：热更新版本（改文件 → 不重启引擎）
+
+```bash
+# 修改 hello_world.py 里的默认 say_hello 值
+# 保存后触发扫描（需要引擎开了 --hot-registry）
+python cli.py discover
+
+# 注意：已在跑的实例不受影响——要让新版本生效：
+python cli.py hello_world stop            # 先停掉旧实例
+python cli.py hello_world start           # 用新版本重新启动
+```
+
+---
+
+### 全流程速查表（CLI 优先 · 真实输出已验证）
+
+| 阶段 | CLI 命令 | 真实输出 | curl 等价（远程服务器） |
+|------|----------|----------|----------------------|
+| 启动引擎 | `python cli.py run --http-port 8765 --api-port 8766 --no-hot-registry` | 8 个服务自动启动 | 同左（在引擎所在机器执行） |
+| 列出全部 | `python cli.py list` | 🟢 counter 🟢 hello_world ... 表格化 | `GET /api/v1/services` |
+| 单任务状态 | `python cli.py hello_world status` | NAME ALIVE PAUSED RUNS 表格 | `GET /api/v1/services/hello_world` |
+| 启动 | `python cli.py hello_world start` | ✅ 启动成功 name=hello_world | `POST /api/v1/services` |
+| 暂停 | `python cli.py hello_world pause` | ✅ 已暂停（下一个 idle 检查点生效） | `POST .../pause` |
+| 恢复 | `python cli.py hello_world resume` | ✅ 已恢复执行 | `POST .../resume` |
+| 一次性执行 | `python cli.py hello_world once` | ✅ 完成 result={...} | `POST /run` + `GET /run/{id}` |
+| 实时监控 | `python cli.py hello_world watch --interval 1` | 清屏每秒刷新（Ctrl+C 退出） | 循环 `GET /status` |
+| 停止并移除 | `python cli.py hello_world stop` | ✅ 已停止并移除 当前共 8 个服务在跑 | `DELETE /services/{name}` |
+| 重启（便捷） | `python cli.py hello_world restart` | stop + start | 手动先停再起 |
+| 强制扫描 | `python cli.py discover` | 扫描完成 generation=N | `POST /api/v1/discover` |
+| 可用类型 | `python cli.py types` | 8 个任务类型列表 | `GET /api/v1/task-types` |
+| 就绪检查 | `python cli.py status` | ✅ 引擎健康 + Ready checks | `GET /health` + `GET /ready` + `/status` |
+
+> 远程服务器上用 CLI：`ssh user@host 'python task_engine/cli.py list'`。curl 保留给没有 Python 环境或需要 REST API 的客户端。
+
+---
+
+## ① 写自定义任务的 4 步
+
+```python
+# tasks/my_task.py
+from task_engine import ThreadService
+
+class MyTask(ThreadService):
+    # ① 必须：设置 name 类属性（日志 / 监控 key）
+    name = "my_task"
+
+    # ② 可选：声明需要什么外部依赖
+    def __init__(self, *, my_db=None, interval_sec: float = 10.0, **kwargs):
+        super().__init__(**kwargs)
+        self.db = my_db
+        self.interval = interval_sec
+
+    # ③ 必须：实现核心逻辑
+    def run_once(self):
+        rows = self.db.query(...)
+        self.last_result = rows          # 监控会读到
+        self.logger.info("processed %d rows", len(rows))
+
+    # ④ 可选：控制跑多勤（默认 1.0s）
+    def idle_seconds(self) -> float:
+        return self.interval
+```
+
+完成。引擎自动发现、自动注入、自动启动。
+
+> 🔄 长期运行的引擎无需重启：新增 `.py` 放入 `--watch-dir`（或任务包目录），热发现会在 `--scan-interval` 内注册为新的任务类型版本。详见「动态任务注册」。
+
+| 你做 | 引擎自动做 |
+|------|-----------|
+| 在 `tasks/` 下放 .py | `discover_services()` 扫描 |
+| 设 `name = "xxx"` | 注册 + 监控 key + 日志命名 |
+| 实现 `run_once()` | 循环 + 异常捕获 + 指数退避 |
+| （可选）声明依赖参数 | `construct_service()` 反射注入 |
+| （可选）覆盖 `idle_seconds()` | 控制频率 |
+
+> 🔒 若任务需要被 `POST /api/v1/run`、NNG 或 Redis 一次性通道远程执行，必须在类上声明 `remote_invocable = True`；默认不可远程执行（见「安全边界」）。
+
+---
+
+## ② 依赖注入怎么玩
+
+引擎**只传构造器签名显式声明了的参数**。没声明的不会硬塞。
+
+```python
+# run.py 里准备的 deps 池
+deps = {
+    "weather_api": _MockWeatherAPI(),
+    "my_cache": {...},
+}
+
+# Service 构造器里声明了哪个，引擎就塞哪个
+class WeatherTask(ThreadService):
+    def __init__(self, *, weather_api=None, **kwargs): ...   # ✅ 拿到 weather_api
+
+class CounterTask(ThreadService):
+    def __init__(self, **kwargs): ...                       # ✅ 不拿 deps（不声明）
+```
+
+实战建议：
+- 简单任务：只留 `**kwargs`，不传 deps
+- 需要 DB/Redis：显式声明 `def __init__(self, *, db=None, **kwargs)`
+- 特殊配置：走 `settings` 参数（正式版是 frozen dataclass）
+
+---
+
+## ③ 监控任务状态（4 种方式）
+
+### 方式 1：CLI（最推荐 —— 自然语言 + 表格化 + 实时刷新）
+
+```bash
+# 引擎健康 + Ready checks + 所有服务列表（一行出全貌）
+python cli.py status
+
+# 只列服务表格（名称 / alive / paused / runs / errors / last_result）
+python cli.py list
+
+# 单个任务实时监控（每秒刷新，Ctrl+C 退出）
+python cli.py hello_world watch --interval 1
+
+# 单个任务健康快照
+python cli.py hello_world status
+
+# 远程服务器直接看
+python cli.py --health-url 10.0.0.5:8765 --api-url 10.0.0.5:8766 status
+
+# --- 引擎级运维（批量操作所有服务 / 进程级控制）---
+python cli.py pause          # 批量暂停所有服务（运维窗口前先停）
+python cli.py resume         # 批量恢复所有服务（运维完成后重启）
+python cli.py stop           # 优雅停止引擎进程（PID → SIGTERM → 超时 SIGKILL）
+```
+
+> CLI 内部归一化了 HealthServer `/status` 和 APIServer `/services` 两种结构，下游只处理 dict/table。全局参数见 [📟 CLI 完整命令速查（必读）](#-cli-完整命令速查必读)。
+
+### 方式 2：HTTP 端点（curl / 第三方监控集成）
+
+```bash
+# 所有端点 GET，返回 JSON
+curl http://127.0.0.1:8765/health    ← 依赖连通性探活
+curl http://127.0.0.1:8765/status    ← 各服务实时状态（最常用）
+curl http://127.0.0.1:8765/ready     ← 综合就绪检查（进程+所有服务+NNG+Redis）
+curl http://127.0.0.1:8765/metrics   ← Prometheus exposition 格式（可接 Grafana / Prometheus）
+```
+
+> 🔒 `auth_token` 为空且绑定非回环地址（`0.0.0.0` / `::` 等）时，`/status` 与 `/metrics` 将返回 401。建议部署时设置 `--auth-token`。
+
+`/status` 返回（真实字段已补全）：
+```json
+{
+  "count": 3,
+  "services": {
+    "counter": {"alive": true, "runs": 2, "errors": 0, "paused": false, "last_result": null},
+    "weather": {"alive": true, "runs": 2, "errors": 1, "paused": false, "last_result": {"city": "Beijing", "temp": 22}}
+  }
+}
+```
+
+| 字段 | 含义 |
+|------|------|
+| `alive` | 线程（或子进程）是否在跑 |
+| `runs` | run_once() 调用次数 |
+| `errors` | 累计异常次数 |
+| `paused` | 当前是否处于暂停状态（ThreadService 下一个 idle 检查点生效；ProcessService 通过 Pipe 下发立即生效） |
+| `last_result` | 最近一次 run_once() 的产物（可为 null） |
+
+### 方式 3：编程轮询
+
+```python
+from task_engine import construct_service, discover_services
+
+svc = construct_service(discover_services()[0])
+svc.start()
+
+while True:
+    print(svc.alive, svc.run_count, svc.last_result)
+    time.sleep(2)
+```
+
+### 方式 4：`monitor.py`
+
+```bash
+python monitor.py    # 2s 刷新一次的简易面板（CLI watch 更方便）
+```
+
+---
+
+## ④ 引擎生命周期 & 错误恢复
+
+```
+  start() ──→ Thread 跑 ──→ run_once() ──→ idle_seconds() ──→ stop()
+                              │                    │              │
+                              │                    ↓              └─ stop_event.set()
+                              └── 异常 → 退避 → Event.wait()           └─ join(10s)
+                                  (delay × 2^n, 上限 30s)
+```
+
+### 可调参数
+
+```python
+ThreadService(
+    name="my_task",
+    stop_timeout=10.0,        # stop() 等多久（默认 10s）
+    max_backoff_seconds=30,   # 连续错误退避上限（默认 30s）
+    recovery_on_success=True  # 成功后清零连续错误计数（默认 True）
+)
+```
+
+### 错误行为
+
+| 场景 | 引擎行为 |
+|------|---------|
+| run_once() 抛异常 | error_count++, 连续错误计数++, delay 指数退避 |
+| 连续错误 | delay = min(delay × 2^n, max_backoff), n 从 1 到 5 |
+| 成功执行 | 连续错误计数清零（recovery_on_success=True） |
+| stop() 信号 | Event.set → wait 立即返回 → 不额外等 idle |
+| 线程 10s 内不退出 | daemon 线程被放弃，进程照退 |
+
+---
+
+## ⑤ 编程启动（不跑 run.py）
+
+```python
+import signal, sys, time
+from task_engine import HealthServer, construct_service, discover_services
+
+descriptors = discover_services()
+services = [construct_service(d, extra_deps={
+    "weather_api": _MockWeatherAPI(),
+    # 正式版多几个: db=..., snapshots=..., outputs=..., calendar=..., settings=...
+}) for d in descriptors]
+
+health = HealthServer(services, host="0.0.0.0", port=8765)
+health.start()
+
+for svc in services: svc.start()
+
+def _shutdown(*_):
+    for svc in services: svc.stop()
+    health.stop()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _shutdown)
+signal.signal(signal.SIGINT, _shutdown)
+
+while True: time.sleep(1)
+```
+
+---
+
+## 🛰️ 远程链路：Redis Stream / NNG（可跨机）
+
+**结论：传输、执行、结果回传三条链路都已实现，并已用真实 Redis 与 pynng 本机端到端验证。**
+本轮补齐了生产入口的接线：`run.py` 之前只能用 `demo.py` 起 Consumer，且 NNG 默认不回传结果；现在两条链路都能直接在引擎进程里启用。
+
+### 能力状态
+
+| 链路 | 提交 | 执行 | 结果回传 | 可靠性 | 鉴权 |
+|---|---|---|---|---|---|
+| HTTP `POST /api/v1/run` | ✅ | ✅ | ✅ `GET /run/{task_id}` | 内存 + 可选 SQLite 持久队列 | Bearer token |
+| **Redis Stream** | ✅ `XADD` | ✅ `RedisConsumerTask` | ✅ `XADD` 结果流（按 `request_id` 过滤） | ✅ PENDING + autoclaim + 死信流 | Redis 密码 / ACL |
+| **NNG PULL→PUB** | ✅ `Push0` | ✅ `NngConsumerTask` | ✅ 结果 PUB（必须显式 `--nng-result-pub`） | ❌ 无持久化 / 无 ACK | ❌ 无（可信内网 / VPN） |
+| NNG REP 控制面 | `list/pause/resume/term/query` | — | ✅ REP 同步回复 | — | `--auth-token` |
+
+### 启动引擎（服务端，本机或远程电脑）
+
+```bash
+cd task_engine
+
+# A. Redis Stream 入口
+python run.py --http-port 8765 --api-port 8766 \
+  --redis-stream-url 'redis://:PASSWORD@127.0.0.1:6379/0' \
+  --redis-stream smoke:run_requests \
+  --redis-group smoke-grp \
+  --redis-result-stream smoke:results
+
+# B. NNG 入口（16400 收任务，16401 回结果）
+python run.py --http-port 8765 --api-port 8766 \
+  --nng-bind 'tcp://*:16400' \
+  --nng-result-pub 'tcp://*:16401'
+```
+
+| 参数 | 作用 | 默认 |
+|---|---|---|
+| `--redis-stream-url` | 启用 Redis Stream 入口（**独立于**协调模式 `--redis-url`） | 关闭 |
+| `--redis-stream` / `--redis-group` | 任务 Stream / Consumer Group | `task_engine:run_requests` / `task-engine-grp` |
+| `--redis-result-stream` | 结果 Stream | `task_engine:results` |
+| `--nng-bind` | 启用 NNG 入口（PULL 或 SUB bind） | 关闭 |
+| `--nng-result-pub` | 结果 PUB bind；**不填则只执行、不回传** | 关闭 |
+| `--nng-socket-type` | `pull`（可靠/背压）或 `sub`（广播） | `pull` |
+
+> 启动期 fail-loud：依赖未安装、Redis 连不上、端口 bind 失败都会直接退出并打印原因，不会静默降级成“只跑本地任务”。
+
+### 客户端（本地或另一台电脑）
+
+```bash
+# Redis：pip install redis
+python examples/remote/redis_client.py \
+  --redis-url 'redis://:PASSWORD@SERVER_IP:6379/0' \
+  --stream smoke:run_requests --result-stream smoke:results --count 5
+
+# NNG：pip install pynng
+python examples/remote/nng_client.py --host SERVER_IP --count 5
+
+# 一键冒烟（HTTP 走 nginx:80 + NNG 任务通道）
+python3 tests/remote_task.py --host 10.66.0.2
+```
+
+真实输出（本机验证）：
+
+```text
+→ 已提交 3 个任务到 smoke:run_requests (class=...HelloWorldTask, 期望=done)
+✅ smoke-f071df34ae14 status=done latency=1.1ms result={"msg": "remote-smoke", "count": 1, ...}
+✅ PASS  3/3 收到结果, 0 个不符合预期
+```
+
+错误回传也验证过（类不存在 → `status=error`）：
+
+```bash
+python examples/remote/redis_client.py --class no.such.Class --expect-status error
+# ✅ smoke-... status=error latency=1.1ms result=unknown task class: no.such.Class
+```
+
+NNG 客户端在无引擎监听时会明确失败（退出码 2），不会假装成功。
+
+### 消息协议（自己写客户端时照这个发）
+
+请求体（Redis 放在 `json` 字段；NNG 直接发 UTF-8 JSON）：
+
+```json
+{
+  "class": "task_engine.tasks.hello_world.HelloWorldTask",
+  "kwargs": {"say_hello": "hi"},
+  "request_id": "任意唯一字符串"
+}
+```
+
+结果体：
+
+```json
+{"request_id": "...", "status": "done", "result": {"...": "..."},
+ "error": null, "error_type": null}
+```
+
+- Redis 结果流字段：`request_id` / `class` / `status` / `result`(JSON 字符串) / `error` / `finished_at`。
+- NNG 结果帧：`request_id` / `status` / `result` / `error` / `error_type`。
+- 只执行 `remote_invocable = True` 的任务类；其余返回 `ClassNotAllowed`。
+
+### 边界与注意事项（重要）
+
+- **幂等**：Redis 链路是 at-least-once（60s 未 ACK 会被 autoclaim 重投）；任务必须幂等或用 `request_id` 去重。NNG 无持久化，引擎崩溃时在途消息会丢。
+- **结果关联**：Redis 结果是**共享流**（`maxlen=10000`），客户端必须按 `request_id` 过滤；`reply_to` 字段目前未实现，不能指定每请求独立结果流。
+- **NNG 安全**：数据面没有鉴权与加密，只允许可信内网；跨公网请套 VPN / SSH 隧道，并在防火墙只放通 16400/16401。
+- **NNG PUB/SUB**：客户端先 `subscribe` 再发送，并预热 0.5s（`--warmup`）；PUB 对慢订阅者不保证不丢首批结果。结果发送超时 2s，避免慢订阅者阻塞消费线程。
+- **中断退出**：`tests/remote_task.py` 的 NNG 接收最多阻塞 500ms，Ctrl+C 可在 1s 内退出并关闭 socket；旧版 `runner_new.py` 客户端没有 send_timeout，对端未启动时会卡死，请勿再用。
+- **并发模型**：单个 Consumer 在 `run_once` 内逐条 `dispatch`；横向扩展靠多实例（Redis 同一 Group 的不同 consumer 会自动分流），不是单实例并行。
+- **远程执行环境**：任务类必须在**服务端**可导入（`--tasks-package` 或工作目录内），客户端只发类路径与 kwargs。
+
+---
+
+## 🔧 从 stock_services 正式版迁移
+
+正式版多 5 个可注入依赖（和 sample 完全兼容）：
+
+| 依赖 | 说明 | 注入方式 |
+|------|------|---------|
+| `db` | SQLAlchemy Database 封装 | `def __init__(self, *, db=None, ...)` |
+| `snapshots` | Redis SnapshotStore | `def __init__(self, *, snapshots=None, ...)` |
+| `outputs` | Redis OutputStore | `def __init__(self, *, outputs=None, ...)` |
+| `calendar` | TradingCalendar | `def __init__(self, *, calendar=None, ...)` |
+| `settings` | Settings 单例 | `def __init__(self, *, settings=None, ...)` |
+
+runner.py 构造时一次性注入：
+```python
+construct_service(d, db=db, snapshots=snapshots, outputs=outputs, calendar=calendar, settings=settings)
+```
+
+---
+
+## 🔐 安全边界（H-1 / H-2）
+
+- **远程执行白名单**：只有声明 `remote_invocable = True` 的 `ThreadService` 子类，才能被 `dispatch()`（Transport 层）或 APIServer 按类路径实例化执行；其余返回 `ClassNotAllowed`。`kwargs` 必须是字符串键的 dict。注意三条执行路径的白名单校验位置不同：NNG Consumer / Redis Consumer 走 `transport.dispatch()`（严格按 remote_invocable 判定），APIServer 的 `POST /run` 走 `_load_task_class()` 内部白名单（同规则），APIServer 的 `POST /services` 走 HotTaskRegistry 或 reflection 白名单（同规则）。
+- **读接口鉴权**：`/api/v1/*` 的 GET 与写接口一致校验 token；仅 `/api`、`/api/v1`、`/api/v1/` 三个发现入口公开。
+- **空 token 限制**：`auth_token` 为空时 APIServer 只允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`），绑定 `0.0.0.0` 等非回环地址会拒绝启动。
+- **HealthServer 鉴权**：`/health`、`/ready` 保持公开；`/status`、`/metrics` 在设置 `auth_token` 时需 `Authorization: Bearer` 或 `X-Auth-Token`。空 token 时仅回环可读，非回环返回 401（不泄露 `last_result`）。
+- **桥接层**（adapter/bridge.py）：sample 与正式版 `stock_services` 的依赖适配层。sample 版本无外部依赖（零 MySQL / Redis / Tushare），正式版在 `construct_service()` 时一次性注入 `db / snapshots / outputs / calendar / settings` 等依赖；未显式声明的参数不会被塞进构造器。
+
+---
+
+## 🛡 运行容错（M-1～M-5）
+
+- **毒消息**：Redis 消费遇到坏 JSON 会记录并 ACK；合法 JSON 但非对象或构造失败会写入 `<stream>:dead` 死信 Stream 后 ACK，不再被 autoclaim 无限重投。
+- **停机**：`APIServer.stop()` 使用有界等待（5s）+ `cancel_futures`，未完成任务标记为 `ServerShutdown` error，不会无限挂起。
+- **背压**：一次性执行待处理上限为 32，超过返回 HTTP 429。
+- **重启保护**：`ThreadService.stop()` 超时后保留线程引用并拒绝再次 `start()`，需重建实例。
+- **列表并发**：服务列表迭代统一做快照，避免动态增删时 `RuntimeError`。
+- **任务查询与指标**：`TaskManager.get_task()` 直接返回 `result`；指标口径统一为 `tasks_total == entry_count == status_sum`（当前条目数），累计注册数见 `tasks_registered_total`。
+
+---
+
+## 🔄 动态任务注册（热发现）
+
+引擎运行期每 `--scan-interval` 秒扫描任务目录，无需重启即可注册新任务：
+
+| 文件变化 | 引擎行为 |
+|---|---|
+| 新增 `.py` | 加载为新任务类型（`active`），进入任务池 |
+| 修改 `.py` | 以新版本加载；旧实例继续用旧代码，新实例自动用最新版本（滚动升级） |
+| 删除 `.py` | 标记 `missing`，不自动停止已运行实例 |
+| 文件报错 | 记录到 `errors`，不影响其他任务 |
+
+```bash
+python run.py --api-port 8770 --auth-token *** \
+    --watch-dir /data/tasks --scan-interval 2
+```
+
+```bash
+# 放入 /data/tasks/my_task.py 后：
+curl -H "Authorization: Bearer ***" localhost:8770/api/v1/task-types
+curl -X POST -H "Authorization: Bearer ***" localhost:8770/api/v1/discover
+curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" \
+     -d '{"name":"my_task","class":"my_task"}' localhost:8770/api/v1/services
+```
+
+| 控制 | 接口 | 说明 |
+|---|---|---|
+| 类型 / 版本 / 状态 | `GET /api/v1/task-types` | 含 `active` / `superseded` / `missing` 状态 |
+| 立即扫描 | `POST /api/v1/discover` | 强制刷新一次目录扫描 |
+| 注册并启动 | `POST /api/v1/services` | 动态实例化 + start() + 加入 services 列表 |
+| 暂停 / 恢复 | `POST .../pause`、`.../resume` | 仅对已运行实例生效；pause 让线程跳过 run_once（keep-alive） |
+| 停止 | `POST /api/v1/services/{name}/terminate` 或 `DELETE .../{name}` | **两种等价**：stop() + services.remove()（彻底从列表清理，无"只 stop 不 remove"端点） |
+| 运行状态 / 结果 | `GET /api/v1/services`、`/services/{name}` | 实时 snapshot（alive / runs / errors / paused / last_result） |
+| 一次性执行 | `POST /api/v1/run` + `GET /api/v1/run/{task_id}` | 后台 ThreadPoolExecutor 执行，返回 task_id |
+| 一次性任务列表 / 查询 | `GET /api/v1/tasks`、`/api/v1/tasks/{id}` | TaskManager 状态机视图（6 状态 + 结果） |
+
+约束：
+
+- 只扫描显式目录的**直接子文件**；任务文件请使用绝对导入（如 `from task_engine import ThreadService`）。
+- 修改文件不会替换已运行实例；通过「删除旧实例 → 注册新实例」完成滚动升级。
+- 生产环境务必设置 `--auth-token`；`--auto-start-new` 默认关闭（新任务仅注册，不自动启动）。
+- 热加载代码与引擎同进程运行，`--watch-dir` 必须是可信目录。
+
+---
+
+## 🏛 分层架构：通用核心 + 业务扩展
+
+### 依赖方向
+
+```
+业务层 business/*
+      │  只通过 core 暴露的契约挂载（Extension / EventBus / RouteRegistry）
+      ▼
+核心层 core/   （任务生命周期 / 调度 / 事件分发 / 扩展机制 / 监控）
+```
+
+三条硬规则：
+
+1. **core 不 import business**，也没有任何具体业务标识（由 `tests/test_core_purity.py` 守护）。
+2. 业务包可以依赖 core，反向依赖禁止。
+3. 新增业务只新增业务包 + `--extension` 参数，不改核心代码。
+
+### 核心层职责
+
+| 能力 | 核心入口 | 说明 |
+|---|---|---|
+| 任务生命周期 | `core/base.py` / `process_service.py` / `worker*.py` | 线程、子进程、Worker 池三种执行形态 |
+| 调度与可靠性 | `core/job_queue.py` | 持久队列、优先级、租约续期、重试、死信、崩溃恢复 |
+| 任务状态机 | `core/task_manager.py` / `transport.py` | 一次性任务状态迁移与统一请求/响应 |
+| 事件定义与分发 | `core/events.py` | 主题注册、单调序号、有界重放、按 key 合并、显式 Gap |
+| 实时输出 | `core/sse.py` | 通用 SSE 帧输出，不含业务字段 |
+| 扩展机制 | `core/extensions.py` | `Extension` 契约、`RouteRegistry`、`load_extensions` |
+| 监控与历史 | `core/health.py` / `history.py` | 健康检查、Prometheus 指标、运行历史 |
+
+### 扩展机制
+
+业务扩展继承 `core.extensions.Extension`，按需覆盖 5 个钩子：
+
+| 钩子 | 调用时机 | 用途 |
+|---|---|---|
+| `register_cli(parser)` | 完整参数解析前 | 注册业务自己的命令行参数 |
+| `register_routes(ctx)` | APIServer 启动前 | 把 HTTP 路由写入 `ctx.routes` |
+| `start(ctx)` | 服务启动前 | 构建业务运行时、订阅事件、启动后台线程 |
+| `stop()` | 停机第一步 | 停止业务线程、取消未完成的外部操作 |
+| `status()` | 启动日志 / 排障 | 返回业务自检信息 |
+
+```python
+from task_engine import Extension
+
+
+class MyExtension(Extension):
+    name = "my"
+
+    def register_routes(self, ctx):
+        ctx.routes.add("GET", "/api/v1/my/status", self._status)
+
+    def start(self, ctx):
+        ctx.event_bus.register_topic("my.events", history=1000)
+
+    def _status(self, handler, path):
+        handler._send_json(200, {"ok": True})
+
+
+EXPORT = MyExtension
+```
+
+加载方式：
+
+```bash
+python cli.py run --http-port 8765 --api-port 8766 \
+  --extension task_engine.business.trading
+# 也支持显式类名：--extension my.pkg:MyExtension
+```
+
+行为约定：
+
+- 扩展在完整参数解析前加载，因此它可以注册自己的 `--xxx` 参数；`cli.py run` 会自动透传。
+- 扩展路由在内置路由之后、404 之前匹配，支持精确路径与 `path/` 前缀；**同样先经过统一鉴权**。
+- 扩展加载失败 → 启动直接报错退出（配置问题要显式暴露）。
+- 扩展启动失败 → 记录异常并继续运行冷路径；其路由返回 503，不会静默假装成功。
+- 停机时先 `stop()` 扩展，再停服务，最后停 API。
+
+### 通用事件总线
+
+核心只提供机制，订阅语义由业务选择：
+
+```python
+from task_engine import get_event_bus
+
+bus = get_event_bus()
+bus.register_topic("my.events", history=1000, max_subscribers=64)
+
+bus.publish("my.events", {"k": "v"}, key="k1")          # key 供合并/路由使用
+
+sub = bus.subscribe("my.events", conflate_key="k")      # 同 key 只留最新
+batch = sub.poll(1.0)
+batch.events     # 实际投递的事件
+batch.gaps       # 落后于重放窗口时的显式缺口
+batch.dropped    # 被合并掉的条数（按 key）
+```
+
+| 能力 | 说明 |
+|---|---|
+| 顺序号 | 每个主题单调递增 `seq`，可直接作为 SSE 的 `id` |
+| 重放 | `subscribe(last_event_id=n)` 从 `n+1` 续传；超出保留窗口返回 `Gap`，不静默跳过 |
+| 合并 | `conflate_key="symbol"` 时同一 key 的积压折叠为最新一条，`dropped` 计数 |
+| 初始快照 | `latest=True` 时连接即拿到窗口内每个 key 的最新值 |
+| 上限 | 主题级 `max_subscribers`，超限由业务返回 429 |
+
+边界：事件只存在进程内，重启即丢失；需要跨机/持久重放时由业务层接 Redis Stream，核心不引入该依赖。
+
+### 业务层：交易热路径（`business/trading`）
+
+```bash
+python cli.py run --http-port 8765 --api-port 8766 \
+  --extension task_engine.business.trading \
+  --trading-redis-url 'redis://:PASSWORD@127.0.0.1:6379/0'
+# 默认 dry-run：只产生决策事件；确认后加 --trading-live 才写订单流
+```
+
+数据流：
+
+```
+Redis Pub/Sub (md:ticks) ──► tick feed ──► runtime.on_tick（单线程串行）
+                                  │            ├─► 规则评估 → OrderExecutor 有界队列
+                                  │            │        └─► Redis Stream trading:orders
+                                  │            └─► EventBus(market.ticks) ─► SSE /stream/ticks
+                                  └─ 重连时读 md:last:{symbol} 快照恢复
+OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
+```
+
+规则示例：
+
+```json
+{"symbol":"600519.SH","account":"acc","side":"long","qty":100,
+ "entry_price":100,"stop_loss":95,"trailing_distance":5}
+```
+
+| 端点 | 说明 |
+|---|---|
+| `POST /api/v1/trading/rules` | 注册规则（多空、止损、止盈、移动止损，至少一项触发条件） |
+| `GET /api/v1/trading/rules` | 规则列表与触发状态 |
+| `DELETE /api/v1/trading/rules/{id}` | 删除规则 |
+| `GET /api/v1/trading/state` | 运行状态（feed 状态、决策数、队列深度、是否 dry-run） |
+| `POST /api/v1/trading/halt` / `resume` | 刹车 / 恢复 |
+| `GET /api/v1/stream/ticks?symbols=A,B` | tick SSE（按 symbol 合并） |
+| `GET /api/v1/stream/orders?client_id=acc&last_event_id=n` | 订单事件 SSE（可重放） |
+
+安全与恢复：
+
+- 默认 **dry-run**；`--trading-live` 才写 `trading:orders`。
+- 订单发送走有界队列（默认 1000）+ 每秒限速（默认 50）；队列满或 Redis 写失败立即 `halt`，不静默丢单。
+- `client_order_id = intent_id`，网关重发可幂等去重。
+- 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账。
+- 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
+- 重连 Redis 后先读最新快照再续订，避免价格空窗。
+
+边界：规则自带入场价/数量，引擎不维护真实持仓；券商回报、持仓对账、订单流消费组由交易网关负责。评估是单进程单线程，保证顺序但不做多核扩展。
+
+### 接入一个新业务（不改核心）
+
+1. 新建 `task_engine/business/<name>/`，实现 `Extension` 子类并导出 `EXPORT`。
+2. 在 `register_cli` 注册业务参数，在 `register_routes` 注册业务路径，在 `start` 构建运行时并订阅/发布自己的事件主题。
+3. 启动时加 `--extension task_engine.business.<name>`。
+4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
+
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（12）覆盖交易链路。全量套件当前为 `127 passed / 7 skipped`。
+
+---
+
+## 🧊 子进程隔离
+
+把任务放到独立子进程执行，父引擎只做监督，任务崩溃不会带走引擎：
+
+```bash
+python run.py --isolation --watch-dir /data/tasks
+```
+
+| 方式 | 用法 |
+|---|---|
+| 全局隔离 | `--isolation`（所有任务走子进程） |
+| 单任务隔离 | 任务类声明 `process_isolated = True` |
+| API 指定 | `POST /api/v1/services` body 增加 `"isolation": true` |
+
+行为：
+
+- 子进程异常 / `os._exit` / 崩溃后按指数退避自动重启（默认最多 5 次）
+- `pause / resume / stop` 通过 Pipe 下发；`stop` 超时后 SIGTERM → SIGKILL
+- `snapshot` 增加 `mode=process`、`pid`、`restarts`、`last_error`、`started_at`
+- 子进程每 5s 心跳；超时由父进程判定并重启
+
+约束：
+
+- 入口脚本必须有 `if __name__ == "__main__":` 保护（`spawn` 会重新导入主模块）
+- 传给任务的 `kwargs` 必须可 pickle；子进程与父进程不共享内存状态
+- 这是**故障隔离**，不是安全沙箱；不可信代码请使用容器/独立节点
+
+---
+
+## 🧵 Manager + Worker 进程（Phase 1/2）
+
+默认仍是单进程多线程；加 `--worker-process` 后，Manager 只保留管理面，任务放进 Worker 子进程。Phase 2 支持按负载自动扩到 2 个 Worker：
+
+```bash
+python cli.py run --worker-process --http-port 8765 --api-port 8766 --daemon
+```
+
+```text
+Manager（API / Health / 热发现 / 监督 / 扩缩器）
+   ├── Worker-1（默认）
+   └── Worker-2（CPU 持续超阈值时按需创建）
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--worker-max` | 4 | Worker 上限（不超过 CPU 核数） |
+| `--worker-scale-up-cpu` | 75 | 扩容 CPU 阈值（%） |
+| `--worker-scale-down-cpu` | 35 | 缩容 CPU 阈值（%） |
+| `--worker-scale-up-windows` | 3 | 连续多少个采样窗口超阈值才扩容 |
+| `--worker-scale-up-tasks` | 0 | 任务数达到该值且 CPU 超过缩容阈值时扩容；0=关闭 |
+| `--worker-sample-interval` | 5 | 负载采样间隔（秒） |
+| `--worker-scale-cooldown` | 60 | 两次扩缩之间的冷却（秒） |
+| `--worker-scale-down-idle` | 600 | 低负载持续多久后缩容（秒） |
+
+行为：
+
+- Health / API / 热发现仍在 Manager，重任务不会拖慢管理面
+- Worker 每 1s 心跳；崩溃后自动重启（最多 3 次，指数退避），任务随之恢复
+- `pause / resume / stop / once`、动态注册、`POST /run` 都会转发给对应 Worker，CLI 用法不变
+- 扩缩按「最近耗时 / 间隔」估算任务利用率，优先迁移最重的任务；迁移顺序是 `stop(source) → create(target)`，失败自动回滚
+- 缩容先排空 Worker 再退出；迁移中的等待受任务 `stop_timeout` 约束
+- 运行历史由 Worker 写入（环境变量继承），`--history-db` 照常生效
+- `GET /api/v1/workers` 查看 Worker 数量、PID、CPU 与承载任务
+- 日志中 Worker 行带 `[worker:<pid>]` 前缀
+
+约束：
+
+- 只做同机多进程，不做跨机分布式调度；跨机请用 `--coordination`
+- 不能与 `--coordination`、`--isolation` 同时使用（会拒绝或忽略）
+- Worker 内重建依赖（当前内置 `weather_api`）；自定义不可 pickle 依赖需在 `core/worker.py` 的 `_build_deps()` 注册
+- 任务迁移依赖 `stop → start`，有状态任务请自行实现幂等/恢复；迁移期间该任务短暂停跑
+- Manager 退出前会先停任务再关 Worker；`SIGKILL` Worker 可由监督线程拉起
+
+---
+
+## 💾 一次性任务持久队列（Phase 3）
+
+`POST /api/v1/run` 不再只存在内存：默认写入 SQLite `task_io_logs/jobs.db`，Manager 崩溃重启后继续执行。
+
+```bash
+python cli.py run --job-db task_io_logs/jobs.db --job-max-attempts 3 --daemon
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--job-db` | `task_io_logs/jobs.db` | 队列路径；传 `off` 关闭（退回内存模式） |
+| `--job-concurrency` | 8 | 同时执行的一次性任务数（I/O 型可继续调高） |
+| `--job-lease` | 300 | 任务租约秒数；执行中会自动续租 |
+| `--job-max-attempts` | 3 | 最大尝试次数，超过进入死信 |
+
+接口：
+
+```bash
+# 入队，立即返回 task_id
+curl -X POST http://127.0.0.1:8766/api/v1/run \
+  -d '{"class":"task_engine.tasks.image_proc.ImageProcTask","kwargs":{"threshold":128}}'
+
+curl http://127.0.0.1:8766/api/v1/run/<task_id>   # pending / in_progress / done / error
+curl http://127.0.0.1:8766/api/v1/jobs?limit=20   # 最近任务（含死信）
+```
+
+> `{"service": "..."}` 表示执行已注册实例，不接受 `kwargs`（传了会返回 400）；需要覆盖参数请用 `class` 路径。参数契约校验失败同样直接返回 400，不会入队。
+
+### 任务排队、优先级与死信恢复
+
+这里的“单任务为主”指的是**不提供 DAG / 任务链 / 上下游依赖编排**；队列、优先级、重试和死信恢复是具备的。
+
+任务等级固定为四个，重要程度递增：
+
+| level | 内部 priority | 用途 |
+|---|---:|---|
+| `low` | 10 | 可延迟的后台任务 |
+| `normal` | 0 | 默认等级 |
+| `high` | 20 | 重要任务 |
+| `emg` | 30 | 紧急任务，下一执行槽优先 |
+
+- 入队使用 `level`；相同等级按入队时间 FIFO
+- **队列按等级顺序排序，再按 priority 排序**；因此即使 `low=10 > normal=0`，`normal` 仍优先于 `low`
+- `priority` 仍保留，用于同等级内的自定义排序；`level` 与 `priority` 同时出现会返回 400
+- 待执行任务可通过 API 调整等级，实现“插队”
+- 失败任务超过 `--job-max-attempts` 后进入死信；可按状态筛选并手动重新入队
+
+```bash
+# 紧急任务入队
+curl -X POST http://127.0.0.1:8766/api/v1/run \
+  -d '{"class":"task_engine.tasks.image_proc.ImageProcTask","level":"emg","kwargs":{"threshold":128}}'
+
+# 查看死信
+curl 'http://127.0.0.1:8766/api/v1/jobs?status=dead&limit=20'
+
+# 调整待执行任务等级（运行中/终态返回 409）
+curl -X POST http://127.0.0.1:8766/api/v1/jobs/<task_id>/priority \
+  -d '{"level":"high"}'
+
+# 死信重新入队（重置 attempts，保留 max_attempts）
+curl -X POST http://127.0.0.1:8766/api/v1/jobs/<task_id>/retry -d '{}'
+```
+
+`GET /api/v1/run/{task_id}` 和 `GET /api/v1/jobs` 会返回 `level` 与内部 `priority`。死信任务的错误类型会保留在 `error.type`，完整异常只写服务端日志；`GET /api/v1/jobs?status=dead` 可用于告警或人工恢复。
+
+### 异步 I/O 任务
+
+`ThreadService.run_once` 可以直接写成 `async def`：
+
+```python
+import asyncio
+from task_engine import ThreadService
+
+
+class AsyncFetchTask(ThreadService):
+    name = "async_fetch"
+    remote_invocable = True
+    interval_seconds = 3600
+
+    async def run_once(self):
+        await asyncio.sleep(0.2)      # 或 await 异步 HTTP / DB 客户端
+        return {"ok": True}
+```
+
+引擎通过 `execute_once()` 在任务线程内用独立事件循环执行协程；并发度仍由 `--job-concurrency` 控制。例如 8 个异步 I/O 任务可以并发等待，不需要把整个引擎改成 asyncio。
+
+仓库内置示例见 `tasks/async_io.py`：并发请求本机 `/health`，返回 `requests/ok/failed/elapsed_ms`；可用 `url`、`requests`、`concurrency`、`timeout` 参数调整。
+
+注意：
+
+- 不要复用创建在其他事件循环里的客户端；在 `run_once` 内创建，或使用线程/循环安全的连接池
+- 这是“线程 + 每任务独立事件循环”，不是单一共享事件循环；数千级 async 并发仍应选 ARQ / Taskiq
+- 纯 CPU 的 async 函数不会因为 `async` 获得并行；CPU 任务仍应使用 `--worker-process` 或 `--isolation`
+
+语义与恢复：
+
+- **at-least-once**：崩溃恢复可能重复执行，业务侧需幂等
+- 租约过期自动回队；`lease_token` 栅栏保证旧执行者不能覆盖新结果
+- 失败按 5s、10s… 指数退避重试；超过 `--job-max-attempts` 标记 `dead`
+- Manager 启动时回收上次遗留的 `running` 任务；Worker 崩溃时 RPC 失败会触发重试
+- 协调模式（`--coordination`）下禁用本地队列，避免多实例重复消费
+
+---
+
+## 🏭 长期稳定运行（单机生产部署）
+
+单机长期运行推荐用 systemd 托管**前台进程**，不要依赖 `--daemon` 作为守护器。示例见 [deploy/task-engine.service.example](deploy/task-engine.service.example)。
+
+```bash
+# 如运行用户不存在（示例用户名 taskengine）
+sudo useradd --system --home /var/lib/task-engine --shell /usr/sbin/nologin taskengine
+sudo cp deploy/task-engine.service.example /etc/systemd/system/task-engine.service
+# 按实际用户、路径修改 User/Group/ExecStart 后：
+sudo systemctl daemon-reload
+sudo systemctl enable --now task-engine
+```
+
+关键点：
+
+- `Restart=always`：主进程异常退出后自动拉起
+- `StateDirectory` / `LogsDirectory`：SQLite 和日志放在持久目录
+- `/ready` 覆盖进程、所有服务、NNG、Redis；监控系统发现非 200 应告警
+- Worker 连续崩溃 3 次会放弃，此时进程仍在但 `/ready` 为 false，需要外部告警介入
+- 单机不需要 `--coordination`；不要用 `--job-db off`，否则失去崩溃恢复
+
+### 日志
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--log-file` | daemon 下 `task_io_logs/task_engine_<port>.log` | 日志路径；前台传入时同时保留控制台输出 |
+| `--log-max-bytes` | 10 MB | 单文件大小上限；0 表示不轮转 |
+| `--log-backups` | 5 | 轮转保留份数 |
+
+systemd 场景也可以不传 `--log-file`，由 `StandardOutput=journal` 统一交给 journald。
+
+### SQLite 维护
+
+引擎已经自动裁剪历史（每服务 500 条）和终态任务（2000 条）。建议每天低峰期做一次 checkpoint + 一致性备份：
+
+```bash
+python scripts/db_maintenance.py \
+  --job-db task_io_logs/jobs.db \
+  --history-db task_io_logs/run_history.db \
+  --backup-dir /var/backups/task_engine --keep 7
+```
+
+cron 示例：
+
+```cron
+0 4 * * * cd /opt/plugins/task_engine && /opt/plugins/env/bin/python scripts/db_maintenance.py --backup-dir /var/backups/task_engine --keep 7 >> /var/log/task-engine/maintenance.log 2>&1
+```
+
+脚本使用 SQLite backup API，可在引擎运行时执行；`--checkpoint-mode PASSIVE` 避免阻塞正常写入。
+
+### 推荐启动参数
+
+```bash
+python run.py --http-port 8765 --api-port 8766 \
+  --job-db /var/lib/task-engine/jobs.db \
+  --history-db /var/lib/task-engine/run_history.db \
+  --log-file /var/log/task-engine/engine.log \
+  --worker-process --worker-max 4
+```
+
+- 纯 I/O、轻量周期任务：可以去掉 `--worker-process`
+- 图像处理/CPU 重任务：保留 Worker 池，或改用 `--isolation`
+- 任务文件稳定后加 `--no-hot-registry`，减少运行期扫描；需要热插拔时保留默认
+- 一次性任务默认 `at-least-once`，业务侧需保证幂等
+
+---
+
+## 🌐 多实例部署（多实例协调，已落地）
+
+完整设计见 📄 [docs/multi-instance-coordination.html](docs/multi-instance-coordination.html)。
+控制面写 Redis `desired` 状态，Leader 负责分配与滚动，实例 Agent 幂等收敛；任务统一由 `ProcessService` 隔离运行。执行语义为 **at-least-once**，业务侧需保证幂等。
+
+> 协调模式需要额外安装 Redis 客户端：`pip install redis`。引擎核心（单机模式）仍然零外部依赖。
+
+### 启动
+
+```bash
+# 节点 A（多节点同命令；instance-id 默认 hostname-pid，建议显式固定）
+python run.py --coordination --redis-url redis://127.0.0.1:6379/0 \
+    --instance-id node-a --zone az1 --capacity 16 \
+    --http-port 8765 --api-port 8771
+
+# 节点 B（同机验证时错开健康与 API 端口）
+python run.py --coordination --redis-url redis://127.0.0.1:6379/0 \
+    --instance-id node-b --zone az1 --capacity 16 \
+    --http-port 8766 --api-port 8772
+```
+
+创建 2 个副本并观察收敛（本机空 token 示例；非回环部署必须配置 `--auth-token`）：
+
+```bash
+curl -X POST localhost:8771/api/v1/services \
+    -H 'Content-Type: application/json' \
+    -d '{"name":"counter","class":"task_engine.tasks.counter_task.CounterTask","replicas":2}'
+
+# 202 表示 desired 已接受；ready_count >= replicas 且 converged=true 才表示完成
+curl localhost:8772/api/v1/services/counter
+```
+
+### 开关
+
+| 开关 | 说明 |
+|---|---|
+| `--coordination` | 启用多实例协调；不再本地预启动发现的任务，一切由 `desired` 驱动 |
+| `--redis-url` | Redis 地址：状态、锁、事件总线；缺省为 memory，仅支持单进程，真正多实例必须显式传入 |
+| `--instance-id` | 实例唯一标识（默认 `hostname-pid`）；故障恢复后保持不变可快速认领 |
+| `--zone` | 可用区元数据标签；当前不参与 Leader 分配打分 |
+| `--capacity` | 本实例可承载任务上限（默认 10） |
+| `--key-prefix` | Redis key 前缀（默认 `te`），多套环境隔离 |
+
+> 协调模式下 `--only / --isolation / --auto-start-new` 不再生效（告警后忽略）。
+
+### 行为
+
+- **Leader 选举**：所有节点竞争 Redis 租约（`SET NX PX` + 周期续租），同一时刻唯一 Leader；非 Leader 仅作为 Agent 收敛分配给自己的任务。
+- **分配收敛**：Leader 把每个任务的 `replicas` 补齐到活跃实例，按最少负载 + 容量上限平衡；心跳过期（默认 15s）的实例被回收，其任务在存活节点重新拉起（**故障接管**）。
+- **滚动升级**：改 `version` 触发，默认 `maxSurge=1`——新版本先 ready 再停旧版本，单任务零停机；跨节点滚动由 Leader 编排。
+- **脑裂防护**：每实例每任务持有槽位锁（`te:lock:{task}:{instance}`，默认 8s）并周期续租，续租失败立即停本地任务；写入带 fencing token（`INCR te:fencing:{task}` 单调递增）。
+- **事件总线**：desired / assignment 变更经 Redis Pub/Sub（`te:events`）扇出，Agent 即时收敛；轮询兜底，事件本身 best-effort。
+- **优雅停机**：先停 Leader → 再停 Agent → 其余服务；Agent 停机前上报 `ABSENT`，Leader 随后把任务重新分配出去。
+
+### API 变化（协调模式）
+
+| 端点 | 行为 |
+|---|---|
+| `POST /api/v1/services` | CAS 写 `desired`（带 generation）→ 202；版本冲突 → 409 并返回当前记录 |
+| `DELETE /api/v1/services/{name}` | CAS 置 `status=stopped` → 全集群停止（支持 `?generation=N`） |
+| `GET /api/v1/services[/{name}]` | 聚合 `desired / assignment / observed / local / ready_count / converged` |
+| `POST .../pause \| resume` | 仅作用于本地 Agent（本实例） |
+| `POST .../terminate` | 置全局 `stopped` |
+
+### 验证
+
+- 单元测试 `task_engine/tests/test_coordination.py`（26 项，memory + 真实 Redis 双后端）：`make test`
+- 双实例 E2E（真实 Redis + 真实子进程）：选举唯一 Leader → 收敛 → 跨节点共享视图 → **SIGKILL 故障接管** → 滚动升级 → 优雅停机，全部通过。
+- **45 分钟 staging 浸泡（2026-12-14，实测 PASS）**：2 节点 / 6 任务 / 8 副本，依次注入滚动升级、非 Leader SIGKILL、Leader SIGKILL、扩缩容、优雅重启（SIGTERM）：
+  - 硬故障 0：无脑裂、无超发持续 >30s、无长期无主；软告警 0；任务进程异常重启 0
+  - Leader 切换 2 次（崩溃、优雅停机各一次），接管在 16s 内完成，失联实例的任务由存活节点接管
+  - 最终全绿收敛；节点内存峰值 1.35x 基线且无增长趋势；退出码 0/0，遗留子进程 0，全部节点日志 0 ERROR / 0 Traceback
+  - 唯一观测滞后样本 1 个（硬杀后 observed 停留在 TTL 窗口内），属预期语义，不影响收敛判定
+  - 报告路径变更说明：soak 报告原文（md）已归档，最新可查看 [specs/smoke-test-report/smoke-test-report.html](specs/smoke-test-report/smoke-test-report.html) 冒烟测试 HTML 报告
+- 待验证：`stock_services/runner_new.py` 尚未接入 `--coordination` 开关，需在其上复跑一遍上述场景。
+
+---
+
+## 📊 测试与性能基线（2026-12-20）
+
+环境：Linux，32 vCPU / 31 GB，Python 3.10.12，回环网络，文件缓存已预热。数值是单机参考基线，不是 SLA。
+
+### 功能验证
+
+| 检查项 | 结果 |
+|---|---|
+| 服务发现 | 11 个任务全部发现并 alive |
+| `/health` `/ready` `/metrics` | 正常 |
+| 参数契约 | 越界与未知参数均返回 400；`service` + `kwargs` 明确拒绝，需覆盖参数请走 `class` |
+| 动态注册 / 删除 | 201 / 200，`threshold=120` 生效 |
+| 暂停 / 恢复 | 暂停 2.2s 内 runs 增量为 0 |
+| 单次执行 | 通过 `class` 路径执行 image_proc，threshold=69，连通域 3 个 |
+| watch 目录启动 | `--watch-dir` + `--auto-start-new` 启动即拉起外部任务 |
+| 持久队列 | 15 次顺序 + 30 个并发全部 `done` |
+| 自动重试 | 首次执行失败、第二次成功，attempts=2，约 5s 后重试 |
+| 重试 / 死信 | 执行期异常（输入文件不存在）→ `error`、`dead`，错误类型保留、完整异常写日志 |
+| 租约栅栏 | 过期旧 token 无法改写新 owner 领取的任务 |
+| 租约续租 | 1s 任务 / 0.9s 租约仅续租 3 次，不再每 0.5s 写库 |
+| 日志轮转 | 512B 上限测试生成 `engine.log`、`.1`、`.2` |
+| SQLite 维护 | checkpoint + 一致性备份成功，`busy=false` |
+| 运行历史 | 写入正常，统计可查 |
+| Worker 模式 | 1→2 扩容、2→1 缩容、崩溃自动恢复 |
+| 子进程隔离 | counter 在独立子进程运行，runs 正常增长 |
+| Manager 崩溃恢复 | 任务 `in_progress` → 杀掉 Manager → 重启后 `done`，attempts=2 |
+| 两实例协调 | 期望状态收敛，任务只分配到 verify-a，`converged=true` |
+| 回退模式 | `--job-db off` 恢复内存任务语义 |
+
+### 性能数据
+
+| 指标 | 结果 | 条件 |
+|---|---|---|
+| 启动到健康（单进程） | 0.07s | daemon，11 个任务，缓存预热 |
+| 启动到健康（Worker） | 0.40s | Manager + Worker 子进程 |
+| `/health` 延迟 | p50 0.86ms / p95 1.41ms | 100 次串行 |
+| `/api/v1/services` 延迟 | p50 1.89ms / p95 3.60ms | 100 次串行 |
+| 持久任务顺序延迟 | p50 27.1ms / p95 36.0ms | image_proc，15 次 |
+| 持久任务并发吞吐 | 30 个 image_proc 预热后 0.24–0.45s，约 67–126 jobs/s | 执行并发 8；短任务测量抖动较大 |
+| I/O 型并发吞吐 | 4.9 / 18.6 / 37.1 / 54.1 jobs/s | sleep 0.2s，并发 1 / 4 / 8 / 16 |
+| CPU 型线程并发 | 约 10.6–24.7 jobs/s，远低于 I/O 线性扩展 | 纯 Python CPU 任务，受 GIL 限制，方差较大 |
+| Worker 模式任务延迟 | p50 13.6ms / p95 15.8ms | 10 次 |
+| 自动扩容 | 1.63s | 阈值 30%、2 个窗口、采样 1s |
+| 自动缩容 | 5.39s | 空闲 5s |
+| Worker 崩溃恢复 | 2.09s，4/4 服务存活 | SIGKILL Worker |
+| Manager 崩溃恢复 | 4.31s | 任务本身耗时 4s |
+| Manager 内存 | 33 MB | 11 个任务 |
+| Worker 模式 Manager 内存 | 23 MB | 4 个任务 + 1 个 Worker |
+
+数据库：运行历史保留每服务最近 500 条；持久队列保留最近 2000 条终态任务。本次基线中历史库约 5.8 MB，任务库约 16 KB。
+
+### 复现
+
+```bash
+# 单进程基线
+python run.py --http-port 9775 --api-port 9776 --daemon \
+  --history-db /tmp/h.db --job-db /tmp/j.db --job-concurrency 8
+
+# Worker / 自动扩缩（测试用激进阈值）
+python run.py --http-port 9875 --api-port 9876 --worker-process --daemon \
+  --worker-scale-up-cpu 30 --worker-scale-up-windows 2 \
+  --worker-sample-interval 1 --worker-scale-down-idle 5
+
+# 两实例协调（需要可用的 Redis）
+pip install redis
+python run.py --coordination --redis-url redis://127.0.0.1:6379/0 \
+  --instance-id node-a --http-port 10075 --api-port 10076
+```
+
+说明：
+
+- 50 个并发提交会触发 429（pending 上限约 32，实测 33 个被接受）
+- weather 任务有 30% 概率模拟超时；network 任务依赖外网，失败属预期
+- 已执行 pytest：`test_pytest_core.py` 23 passed；`test_coordination.py` 19 passed / 7 skipped；`test_task_manager.py` 9 组通过；`test_consumers_and_tasks.py` 33/33
+- 协调模式的 Redis 用例依赖可用的 Redis 服务，未配置时自动 skip
+- 数字受机器负载与文件缓存影响，建议在目标环境复测后再做容量规划
+
+## 📊 全量测试与性能基线（2026-12-21）
+
+> 上一节（2026-12-20）是**场景化端到端**口径；本节是**全量 pytest + 真实进程冒烟 + 单进程微基准**，可用一条命令复现。
+> 两者环境相同、测量对象不同，数字不要混用。
+
+**环境**：Intel i9-14900HX（32 逻辑核）/ 31 GB / Linux / Python 3.10.12 / SQLite 3.37.2；单进程、回环网络、文件缓存预热。
+性能取 **3 个独立进程运行的中位数**；每次运行重新建库、建总线，不是 SLA。
+
+### 1) 功能完整性：174 个用例
+
+| 套件 | 用例 | 覆盖范围 |
+|---|---:|---|
+| `test_cli.py` | 44 | CLI 参数/路由、EngineClient 双端点归一化（API list ↔ Health dict）、真实 HealthServer 回退、start/pause/resume/once/stop |
+| `test_pytest_core.py` | 24 | ThreadService 生命周期与退避、自动发现/反射注入、HealthServer（`/health` `/status` `/ready` `/metrics`）、APIServer、transport |
+| `test_coordination.py` | 26 | DesiredState CAS、租约/槽位锁、Agent 收敛、Leader 选举/故障接管/滚动升级（19 内存 + 7 真实 Redis） |
+| `test_business_trading.py` | 12 | 规则校验、纯函数触发（止损/止盈/移动止损）、状态落盘、dry-run、REST CRUD、tick/order SSE |
+| `test_task_manager.py` | 9 | 一次性任务 6 状态机、非法迁移、清理、指标 |
+| `test_events.py` | 8 | 事件重放、合并（conflate）、Gap、订阅上限、主题隔离 |
+| `test_consumers_and_tasks.py` | 8 | NNG/Redis 消费端、FileIO/LongRunning/Image/Network/Weather/Timed（mock socket/redis/subprocess） |
+| `test_core_purity.py` | 3 | 架构守护：core 零业务标识、依赖方向 |
+| `test_extensions.py` | 3 | Extension 路由/CLI/鉴权/生命周期 |
+| `test_audit_gate.py` | 37 | SLO 门禁自测：分位数/统计、slo.json 校验、阈值与抖动判定、基线回填、采样异常收集、私有 API 契约、`--from` 端到端（不跑压测） |
+
+| 运行方式 | 结果 |
+|---|---|
+| 默认（先停掉常驻引擎；Redis 测试 URL 不带密码） | **167 passed, 7 skipped**（0 失败，23.9s） |
+| 本机 8765/8766 有常驻引擎时 | 164 passed, 7 skipped, **3 failed**（`test_cli.py` 连到真实引擎，属环境干扰） |
+| 提供 `TASK_ENGINE_TEST_REDIS_URL` 后 | **174 passed**（干净环境） |
+
+```bash
+cd task_engine
+python3 -m pytest tests -q
+
+# Redis 需要密码时（默认库是 db2，用例结束自动清理；密码不要写进仓库）
+TASK_ENGINE_TEST_REDIS_URL='redis://:<password>@localhost:6379/2' \
+  python3 -m pytest tests -q
+```
+
+结论：**干净环境 0 失败**。7 个 skip 只是 Redis 连接串缺认证，不是功能缺陷；补上认证后 174/174 全绿。
+若本机 8765/8766 已跑着真实引擎，`test_cli.py` 的 3 个用例会连到该引擎而失败——先 `python3 cli.py stop` 再跑即可。
+
+### 2) 端到端冒烟：真实 `run.py` 进程 12/12
+
+启动真实引擎（18765 健康 / 18766 API，持久队列落到临时库），逐项打真实端点：
+
+| 检查 | 结果 |
+|---|---|
+| `/health` `/ready` `/metrics` `/status` | 200，`status=ok` |
+| `/api/v1/services` | 200，11 个服务 |
+| `/api/v1/task-types` | 200，11 个可提交类 |
+| `POST /api/v1/run` → `GET /run/{id}` | `pending → done`，结果 `{msg, count, at}` |
+| `/api/v1/jobs` | 同一 task 落库且终态 `done`（持久队列生效） |
+| `pause` / `resume` | 200 / 200 |
+| 动态 `POST` / `DELETE /api/v1/services` | 201 / 200 |
+| `cli.py list`（连真实端口） | 返回码 0，表格含 `hello_world` |
+| 冒烟结束再查 `/health` | 仍为 200（无崩溃/泄漏迹象） |
+
+```bash
+cd task_engine
+python3 run.py --http-port 18765 --api-port 18766 \
+  --no-hot-registry --job-db /tmp/e2e_jobs.db
+```
+
+### 3) 单进程性能基线（3 次中位数）
+
+| 路径 | 吞吐（中位数） | p50 | p95 | 条件 |
+|---|---:|---:|---:|---|
+| EventBus publish | **144,300 events/s** | 3.60 ms | 6.42 ms | 1 个订阅者；延迟=发布→poll 收到 |
+| EventBus consume | 143,426 events/s | — | — | 与上同一轮，50,000 事件 |
+| JobQueue `enqueue` | **3,977 jobs/s** | 0.174 ms | 0.300 ms | SQLite WAL，单进程串行 |
+| JobQueue `claim` | **1,504 jobs/s** | 0.436 ms | 0.655 ms | `BEGIN IMMEDIATE` + 租约 token |
+| JobQueue `succeed` | 1,504 jobs/s | 0.142 ms | 0.227 ms | 与 claim 串行配对 |
+| JobQueue claim+succeed | **1,504 jobs/s** | — | — | 3,000 个任务排空，0 残留 |
+| `ThreadService.execute_once` | **418,335 次/s** | 2.3 µs | 2.4 µs | 空任务，无线程调度参与 |
+| `ThreadService.snapshot` | 1,405,541 次/s | 0.6 µs | 0.7 µs | 含 `deepcopy(last_result)` |
+| `trading.evaluate`（纯函数） | **1,759,547 次/s** | 0.5 µs | 0.5 µs | 多条件分支，无 I/O |
+| `TradingRuntime.on_tick` | **515,837 ticks/s** | 1.8 µs | 2.0 µs | 100 条规则、命中 1 条/ tick |
+| API `POST /api/v1/run` 提交 | — | **1.34 ms** | 2.39 ms | 100 次串行，回环 HTTP |
+| API 一次性任务端到端 | — | **2.48 ms** | 4.38 ms | 提交→轮询到 `done`，100/100 |
+| API 并发端到端（8 客户端） | **308 runs/s** | — | 16.03 ms | 400 个任务，0 错误；p99 17.65 ms |
+| `GET /health`（8 客户端） | **905 QPS** | 4.83 ms | 6.48 ms | stdlib `ThreadingHTTPServer`，2,000 次 |
+| 进程 RSS（API+Health+100 规则） | 47.6 MB | — | — | 基准进程含服务端，非纯 Manager |
+
+### 怎么读这些数字
+
+- **纯计算路径很快**：`evaluate` 0.5 µs、`on_tick` 1.8 µs，单核可支撑数十万 tick/s；瓶颈不在判定逻辑。
+- **SQLite 单写者决定队列上限**：约 4k 入队/s、1.5k 领取/s。这是“落盘 + 租约栅栏”的代价；超过 5k/s 应分库、批量提交或换 broker。
+- **EventBus 的 p50 3.6 ms 不是 publish 成本**：144k/s 吞吐说明单次约 7 µs；3.6 ms 主要是订阅线程被唤醒的调度延迟。追求低延迟时应在同线程直接分发，而不是跨线程 poll。
+- **HTTP 是 stdlib 服务**：`/health` 约 905 QPS、一次性任务约 308 runs/s（8 并发）。需要更高入口吞吐时，用 Worker 池/多实例，或在前端加生产级 WSGI/ASGI 网关。
+- **GIL 仍在**：CPU 密集任务不会因线程池线性扩展；这类任务用 `ProcessService` / `--worker-process` 隔离，或交给外部进程池。
+
+### 复现
+
+```bash
+cd task_engine
+
+# 全量功能（若系统 python3 未装 pytest，换成项目 venv 的解释器）
+python3 -m pytest tests -q
+python3 tests/bench_task_engine.py /tmp/bench.json   # 明细 JSON（env/jobs/http/trading）
+make bench                                           # 同上，输出固定到 /tmp/task_engine_bench.json
+```
+
+基准脚本只依赖标准库 + 本仓库（`tests/bench_task_engine.py`），不访问外网、不写业务库；每次运行使用临时目录建 SQLite。
+
+### 本轮结论与边界
+
+- 功能：干净环境 167 passed / 7 skipped（补齐 Redis 后 174/174）；本机 8765/8766 常驻引擎会额外造成 3 例 `test_cli.py` 失败。**生产代码零改动**；仅把 Redis 测试 URL 改为支持 `TASK_ENGINE_TEST_REDIS_URL` 覆盖（此前需密码的环境只能 skip）。
+- 未覆盖：真实 NNG 跨主机链路、真实券商下单通道（交易仅 dry-run）、45 分钟浸泡未在本轮重跑、Windows 未验证。
+- 静态检查（辅助，不阻塞）：`ruff 0.17.8` 对 `core/` + `business/` 报 145 项既有风格/现代化问题（`BLE001` 54、`UP045` 14、`S110` 14、`RUF100` 11 等，60 项可自动修复）。本轮未做批量重构，避免与功能验证混在一起。
+- 硬超时：常驻线程任务没有“到点强杀”语义（协作式停止）；需要强隔离/可杀的任务请用 `ProcessService`。
+
+---
+
+## 🚦 低延迟 SLO 与审计门禁（2026-12-21，P0 基线）
+
+> 本节的数字来自 2026-12-21 的审计实测（`audit_20261221/`），只用于**防回归**，不是优化目标。
+> 优化目标（例如 5000 规则 on_tick ≤ 200µs）属于审计报告 Phase 1+，不要拿本节阈值当验收目标。
+
+### 目录与命令
+
+```
+task_engine/tests/audit/
+├── slo.json              ← 阈值基线（baseline 实测值 / threshold 容差上限）
+├── run_gate.py           ← 编排测量 → 对比 → 打印对比表 → 退出码
+├── common.py             ← 分位数 / 统计 / HTTP 轮询（纯标准库）
+├── trading_helpers.py    ← 交易运行时与规则构造（唯一依赖业务层的模块）
+├── bench_tasks.py        ← 供 APIServer 反射加载的审计任务类
+├── bench_low_latency.py  ← tick → 决策 → 订单 → SSE / 突发 / 干扰 / 解码
+├── bench_normal.py       ← 持久队列端到端 / 并发 / 饱和 / /health
+├── bench_boundaries.py   ← 交易模块 8 个边界行为记录
+└── bench_redis.py        ← 真实 Redis 链路（需 AUDIT_REDIS_URL，默认跳过）
+```
+
+| 命令 | 档位 | 行为 | 耗时 |
+|---|---|---|---|
+| `make audit-gate` | quick | **report-only**，产出对比表；指标失败不阻塞，基础设施错误退出 2 | ~40s |
+| `make audit-gate-full` | full | report-only，对比表写入 `/tmp/task_engine_audit_gate.json` | ~90s |
+| `make audit-gate-strict` | full ×3 | `--strict --strict-jitter --repeat 3`：阈值失败或 p99 抖动 > 30% 时退出 1 | ~5min |
+| `python3 tests/audit/run_gate.py --from DIR` | — | 复用既有测量 JSON，只跑对比逻辑（秒级） | <1s |
+| `python3 tests/audit/run_gate.py --write-baseline GATE_JSON` | — | 用既有门禁产物回填 `baseline`（`threshold` 不动） | <1s |
+| `AUDIT_REDIS_URL=... python3 tests/audit/run_gate.py --with-redis` | full | 附带真实 Redis Pub/Sub 与 XADD 测量 | +15s |
+
+门禁**不需要 pytest / 不连业务库**；除 `bench_redis.py` 外也不连 Redis（`redis_url` 指向 `127.0.0.1:1`，只构造不连接）。
+
+### 阈值口径
+
+`threshold` 锚定 2026-12-21 审计值 × 1.5~2 容差，**不随重测漂移**；`baseline` 是按当前脚本/样本量实测的中位数（`baseline_protocol` / `baseline_env` 记录口径与环境）。亚微秒指标用绝对下限（`evaluate` 1.5µs）防止噪声误报。
+
+| 指标 | 基线 | 阈值 | 判定 |
+|---|---:|---:|---|
+| `evaluate` 纯函数 p99 | 0.2 µs | **1.5 µs** | max |
+| `on_tick` 1 规则 p99 | 1.2 µs | **6 µs** | max |
+| `on_tick` 100 规则 p99 | 22.5 µs | **80 µs** | max |
+| `on_tick` 1000 规则 p99 | 291 µs | **1.0 ms** | max |
+| `add_rule`（fsync + 持锁）p95 | 9.37 ms | **20 ms** | max |
+| 写盘期间 tick 最大停顿 | 9.37 ms | **20 ms** | max |
+| 单笔决策→订单 p99 | 1.21 ms | **2 ms** | max |
+| 1000/s 限速 10 笔突发 p99 | 12.67 ms | **30 ms** | max |
+| 1000/s 限速 50 笔突发 p99 | 56.81 ms | **120 ms** | max（仅 full） |
+| 执行器空发布吞吐 | 46,949/s | **≥15,000/s** | min |
+| 执行器发布 1ms 时 p99 | 343.06 ms | **800 ms** | max |
+| publish→SSE 客户端 p99 | 0.94 ms | **3 ms** | max |
+| 行情解码 | 1.95 µs/tick | **8 µs/tick** | max |
+| 1kHz 行情间隔抖动 p99 | 1.30 ms | **4 ms** | max（环境敏感） |
+| 持久队列 e2e p95 | 6.75 ms | **30 ms** | max |
+| 内存路径 e2e p95 | 5.80 ms | **15 ms** | max |
+| 持久队列 20ms 睡眠附加开销 p50 | 6.77 ms | **15 ms** | max |
+| 持久队列 8 客户端并发吞吐 | 113.3/s | **≥60/s** | min |
+| 内存路径并发 p95 | 20.03 ms | **60 ms** | max（环境敏感，约 3x 基线） |
+| `/health` 空载 p95 | 2.87 ms | **6 ms** | max |
+| `/health` + 8 CPU 任务 p95 | 343.01 ms | **1200 ms** | max（环境敏感） |
+| Redis 行情 500/s p99 | 1.17 ms | **5 ms** | max（需 URL） |
+| Redis XADD ack p99 | 60.8 ms | **150 ms** | max（需 URL） |
+| Redis 突发消费吞吐 | 12,143 tick/s | **≥4,000** | min（需 URL） |
+
+判定语义：
+
+- **report-only（默认）**：只打印 `PASS/FAIL/SKIP` 与余量列；指标失败不以退出码表达，但**基础设施错误**（测量子进程失败、slo 与结果脱节、边界用例崩溃）一律退出 2，不静默降级。
+- **`--strict`**：只把 `must-encode` 指标的**阈值失败**变成退出码 1。
+- **`--strict-jitter`**：额外把多轮 p99 抖动超过 `policy.jitter_limit_pct`（30%）变成退出码 1。阈值和抖动是两种失效模式，分开开关，避免共享开发机噪声误挡合并。
+- **`jitter_abs_tolerance`**：单个指标可声明绝对噪声底（单位同该指标）。仅当偏差同时超过「30% 相对值」和「绝对噪声底」才判抖动超限；`evaluate`（0.5µs）与 `on_tick` 单规则（1µs）已声明，因为这两个量级已接近本机时钟/调度粒度。
+- **基础设施错误退出 2**：测量子进程失败、`slo.json` 与测量结果路径脱节、边界用例抛异常——这些必须暴露，不能当成通过。
+- **`environment-sensitive`**（CPU 干扰、并发内存路径）只报告，不参与退出码。
+- **`env-gated`**（Redis）未设置 `AUDIT_REDIS_URL` 时为 `SKIP`，不是失败。
+- 测量值为 0 的延迟指标直接判 `FAIL`（疑似没采到样本，避免“0 延迟”假通过）。
+
+### 最近一次复测（2026-12-21）
+
+命令：`python3 tests/audit/run_gate.py --profile full --strict --strict-jitter --repeat 3`
+
+**阈值：21/21 PASS**，最小余量 1.66x（`order_single`）；多数指标余量 2x~4x。
+
+| 指标 | 3 轮中位数 | 抖动 | 结果 |
+|---|---:|---:|---|
+| evaluate p99 | 0.2 µs | 0.0% | PASS |
+| on_tick 1 规则 p99 | 1.2 µs | 8.3% | PASS |
+| on_tick 100 规则 p99 | 22.5 µs | 10.2% | PASS |
+| on_tick 1000 规则 p99 | 291 µs | 1.6% | PASS |
+| add_rule p95 | 9.37 ms | 7.3% | PASS |
+| 写盘期间 tick 最大停顿 | 9.37 ms | 36.5% | PASS（抖动超限） |
+| 单笔决策→订单 p99 | 1.21 ms | 16.7% | PASS |
+| 1000/s 限速 10 笔突发 p99 | 12.67 ms | 15.9% | PASS |
+| 1000/s 限速 50 笔突发 p99 | 56.81 ms | 9.3% | PASS |
+| 执行器空发布吞吐 | 46,949/s | 26.1% | PASS |
+| 执行器发布 1ms p99 | 343.06 ms | 1.9% | PASS |
+| publish→SSE p99 | 0.94 ms | 1.6% | PASS |
+| 行情解码 | 1.95 µs/tick | 5.0% | PASS |
+| 1kHz 行情间隔抖动 p99 | 1.30 ms | 3.0% | PASS |
+| 持久队列 e2e p95 | 6.75 ms | 54.3% | PASS（抖动超限） |
+| 内存路径 e2e p95 | 5.80 ms | 45.9% | PASS（抖动超限） |
+| 持久队列 20ms 睡眠开销 p50 | 6.77 ms | 1.0% | PASS |
+| 持久队列并发吞吐 | 113.3/s | 10.2% | PASS |
+| 内存路径并发 p95 | 20.03 ms | 38.5% | PASS |
+| `/health` 空载 p95 | 2.87 ms | 19.4% | PASS |
+| `/health` + 8 CPU 任务 p95 | 343.01 ms | 5.3% | PASS |
+
+**抖动：18/21 在 ±30% 内**，3 个超限（`tick_gap_under_add` 36.5%、`durable_e2e` 54.3%、`memory_e2e` 45.9%）。
+连续 4 轮复测的“超限名单”每次都不同（先后出现 `evaluate`、`on_tick_1rule`、`add_rule`、`order_single`、`executor_noop`、`sse_idle`、`on_tick_100rule`、`memory_e2e`、`tick_gap` 等），而**阈值从未失败**——这是共享宿主机的调度噪声，不是性能漂移。
+
+因此：
+
+- 开发机 / 共享 CI runner：用默认 report-only 或 `--strict`（只看阈值），抖动列仅作参考。
+- 要严格执行「连续 3 次 p99 抖动 ≤ ±30%」时，加 `--strict-jitter` 并放到**独占 CPU（或 `taskset` 绑核、无邻居）** 的 runner 上；本机 32 核共享环境无法让全部 21 个指标稳定在 ±30% 以内。
+
+上表的实测中位数已通过 `--write-baseline` 回填为 `slo.json` 的 `baseline`（`baseline_protocol={profile: full, repeat: 3}`），**`threshold` 未改动**，仍锚定 2026-12-21 审计值。
+
+Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruff/mypy 接入）后单轮复跑：**21/21 PASS**，最小余量 1.91x（`memory_concurrent`），8 条边界用例无异常、无采样异常。
+
+### CI 接入（P0 报告型）
+
+[`.github/workflows/audit-gate.yml`](../.github/workflows/audit-gate.yml) 提供两个 job：
+
+| job | runner | 命令 | 作用 |
+|---|---|---|---|
+| `gate-quick` | `ubuntu-latest` | `--profile quick` | 每次 PR 出对比表（秒级信号），不参与抖动判定 |
+| `gate-perf` | `[self-hosted, perf]` | `--profile full --strict --strict-jitter --repeat 3` | 唯一有权判定 ±30% 抖动的环境 |
+
+两个 job 都会把表格写入 `$GITHUB_STEP_SUMMARY`，并上传 `audit-gate-*.json` / `.log` 作为 artifact。P0 阶段两者都带 `continue-on-error: true`（报告型、不阻塞合并）；要转为阻塞门禁，删除 `continue-on-error` 即可。
+
+- 真实 Redis 指标：在仓库 Secrets 配置 `AUDIT_REDIS_URL`，并给 `gate-perf` 命令追加 `--with-redis`。
+- 非 GitHub 平台：把两个 job 的 `run` 步骤搬到对应 CI 即可，脚本本身与平台无关（`PYTHONPATH=..` + `working-directory: task_engine`）。
+- [pyproject.toml](../pyproject.toml) 里的 ruff/mypy 配置只约束 `tests/audit`；生产代码的 lint 清理属于审计报告 Phase 1，不在本轮范围。
+
+### 边界行为只记录、不改判
+
+`bench_boundaries.py` 固定跑 8 个已知边界：陈旧快照仍下单、行情静默不刹车、`price=0.01` 触发、乱序 tick 回退最新价、队列打满后 `stop()` 卡住、下单失败后规则滞留 `triggered`、刹车期间价格穿越、无 re-arm 接口。
+
+这些是**当前实现的行为事实**，审计报告已列为 Phase 1 待修项；门禁把它们原样打印进对比表，**不能**据此判定“通过/失败”。唯一视为失败的情况是用例执行抛异常——那说明基线本身坏了。
+
+### 复现与回滚
+
+```bash
+cd task_engine
+
+# 快速回归（report-only）
+make audit-gate
+
+# 完整基线 + 连续 3 轮抖动校验（严格档）
+make audit-gate-strict
+
+# 复用已产出的测量结果，只跑对比（随时可离线复盘）
+python3 tests/audit/run_gate.py --from /tmp/te_gate_xxx --out /tmp/gate.json
+
+# 刷新 baseline（用门禁产物；threshold 不变，缺值/缺指标会拒绝写入）
+python3 tests/audit/run_gate.py --write-baseline /tmp/task_engine_audit_gate.json
+```
+
+回滚：门禁本体只新增 `tests/audit/`、`tests/test_audit_gate.py`、`pyproject.toml`（ruff/mypy 配置）与 `.github/workflows/audit-gate.yml`，**不改生产代码**。
+全部删除并移除 Makefile 的 3 个 `audit-gate*` 目标即可完全回退；由于默认 report-only，即使保留也不会阻塞合并。
+
+---
+
+## 🆚 与 ARQ / Taskiq 横向对比（2026-12-21）
+
+> 题述 “Taskid” 按 **Taskiq** 理解。版本与依赖来自 PyPI 元数据（2026-12-21）：
+> ARQ **0.28.0**（2026-04-16）、Taskiq **0.13.0**（2026-09-26）。能力描述以各自官方文档为准。
+
+### 一句话定位
+
+- **task_engine**：单机优先的“常驻服务管理器 + 持久任务队列”。标准库核心，自带 REST/CLI/健康检查/热发现/多实例期望状态协调；适合同步 Python 任务、交易常驻服务、需要暂停/恢复/隔离的进程型工作负载。
+- **ARQ**：asyncio + Redis 的极简任务队列/RPC。约 700 行，API 面小；适合“已有 Redis、任务全是 async、只要延迟/重试/cron/结果”的场景。
+- **Taskiq**：async-first 的分布式任务框架。broker、结果后端、中间件、依赖注入均可插拔，生态更接近“现代化 Celery”；适合多 broker、多团队、需要 Prometheus/OTel 的项目。
+
+### 基础信息
+
+| 维度 | task_engine | ARQ | Taskiq |
+|---|---|---|---|
+| 版本 | 本仓库（未发 PyPI） | 0.28.0 | 0.13.0 |
+| 发布时间 | — | 2026-04-16 | 2026-09-26 |
+| Python | 3.10+ | >=3.9 | >=3.10,<4 |
+| 核心依赖 | 标准库（单机）；Redis 可选 | `redis[hiredis]>=4.2,<6`、`click` | `aiohttp`、`anyio`、`pycron`、`pydantic v2`、`taskiq-dependencies` |
+| 许可证 | 仓库内 | MIT | MIT |
+| 执行模型 | 线程 + 可选子进程隔离/进程池 | asyncio tasks（单事件循环） | asyncio（同步函数走 executor） |
+| 任务定义 | 类 + `run_once()` / `idle_seconds()` | 函数名字符串 + `WorkerSettings.functions` | `@broker.task` 装饰器 |
+| 提交方式 | REST / CLI / 编程 API / NNG/Redis transport | `ArqRedis.enqueue_job()`（async） | `task.kiq()`（async） |
+| 结果读取 | REST + SQLite 历史 | `Job.result()/info()`（Redis） | `wait_result()` + 结果后端 |
+
+### 能力矩阵
+
+| 能力 | task_engine | ARQ | Taskiq |
+|---|---|---|---|
+| 常驻周期任务 | ✅ `run_once` + `idle_seconds` | ⚠️ cron 定时；无常驻循环 | ⚠️ 调度器定时；无常驻循环 |
+| 一次性任务 | ✅ REST/CLI/持久队列 | ✅ `enqueue_job` | ✅ `kiq` |
+| 延迟执行 | ❌ 无公开延迟参数（内部 `available_at` 仅用于重试） | ✅ `_defer_by` / `_defer_until` | ✅ 调度器 / 延迟标签 |
+| cron / 定点调度 | ⚠️ 任务自定义（`TimedTask`），非集中调度器 | ✅ `cron_jobs` | ✅ `TaskiqScheduler` + schedule source |
+| 优先级 | ✅ `emg/high/normal/low` | ❌ 未见公开优先级参数（按入队时间） | ⚠️ 取决于 broker/标签 |
+| 重试 | ✅ 指数退避 + `max_attempts` | ✅ `Retry` / `max_tries`（默认 5） | ✅ 重试中间件 |
+| 死信 | ✅ `dead` + `POST /jobs/{id}/retry` | ⚠️ 失败结果保留，无独立 DLQ 语义 | ⚠️ 由 broker/中间件决定 |
+| 租约 / 防旧执行者回写 | ✅ `lease_token` 栅栏 + 续租 | ⚠️ 悲观执行（失败可重跑），无租约 token | ⚠️ 依赖 broker ack/中间件 |
+| 投递语义 | at-least-once | at-least-once（悲观执行，可能重跑） | at-least-once（broker 决定） |
+| 持久化 | SQLite（jobs + history） | Redis | broker + 结果后端 |
+| 结果存储 | SQLite + 5 分钟内存缓存 | Redis（`keep_result`） | 可插拔后端（可关闭） |
+| 任务级硬超时 | ❌ 常驻线程无强杀；子进程可重启 | ⚠️ 结果等待超时；任务级超时未见核心文档 | ✅ `labels(timeout=...)` |
+| 并发控制 | 线程数 / `--job-concurrency` / Worker 池 | `max_jobs` | worker 进程数 + 并发配置 |
+| Broker 抽象 | ❌ 固定 HTTP/NNG/Redis/SQLite 组合 | ❌ 仅 Redis | ✅ InMemory/Redis/NATS/RabbitMQ 等 |
+| REST 管理 API | ✅ 服务/任务/队列/历史 | ❌ | ❌（自行集成） |
+| CLI | ✅ `cli.py`（run/stop/list/watch…） | ✅ `arq`（`--check` `--burst` `--watch`） | ✅ `taskiq worker/scheduler` |
+| 健康 / 就绪 / 指标 | ✅ `/health` `/ready` `/metrics` | ✅ 健康键 + `arq --check` | ⚠️ 需接 Prometheus 扩展/自建 |
+| SSE / 实时事件 | ✅ EventBus + SSE（重放/合并/Gap） | ❌ | ❌ |
+| 多实例 / 选主 | ✅ Redis CAS 期望状态 + Leader + 故障接管 | ❌ 多 worker 抢队列，无选主 | ❌ 多 worker 消费，无选主 |
+| 滚动升级 / 版本漂移 | ✅ 文件 sha256 + 协调版本 | ❌ | ❌ |
+| 子进程隔离 | ✅ `ProcessService` | ❌ | ❌ |
+| 扩展机制 | ✅ `Extension`（CLI/路由/生命周期） | ⚠️ 启动/关闭钩子 + 少量配置 | ✅ 中间件/依赖注入/broker 插件 |
+| 可观测性生态 | ⚠️ 自带指标，无 OTel | ⚠️ 日志 + 健康键 | ✅ Prometheus / OpenTelemetry extras |
+| 学习成本 | 中（服务/队列/协调/扩展多概念） | 低（~700 行） | 中（broker/backend/middleware 组合） |
+| 典型规模 | 单机 ~ 小集群，10³–10⁵ 任务/天 | 小中型 async 任务 | 中大型分布式 |
+
+### 性能对比：只给可证实的结论
+
+本次**没有**在本机对 ARQ/Taskiq 跑同一负载，因此不并列三者的吞吐数字——不同 broker、不同事件循环、不同结果后端下的对比没有意义。
+
+- ARQ 官方文档自述：短任务（无 I/O）约比 RQ 快 7 倍，有 I/O 时差距更大；属于**项目自述**，未独立复测。
+- Taskiq 官方未给出统一基准；其优势主要在 broker 抽象与异步并发模型。
+- 本引擎已测得：`evaluate` 0.5 µs、`on_tick` 1.8 µs、SQLite 队列 1.5k 领取/s、API 一次性任务 p50 2.48 ms（详见上一节）。
+
+要得到可信的横向数字，建议固定：同一主机 + 同一 Redis + 同一任务体（空函数/10 ms sleep）+ 相同并发（1/8/32）+ 相同结果后端，分别测提交 p50/p95、端到端 p50/p95、稳态吞吐与 RSS；仅比较“单次函数调用”会把 broker 与序列化成本漏掉。
+
+### 选型建议
+
+| 你的情况 | 更合适 |
+|---|---|
+| 需要常驻服务、暂停/恢复、热更新、子进程隔离、自带 REST+CLI+健康检查 | **task_engine** |
+| 单机/小集群，想用“期望状态 + Leader”做多实例收敛与滚动升级 | **task_engine** |
+| 已有 Redis，任务全是 async，只需要延迟/重试/cron/结果，想要极小依赖 | **ARQ** |
+| 需要 RabbitMQ/NATS 等 broker、可插拔结果后端、中间件/DI/Prometheus/OTel | **Taskiq** |
+| 需要“常驻交易服务 + 批量离线任务”混合 | task_engine 管常驻，ARQ/Taskiq 管批量，通过 Redis/NNG/HTTP 对接 |
+
+### 不可比 / 容易误解的点
+
+- 本引擎的 SQLite 队列是**本机持久化**，不是跨机 broker；跨机要么走协调模式（Redis 期望状态），要么外接 broker。
+- 三者的投递语义都是 **at-least-once**，都可能重复执行；业务必须用幂等键/事务兜底（交易扩展已用 `intent_id` 做券商侧幂等键）。
+- ARQ 的“悲观执行”会在 worker 停机时取消并重跑任务；本引擎靠租约过期 + 重试恢复，二者恢复路径不同，但都不是 exactly-once。
+- Taskiq 的调度依赖额外常驻 `taskiq scheduler` 进程；本引擎的周期任务由任务自身 `idle_seconds()` 决定，没有集中 cron 视图。
+
+---
+
+## ❓ 常见问题
+
+| 问题 | 答 |
+|------|----|
+| 新增任务要改 runner.py 吗？ | 不需要。丢个 .py 进 tasks/ 并设 name |
+| 多任务同名？ | registry 按 name 去重，按文件名排序稳定 |
+| 只在交易时段跑？ | 覆盖 `idle_seconds()`：交易时段内高频 + 夜间长休眠 |
+| run_once() 卡住？ | daemon + stop_timeout=10s，进程照退。要彻底就用 `job_timeout_seconds` + Timer |
+| 加 config.toml 支持？ | 写 `load_config()` 读 TOML，构造时通过 `settings` 注入 |
+
+---
+
+## 📎 核心文件对照
+
+| 能力 | sample 位置 | 正式版位置 |
+|------|------------|-----------|
+| ThreadService 基类 | `task_engine/core/base.py` | `stock_services/services/base.py` |
+| 自动发现 + 反射注入 | `task_engine/core/registry.py` | `stock_services/services/registry.py` |
+| HealthServer 监控 | `task_engine/core/health.py` | `stock_services/health.py` |
+| 引擎入口 runner | `task_engine/run.py` | `stock_services/runner.py` |
+| 子进程隔离 | `task_engine/core/process_service.py` | 待迁移 |
+| 多实例协调（desired/agent/leader） | `task_engine/core/coordination/` | 待迁移 |
+| 通用事件总线 | `task_engine/core/events.py` | 待迁移 |
+| 业务扩展机制 | `task_engine/core/extensions.py` | 待迁移 |
+| SSE 输出工具 | `task_engine/core/sse.py` | 待迁移 |
+| 交易业务（止盈止损） | `task_engine/business/trading/` | 待迁移 |
+| 配置 | 无（sample 硬编码） | `stock_services/config.py` |
+| 长期运行部署 | `deploy/task-engine.service.example` | 待迁移 |
+| SQLite 维护 | `scripts/db_maintenance.py` | 待迁移 |
+| DB/Redis 封装 | 无 | `stock_services/db.py` / `redis_store.py` |
+| 测试 | `task_engine/tests/test_pytest_core.py` + `tests/test_coordination.py` + `tests/test_core_purity.py` | `tests/test_smoke_architecture.py` |
+
+---
+
+## 🧪 实战教程：接入自定义模块（image_proc）与调试运行
+
+本教程以与 `task_engine` **同级**的 `image_proc` 为例：业务代码完全不依赖引擎，任务壳只负责参数注入、周期调度和结果上报。后续新增 `text_proc`、`video_proc` 等模块照此复制即可。
+
+### 目录约定
+
+```text
+/opt/plugins/
+├── image_proc/                  # 业务模块：可独立运行、可单独测试
+│   ├── __init__.py
+│   ├── png.py                   # 零依赖 PNG 编解码（8-bit，含 CRC 校验）
+│   ├── pipeline.py              # 灰度化 → 阈值化 → 连通域分割
+│   └── sample.py                # 生成确定性示例图
+├── sample_images/shapes.png     # 首次运行自动生成
+└── task_engine/
+    └── tasks/image_proc.py      # 任务壳：只做“注入参数 + 调业务 + 写 last_result”
+```
+
+> `image_proc` 与 `task_engine` 同级，靠 `cli.py` / `run.py` 把 `/opt/plugins` 插入 `sys.path` 才能 `import image_proc`。换目录启动时设置 `PYTHONPATH=/opt/plugins`。
+
+### 第 1 步：先让业务代码独立跑通
+
+```bash
+cd /opt/plugins
+PYTHONPATH=/opt/plugins python -c "
+from image_proc import ensure_sample_image, run_pipeline
+result = run_pipeline(ensure_sample_image(), '/tmp/image_proc_out')
+print(result.to_dict())
+"
+```
+
+先脱离引擎验证，能把“引擎问题”和“业务问题”分开。示例输出：`threshold=69`、`region_count=3`、三张 PNG（灰度 / 二值 / 分割）。
+
+### 第 2 步：写任务壳（tasks/image_proc.py）
+
+```python
+from dataclasses import dataclass
+from pathlib import Path
+
+from image_proc import ensure_sample_image, run_pipeline
+from task_engine import TaskParams, ThreadService
+
+
+@dataclass(frozen=True)
+class ImageProcParams(TaskParams):
+    """构造参数契约：未知参数 / 类型错误 / 越界值在注册阶段直接 400。"""
+
+    input_path: str | None = None
+    output_dir: str = "task_io_logs/image_proc"
+    threshold: int | None = None
+    min_area: int = 30
+    interval: float = 15.0
+
+    def __post_init__(self) -> None:
+        if self.interval <= 0:
+            raise ValueError("interval must be > 0")
+        if self.min_area < 1:
+            raise ValueError("min_area must be >= 1")
+        if self.threshold is not None and not 0 <= self.threshold <= 255:
+            raise ValueError("threshold must be in [0, 255]")
+
+
+class ImageProcTask(ThreadService):
+    name = "image_proc"        # 监控 / CLI 使用的逻辑名，全局唯一
+    remote_invocable = True    # 允许 CLI / HTTP 按类路径动态注册与一次性执行
+    params_schema = ImageProcParams   # ← 参数契约入口
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)     # 基类按 params_schema 校验并生成 self.params
+        params = self.params
+        if not isinstance(params, ImageProcParams):
+            raise TypeError("image_proc requires params_schema=ImageProcParams")
+        self._input = (
+            Path(params.input_path) if params.input_path else ensure_sample_image()
+        )
+        self._output = Path(params.output_dir)
+        self._threshold = params.threshold
+        self._min_area = params.min_area
+        self._interval = params.interval
+
+    def run_once(self) -> dict[str, object]:
+        result = run_pipeline(
+            self._input, self._output,
+            threshold=self._threshold, min_area=self._min_area,
+        )
+        self.last_result = result.to_dict()   # status / HTTP 可直接读取
+        return self.last_result               # once / POST /run 的结果
+
+    def idle_seconds(self) -> float:
+        return self._interval
+```
+
+| 要点 | 说明 |
+|------|------|
+| 类必须定义在 `tasks` 包内 | 发现逻辑要求 `类的 __module__` 等于所在模块，`import` 进来的类不算 |
+| `name` | 全局唯一；重复时后发现的被跳过 |
+| `params_schema` | 声明后，未知参数 / 类型错误 / 缺参在注册阶段抛 `ParamContractError`（HTTP 400） |
+| `self.params` | 校验后的 dataclass 实例；`__post_init__` 做范围校验 |
+| `remote_invocable` | 不设为 `True` 时，HTTP 反射注册/一次性执行会被拒绝 |
+| `run_once()` 返回 dict | `once` 与 `POST /api/v1/run` 直接返回它；循环模式忽略返回值 |
+| 不写 `last_result` | `status` / `/api/v1/services/{name}` 看不到结果 |
+
+> 每次 `run_once()` 的耗时、结果与异常会自动写入运行历史（默认 `task_io_logs/run_history.db`，可用 `--history-db off` 关闭）：
+> `python cli.py image_proc history --limit 10` 或 `GET /api/v1/history?service=image_proc&limit=10`。
+
+### 第 3 步：启动并确认被托管
+
+```bash
+cd /opt/plugins/task_engine
+python cli.py run --http-port 8765 --api-port 8766 --daemon   # daemon 模式
+python cli.py status                                          # 应出现 image_proc 🟢
+curl -s http://127.0.0.1:8766/api/v1/task-types | head        # 热注册表可见类型
+grep image_proc task_io_logs/task_engine_8765.log | tail -3           # started + 运行日志
+```
+
+引擎启动时会扫描 `tasks/` 下所有模块，`image_proc` 与内置任务一样被自动启动、自动纳入监控。
+
+### 调用与管理
+
+**CLI（推荐日常使用）**
+
+```bash
+cd /opt/plugins/task_engine
+python cli.py image_proc status          # 单任务快照
+python cli.py image_proc once            # 立即执行一次，返回统计结果
+python cli.py image_proc pause
+python cli.py image_proc resume
+python cli.py image_proc stop            # 停止并从运行列表移除
+python cli.py image_proc start --kwargs interval=5 --kwargs threshold=100
+python cli.py image_proc watch --interval 1
+```
+
+> `--kwargs` 每个键写一次；`start` 只能启动尚未在运行的实例，已在运行会返回 409，先 `stop` 或换 `--kwargs` 重新注册。
+
+**HTTP API（第三方集成 / 远程调用）**
+
+```bash
+# 动态注册（运行中的引擎无需重启）
+curl -X POST http://127.0.0.1:8766/api/v1/services \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"image_proc_lowthr",
+       "class":"task_engine.tasks.image_proc.ImageProcTask",
+       "kwargs":{"threshold":100,"min_area":50,"interval":8}}'
+
+# 一次性执行（不进入常驻列表）
+curl -X POST http://127.0.0.1:8766/api/v1/run \
+  -d '{"class":"task_engine.tasks.image_proc.ImageProcTask",
+       "kwargs":{"threshold":128}}'
+# → {"task_id": "...", "status": "pending"}
+curl -s http://127.0.0.1:8766/api/v1/run/<task_id>
+
+# 查询 / 暂停 / 停止
+curl -s http://127.0.0.1:8766/api/v1/services/image_proc
+curl -X POST http://127.0.0.1:8766/api/v1/services/image_proc/pause
+curl -X DELETE http://127.0.0.1:8766/api/v1/services/image_proc
+```
+
+`class` 支持两种写法：`"image_proc"`（热注册表按逻辑名解析，推荐）或完整类路径（反射加载，需 `remote_invocable = True`）。同一任务要跑不同参数时，用不同的 `name` 注册多个实例。
+
+> 重计算、可能崩溃或需要强隔离的图像/视频任务，在注册时加 `"isolation": true`（或用 `--isolation` 启动），任务会跑在子进程里，崩溃不影响引擎主进程。
+
+### 调试运行（按顺序排查）
+
+1. **业务层先跑**：用第 1 步命令直接调 `run_pipeline`，确认不是引擎问题。
+2. **看引擎日志**：`tail -f task_io_logs/task_engine_8765.log`，`ERROR` 行会带完整 traceback（如 `RuntimeError: ...`）。
+3. **单次复现**：`python cli.py image_proc once`，避免周期调度干扰，直接看返回值和异常。
+4. **确认发现状态**：`python cli.py discover`（新增/更新/缺失）、`python cli.py types`（类型与 `remote_invocable`）。
+5. **确认进程与端口**：`ss -ltn | grep -E '8765|8766'`，端口占用会导致引擎拒绝启动。
+6. **改了代码不生效**：Python 已 import 的模块不会热更新（热注册表只跟踪 `tasks/` 文件变化），改业务模块后执行 `python cli.py stop` 再重启。
+7. **参数没传进去**：检查构造器是否显式声明了该参数、`kwargs` 是否为 JSON 对象、类型是否匹配（`interval` 需为正数）。
+
+### 本教程常见问题
+
+| 现象 | 原因与处理 |
+|------|-----------|
+| `ModuleNotFoundError: No module named 'image_proc'` | 启动目录不在 `/opt/plugins`；设 `PYTHONPATH=/opt/plugins` 或在 `/opt/plugins` 下启动 |
+| `unknown task class` | `class` 写错，或类未声明 `remote_invocable = True` |
+| `service already exists`（409） | 同名实例已存在；换 `name` 或先 `DELETE /api/v1/services/{name}` |
+| `status` 里 `last_result` 为空 | 任务还没跑完一轮，或 `run_once()` 未写 `self.last_result` |
+| 产物路径找不到 | 默认 `task_io_logs/...` 相对于**引擎工作目录**，可用 `--kwargs output_dir=/abs/path` 指定绝对路径 |
+| 新增任务在运行中没自动启动 | 热发现默认只注册不启动；用 `--auto-start-new`，或手动 `start` |
+| 任务卡住 / 崩溃拖垮引擎 | 用 `isolation: true` 走子进程隔离，并检查 `stop_timeout` |
+
+### 提交前自检
+
+```bash
+cd /opt/plugins/task_engine
+python -m compileall -q ../image_proc tasks/image_proc.py          # 语法
+PYTHONPATH=/opt/plugins python -c "from image_proc import run_pipeline"  # 导入
+```
+
+- 非法参数要显式报错：`threshold=300`、`min_area=0`、输入文件不存在都应抛异常，**不要静默返回空结果或假数据**。
+- 输出保持确定性：示例图由固定规则生成，同一输入多次运行结果一致。
+- 公开函数带类型注解与 docstring；`run_once()` 返回可 JSON 序列化的 dict。

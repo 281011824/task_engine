@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>task_engine vs ARQ / Taskiq — 单机长期运行选型对比</title>
+<style>
+  :root {
+    --bg: #f4f6f8;
+    --card: #ffffff;
+    --ink: #16202a;
+    --muted: #65727f;
+    --line: #dde3e8;
+    --blue: #1f5f8b;
+    --blue-soft: #e8f1f8;
+    --teal: #1b6b5f;
+    --teal-soft: #e7f3ef;
+    --orange: #a85d16;
+    --orange-soft: #fbf0e2;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", sans-serif;
+    line-height: 1.68; -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
+  .hero {
+    background:
+      radial-gradient(circle at 88% 8%, rgba(255,255,255,.10), transparent 30%),
+      linear-gradient(140deg, #12344c 0%, #0f2a3d 55%, #0b2232 100%);
+    color: #fff; padding: 62px 0 48px;
+  }
+  .eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: .17em; text-transform: uppercase; color: #9dc4d8; margin-bottom: 16px; }
+  h1 { font-size: clamp(28px, 4.2vw, 42px); line-height: 1.2; margin: 0 0 14px; letter-spacing: -.02em; }
+  .subtitle { max-width: 760px; color: #c5d8e3; font-size: 15.5px; margin: 0 0 26px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 9px 22px; font-family: var(--mono); font-size: 12px; color: #9fb9c8; }
+  .meta span::before { content: "/"; margin-right: 8px; color: #5d879f; }
+  .badge {
+    display: inline-block; background: #d9eee7; color: #12483b; border-radius: 999px;
+    padding: 6px 13px; font-family: var(--mono); font-size: 11px; font-weight: 700;
+    letter-spacing: .09em; margin-bottom: 18px;
+  }
+  main { padding: 32px 0 64px; }
+  section {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 26px 28px; margin-bottom: 18px;
+  }
+  h2 { font-size: 20px; margin: 0 0 5px; letter-spacing: -.01em; }
+  h3 { font-size: 15px; margin: 22px 0 8px; }
+  .note { color: var(--muted); font-size: 13px; margin: 0 0 18px; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 16px; }
+  .card { background: #fafcfd; border: 1px solid var(--line); border-radius: 11px; padding: 15px; }
+  .card .num { font-family: var(--mono); font-size: 24px; font-weight: 700; line-height: 1.2; color: var(--blue); }
+  .card .label { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .card.green .num { color: var(--teal); }
+  .card.orange .num { color: var(--orange); }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-size: 10.5px; letter-spacing: .09em; text-transform: uppercase; font-weight: 700; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  .tag { display: inline-block; border-radius: 999px; padding: 2px 9px; font-family: var(--mono); font-size: 10.5px; font-weight: 700; white-space: nowrap; }
+  .tag.good { background: var(--teal-soft); color: var(--teal); }
+  .tag.mid { background: var(--orange-soft); color: var(--orange); }
+  .tag.info { background: var(--blue-soft); color: var(--blue); }
+  .bar-row { display: grid; grid-template-columns: 120px 1fr 72px; gap: 12px; align-items: center; margin: 9px 0; font-size: 13px; }
+  .bar-track { height: 9px; background: #edf1f4; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2b7ba8, #1b6b5f); }
+  .bar-val { font-family: var(--mono); font-size: 12px; text-align: right; color: var(--muted); }
+  .callout { border-left: 3px solid var(--teal); background: #f2f8f6; border-radius: 0 10px 10px 0; padding: 14px 16px; font-size: 13.5px; }
+  .callout.warn { border-left-color: #c27a22; background: #fdf7ec; }
+  .callout p { margin: 0 0 6px; }
+  .callout p:last-child { margin: 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  ul.clean { margin: 8px 0 0; padding-left: 20px; }
+  ul.clean li { margin: 6px 0; }
+  code { font-family: var(--mono); font-size: 12.3px; background: #eef2f5; border-radius: 5px; padding: 2px 6px; }
+  pre { background: #101c24; color: #d6e7ef; padding: 15px 18px; border-radius: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12.3px; line-height: 1.55; margin: 10px 0 0; }
+  .footer { text-align: center; color: var(--muted); font-size: 12px; padding: 6px 0 38px; }
+  @media (max-width: 820px) {
+    .cards { grid-template-columns: repeat(2, 1fr); }
+    .two { grid-template-columns: 1fr; }
+    .wrap { padding: 0 16px; }
+    section { padding: 22px 18px; }
+    .bar-row { grid-template-columns: 92px 1fr 64px; }
+  }
+  @media print {
+    body { background: #fff; }
+    .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    section { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow">Selection Review / task_engine · ARQ · Taskiq</div>
+    <div class="badge">2026-12-20 · 实测更新</div>
+    <h1>task_engine vs ARQ / Taskiq</h1>
+    <p class="subtitle">
+      面向“服务器端单机长期稳定运行”的重新评估。最新版本已支持 async run_once、优先级排队插队、
+      死信记录与重新入队；并发默认调整为 job-concurrency 8 / worker-max 4，并重新执行 I/O、CPU
+      与 image_proc 性能测试。本文基于 2026-12-20 最新测试结果更新三者选型结论。
+    </p>
+    <div class="meta">
+      <span>Python 3.10.12</span>
+      <span>32 vCPU / 31 GB</span>
+      <span>pytest 9.2.0</span>
+      <span>SQLite durable queue</span>
+      <span>单机回环网络</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section>
+    <h2>结论先行</h2>
+    <p class="note">按当前需求，不应把三者当成同一种“分布式任务队列”来比较。</p>
+    <div class="cards">
+      <div class="card green"><div class="num">task_engine</div><div class="label">单机长期运行：首选</div></div>
+      <div class="card"><div class="num">ARQ</div><div class="label">asyncio + Redis 分布式：更合适</div></div>
+      <div class="card"><div class="num">Taskiq</div><div class="label">多 Broker / 插件生态：更合适</div></div>
+      <div class="card orange"><div class="num">103 passed</div><div class="label">110 项现有用例，0 failed / 7 skipped</div></div>
+    </div>
+    <div class="callout" style="margin-top:18px">
+      <p><strong>结论：</strong>对“单服务器长期稳定运行、热插拔、自动重试、快速恢复”，<strong>task_engine 更合适</strong>。新增 async run_once、优先级插队、死信重新入队后，单机任务运行时的能力短板已明显缩小；ARQ/Taskiq 的价值仍集中在跨节点分发与共享事件循环的 async 生态。</p>
+      <p>但 task_engine 不是高并发异步 I/O 框架：异步任务采用“线程 + 每任务独立事件循环”，CPU 任务必须走 Worker/子进程；数千并发或跨节点场景仍应选 ARQ/Taskiq。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>本轮并发参数调整</h2>
+    <p class="note">依据上一轮建议：I/O 型提高 job 并发，CPU 型使用进程；Worker 上限按单机资源适度提高。</p>
+    <table>
+      <thead><tr><th>参数</th><th>调整前</th><th>调整后</th><th>依据</th></tr></thead>
+      <tbody>
+        <tr><td><code>--job-concurrency</code></td><td class="num">2</td><td class="num">8</td><td>I/O 型任务在 8 并发下接近线性扩展；16 仍可继续提升</td></tr>
+        <tr><td><code>--worker-max</code></td><td class="num">2</td><td class="num">4</td><td>32 核单机，给 CPU 型任务留出进程并行空间</td></tr>
+        <tr><td>CPU 任务执行方式</td><td>线程并发</td><td>Worker / isolation</td><td>纯 Python CPU 任务受 GIL 限制，线程增加无收益</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>最新能力升级</h2>
+    <p class="note">这些变化直接影响“单机长期运行”的选型结论，也是本轮重新评估的主要依据。</p>
+    <table>
+      <thead><tr><th>能力</th><th>当前实现</th><th>边界</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>异步 I/O 任务</td>
+          <td><code>async def run_once</code>；任务线程内独立事件循环；并发度由 <code>--job-concurrency</code> 控制</td>
+          <td><span class="tag mid">不是共享事件循环</span>，适合几十到几百并发，不适合数千长连接</td>
+        </tr>
+        <tr>
+          <td>任务排队与优先级</td>
+          <td><code>priority</code> 越大越先执行；支持对待执行任务动态调高优先级实现插队；同优先级 FIFO</td>
+          <td><span class="tag mid">无 DAG / 任务链</span>，不做上下游依赖编排</td>
+        </tr>
+        <tr>
+          <td>异常与死信恢复</td>
+          <td>失败指数退避重试；超过次数进入死信；支持 <code>?status=dead</code> 查询与 <code>/retry</code> 重新入队</td>
+          <td><span class="tag info">单机 SQLite</span>，不是跨节点死信队列</td>
+        </tr>
+        <tr>
+          <td>回归验证</td>
+          <td>110 项现有用例：103 passed / 0 failed / 7 skipped；新增异步、优先级、死信恢复用例</td>
+          <td><span class="tag mid">7 项 Redis 用例跳过</span>，多实例协调未在本环境完整验证</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>最新性能结果</h2>
+    <p class="note">微基准：本地回环、SQLite 持久队列、任务执行完成即记 done；绝对值受磁盘与机器负载影响。I/O 测试使用 0.2s sleep 模拟，未单独测量 async 协程吞吐；async 任务复用同一 <code>--job-concurrency</code> 并发槽位。</p>
+
+    <h3>I/O 型任务（sleep 0.2s，24 个）</h3>
+    <div class="bar-row"><span>并发 1</span><div class="bar-track"><div class="bar-fill" style="width:9%"></div></div><span class="bar-val">4.9 /s</span></div>
+    <div class="bar-row"><span>并发 4</span><div class="bar-track"><div class="bar-fill" style="width:34%"></div></div><span class="bar-val">18.6 /s</span></div>
+    <div class="bar-row"><span>并发 8</span><div class="bar-track"><div class="bar-fill" style="width:69%"></div></div><span class="bar-val">37.1 /s</span></div>
+    <div class="bar-row"><span>并发 16</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">54.1 /s</span></div>
+    <p class="note" style="margin-top:10px">24 个任务全部完成，0 error；从 1 到 16 并发吞吐提升约 11 倍。提交 24 个任务本身仅需 0.02–0.06s。</p>
+
+    <h3>CPU 型任务（纯 Python sum，12 个）</h3>
+    <table>
+      <thead><tr><th>线程并发</th><th class="num">总耗时</th><th class="num">吞吐</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td class="num">0.62–1.13s</td><td class="num">10.6–19.5 jobs/s</td><td>高方差，API 受理受 GIL 影响</td></tr>
+        <tr><td>4</td><td class="num">0.49–0.52s</td><td class="num">23.1–24.7 jobs/s</td><td>有改善，但远低于 4 倍线性</td></tr>
+      </tbody>
+    </table>
+    <div class="callout warn" style="margin-top:14px">
+      <p><strong>重要：</strong>CPU 任务在线程池中会拖慢 API 受理。测试中并发 1 时，12 个 CPU 任务的提交耗时曾达到 1.05s，因为执行线程持有 GIL；线程并发 4 虽然略快，但收益远低于 I/O 任务。CPU 型任务应使用 <code>--worker-process</code> 或 <code>--isolation</code>。</p>
+    </div>
+
+    <h3>image_proc 短任务（30 个，预热后）</h3>
+    <table>
+      <thead><tr><th>执行并发</th><th class="num">总耗时范围</th><th class="num">吞吐范围</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>4</td><td class="num">0.33–0.45s</td><td class="num">67–90 jobs/s</td><td>短任务测量抖动较大</td></tr>
+        <tr><td>8</td><td class="num">0.24–0.35s</td><td class="num">85–126 jobs/s</td><td>默认 8 并发，整体更快</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:10px">image_proc 单次仅约 5ms，结果对轮询开销、文件缓存和 SQLite 写入更敏感；不把单次峰值当作稳定吞吐。</p>
+
+    <h3>回归与运行时检查</h3>
+    <div class="two">
+      <div class="callout"><p><strong>现有测试套件</strong></p><p>110 项收集，103 passed / 0 failed / 7 skipped，33.50s；7 项为 Redis 协调用例环境跳过。</p><p><a href="task-engine-smoke-report-20261220.html">查看完整冒烟测试报告</a></p></div>
+      <div class="callout"><p><strong>运行时冒烟</strong></p><p>11/11 服务 alive；一次性任务 202 → done；参数非法 400；<code>/ready</code> 全绿。</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>三者对比</h2>
+    <p class="note">ARQ / Taskiq 未做同负载本地基准，以下性能判断为架构推断，不是实测排名。</p>
+    <table>
+      <thead><tr><th>维度</th><th>task_engine（最新）</th><th>ARQ</th><th>Taskiq</th></tr></thead>
+      <tbody>
+        <tr><td>核心定位</td><td>单机任务运行时：周期 + 一次性 + 进程隔离</td><td>Redis 分布式异步任务队列</td><td>多 Broker 异步任务框架</td></tr>
+        <tr><td>单机部署</td><td><span class="tag good">零外部依赖</span> systemd 即可</td><td>需要 Redis</td><td>需要 Broker + Result Backend</td></tr>
+        <tr><td>异步模型</td><td>线程 / 进程；支持 <code>async def run_once</code>（每任务独立事件循环）</td><td><span class="tag good">原生 async/await</span></td><td><span class="tag good">原生 async/await</span></td></tr>
+        <tr><td>I/O 并发</td><td><span class="tag mid">线程池 + 每任务 loop，几十到几百</span></td><td><span class="tag good">事件循环，适合高并发 I/O</span></td><td><span class="tag good">事件循环 + Broker</span></td></tr>
+        <tr><td>CPU 并行</td><td><span class="tag good">Worker / 子进程隔离</span></td><td>需外部进程/容器编排</td><td>需外部进程/容器编排</td></tr>
+        <tr><td>持久化</td><td>SQLite 租约队列，单机崩溃恢复</td><td>Redis 持久化，跨节点</td><td>Broker 持久化，跨节点</td></tr>
+        <tr><td>重试 / 死信</td><td><span class="tag good">5/10/20s + dead letter</span></td><td><span class="tag good">max_tries 可配置</span></td><td><span class="tag good">中间件/重试策略</span></td></tr>
+        <tr><td>调度</td><td>秒级 interval；无 cron</td><td><span class="tag good">内置 cron</span></td><td><span class="tag good">Scheduler 插件</span></td></tr>
+        <tr><td>任务编排</td><td>队列、优先级插队、重试、死信恢复；无 DAG/任务链</td><td>队列、cron、重试、超时</td><td>中间件、依赖注入、插件</td></tr>
+        <tr><td>生态成熟度</td><td><span class="tag mid">自研、较小</span></td><td><span class="tag good">成熟</span></td><td><span class="tag good">插件生态丰富</span></td></tr>
+        <tr><td>运维复杂度</td><td><span class="tag good">最低</span>：一个进程 + SQLite</td><td>中：Redis + Worker</td><td>中高：Broker + Worker + 插件</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>结论如何变化</h2>
+    <ul class="clean">
+      <li><strong>单机场景结论更强：</strong>并发默认调到 8/4 后，I/O 任务吞吐明显提升；新增 async run_once、优先级插队和死信重试后，持久化、重试、日志、备份和 systemd 部署都已具备；task_engine 足以承担单服务器长期任务，并成为该场景的首选。</li>
+      <li><strong>异步能力补齐，但不是等价物：</strong>async 任务可以并发等待 I/O，但实现是“线程 + 每任务独立事件循环”，不是 ARQ/Taskiq 的共享事件循环；高并发 async I/O 仍有明显差距。</li>
+      <li><strong>CPU 场景结论不变：</strong>线程并发不解决 GIL；必须使用 Worker 或 isolation。Worker 上限已从 2 调到 4，但不应把它当作无限 CPU 扩容。</li>
+      <li><strong>I/O 高并发仍有边界：</strong>线程 + 每任务 loop 在几十到几百并发有效，不适合数千长连接；ARQ/Taskiq 的共享事件循环仍更适合高并发 I/O。</li>
+      <li><strong>分布式结论不变：</strong>task_engine 的 SQLite 队列是单机本地持久化；跨节点、cron、任务链、分布式结果后端仍应选 ARQ/Taskiq。</li>
+      <li><strong>不应宣称全面超越：</strong>本次只验证 task_engine 单机微基准，没有与 ARQ/Taskiq 做同负载横向压测；不能据此得出“task_engine 比 Redis 队列快”的结论。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>选型建议</h2>
+    <table>
+      <thead><tr><th>场景</th><th>建议</th><th>关键参数</th></tr></thead>
+      <tbody>
+        <tr><td>单服务器、周期任务、图像/CPU 混合、希望低运维</td><td><span class="tag good">task_engine</span></td><td><code>--job-concurrency 8</code>；CPU 重任务加 <code>--worker-process --worker-max 4</code></td></tr>
+        <tr><td>单机 I/O 任务为主、几十到几百并发</td><td><span class="tag good">task_engine</span></td><td><code>async def run_once</code>；<code>--job-concurrency 8</code>，可试 16</td></tr>
+        <tr><td>已有 FastAPI/asyncio + Redis，需要多节点 Worker、cron</td><td><span class="tag info">ARQ</span></td><td>Redis + 多 Worker 副本</td></tr>
+        <tr><td>需要多 Broker、插件生态、复杂中间件</td><td><span class="tag info">Taskiq</span></td><td>Broker + Result Backend + Scheduler</td></tr>
+        <tr><td>未来从单机扩展到多节点</td><td>保留 task_engine 作为本地执行层，再引入 ARQ/Taskiq 做分发</td><td>不要现在为了“可能扩展”提前增加 Redis 运维面</td></tr>
+      </tbody>
+    </table>
+    <div class="callout" style="margin-top:18px">
+      <p><strong>最终判断：</strong>task_engine 不是 ARQ/Taskiq 的替代品，而是不同层级的工具。对当前“单机长期稳定运行”的目标，它是更简单、更合适的选择；对“分布式、高并发 async I/O”，ARQ/Taskiq 仍是更合适的工具。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>复现与说明</h2>
+    <pre>cd /opt/plugins/task_engine
+
+# 现有测试套件（需先停引擎，保证 8765/8766 空闲）
+python cli.py stop
+PYTHONPATH=/opt/plugins /opt/plugins/env/bin/python -m pytest tests -q
+
+# 启动引擎
+python cli.py run --http-port 8765 --api-port 8766 --daemon
+
+# I/O / CPU / image_proc 微基准方法见 README“测试与性能基线”</pre>
+    <p class="note" style="margin-top:12px">
+      微基准为本机单次/少量重复结果，短任务抖动明显；生产容量应以目标机器、真实任务耗时和下游依赖复测为准。
+      相关文档：<code>README.md</code> 的“测试与性能基线”和“长期稳定运行”章节。
+    </p>
+  </section>
+
+</main>
+
+<div class="footer wrap">task_engine selection review · 2026-12-20 · 基于最新能力、测试与性能结果</div>
+
+</body>
+</html>
