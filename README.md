@@ -406,6 +406,43 @@ python cli.py new-project --name demo --with-overwrite # 强制刷新模板文�
   生成 `run.py` + `client.py`，任务跑在独立进程但通过心跳被引擎监控（见下节）；
 - 单测在 `tests/test_scaffold.py`（模板默认值一致性、优先级、两步流程、就地生成入口的子进程执行与幂等）。
 
+### 引擎如何发现与控制子项目
+
+`task_engine/tasks/` **不需要、也不应该**出现子项目的任务文件。引擎掌控的是“发现入口 + 控制面”，不是把业务代码拷回核心仓库：
+
+```text
+inline（默认，引擎托管代码）
+video_tasks/app.py
+  └─ task_engine.run.main(--tasks-package video_tasks.tasks
+                          --extension video_tasks.tasks.extension)
+       └─ core/registry.py 扫描 video_tasks/tasks/*.py → ThreadService 子类
+            └─ 引擎服务管理器（start / pause / resume / stop / snapshot）
+                 └─ HTTP: /api/v1/tasks、/api/v1/services/{name}、/api/v1/run/{task_id}
+                      └─ cli.py list / status / <任务名> pause|resume|stop
+
+external（引擎托管租约，不托管进程）
+video_tasks/run.py + client.py（独立进程）
+  ├─ POST /api/v1/external/tasks                 注册租约
+  ├─ POST /api/v1/external/tasks/{id}/heartbeat  心跳 + runs/errors/last_result
+  └─ GET  /api/v1/external/tasks/{id}/commands   拉取 pause/resume/stop 并自行执行
+       └─ core/external.py 租约表：heartbeat_interval × lost_factor 无心跳 → lost
+```
+
+inline 模式的归属规则很关键：发现器只接收 `obj.__module__ == mod.__name__` 的任务类，所以子项目 `tasks/__init__.py` 不要 import 任务类，否则会被判成“不属于任何任务模块”而漏发现。external 模式则是“引擎排队指令、进程自己执行”：引擎不会直接杀外部进程，外部进程崩溃也不会被自动重启，只会如实标记 `lost`。
+
+启动后可这样验证（以 `video_tasks` 为例）：
+
+```bash
+cd /opt/plugins/video_tasks && make up
+# 另开终端
+python cli.py list
+python cli.py status
+python cli.py video_tasks_detect pause   # 再 resume / stop
+curl -s localhost:8766/api/v1/tasks | head
+```
+
+若需同时加载内置示例与子项目任务，`--tasks-package` 支持逗号分隔或重复传参，例如 `--tasks-package task_engine.tasks,video_tasks.tasks`。
+
 ### 任务跑在哪：`execution` 声明与执行载体
 
 任务类只**声明**期望载体，最终用哪种由引擎解析决定（`core/execution.py`，启动日志逐条打印）：
