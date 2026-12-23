@@ -83,6 +83,18 @@ class TradingExtension(Extension):
             default=3,
             help="连续多少个一致的异常价视为行情换档并重设基线（默认 3；0 关闭）",
         )
+        parser.add_argument(
+            "--trading-rebaseline-min-seconds",
+            type=float,
+            default=3.0,
+            help="换档所需的最短持续时间（秒）；默认 3，0 表示只按条数判定",
+        )
+        parser.add_argument(
+            "--trading-rebaseline-max-move-pct",
+            type=float,
+            default=50.0,
+            help="换档允许相对现基线的最大变动（%%）；默认 50，<=0 表示不限制",
+        )
 
     def register_routes(self, ctx: ExtensionContext) -> None:
         register_routes(
@@ -137,6 +149,12 @@ class TradingExtension(Extension):
                 args.trading_feed_silence_seconds
             ),
             price_rebaseline_ticks=args.trading_rebaseline_ticks,
+            price_rebaseline_min_seconds=_optional_positive(
+                args.trading_rebaseline_min_seconds
+            ),
+            price_rebaseline_max_move_pct=_optional_positive(
+                args.trading_rebaseline_max_move_pct
+            ),
         )
         self._runtime.start()
         log.info(

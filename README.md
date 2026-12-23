@@ -1299,7 +1299,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 | `DELETE /api/v1/trading/rules/{id}` | 删除规则 |
 | `GET /api/v1/trading/state` | 运行状态（feed 状态、决策数、队列深度、是否 dry-run） |
 | `POST /api/v1/trading/halt` / `resume` | 刹车 / 恢复 |
-| `POST /api/v1/trading/rearm` | 运维显式复位已触发的规则（body `{"rule_id": "..."}`，未知规则 404） |
+| `POST /api/v1/trading/rearm` | 运维显式复位已触发的规则（body `{"rule_id": "..."}`，未知规则 404，非 triggered 幂等）；复位会自增 `rearm_count`，因此已成功发出的单也能真正重发 |
 | `GET /api/v1/stream/ticks?symbols=A,B` | tick SSE（按 symbol 合并） |
 | `GET /api/v1/stream/orders?client_id=acc&last_event_id=n` | 订单事件 SSE（可重放） |
 
@@ -1307,9 +1307,10 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 
 - 默认 **dry-run**；`--trading-live` 才写 `trading:orders`。
 - 订单发送走有界队列（默认 1000）+ 每秒限速（默认 50）；队列满或 Redis 写失败立即 `halt`，不静默丢单。
-- `client_order_id = intent_id`，且 `intent_id = sha256(rule_id|rule.created_at|触发原因)[:32]`：规则是「触发一次即转 triggered」的状态机，因此同一规则实例同一原因在崩溃重放后得到同一个 ID，网关侧可幂等去重；`created_at` 保证删除后重建的同名规则不会撞旧键。执行器另有一层进程内 intent_id 去重（窗口 4096），重复提交不会二次入队。
+- `client_order_id = intent_id`，且 `intent_id = sha256(rule_id|rule.created_at|触发原因|rearm_count)[:32]`：规则是「触发一次即转 triggered」的状态机，因此同一规则实例同一原因在崩溃重放后得到同一个 ID，网关侧可幂等去重；`created_at` 保证删除后重建的同名规则不会撞旧键；`rearm_count` 只在运维 `rearm` 时自增，是唯一被允许改变键的动作。执行器另有一层进程内 intent_id 去重（窗口 4096），重复提交不会二次入队。
 - 规则只有在订单成功入队后才转 `triggered`；入队失败（队列满）时规则保持 `active` 并刹车，resume 后重新触发，不丢单也不重复下单。
 - 发送失败（队列已消费但 Redis 写失败）时规则已是 `triggered`，`resume()` 不会自动重发——是否重发属于资金决策。运维确认未成交后调 `POST /api/v1/trading/rearm {"rule_id": "..."}` 复位规则；失败的单会同时从执行器去重窗口摘掉，因此复位后同一个 `intent_id` 可以重新发出（去重只为挡重放，不为挡真重试）。
+- `rearm` 对「已成功发出」的单同样有效：复位时 `rearm_count` 自增，`intent_id` 与 `client_order_id` 随之换新，不会被执行器的去重窗口当成重放静默吞掉（旧实现只复位状态，结果规则转回 `triggered` 却一单未发）。
 - `resume` 会重新武装失败刹车（`/state` 里 `brake_armed` 可见）；否则一次发送失败后运维恢复，通道再坏也不会二次刹车。
 - 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账；队列打满时停机也不会阻塞（sentinel 用 `put_nowait`，消费线程本身带 0.2s 超时）。
 - 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
@@ -1328,9 +1329,14 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 只有通过闸门的 tick 才会更新价格基线、静默计时和 `tick_observer`（SSE `/stream/ticks`），保证行情视图与决策视图一致。
 
 - `ts_exchange` 支持 `Z` / `+08:00` 的 ISO-8601 与 int/float epoch（秒或毫秒），统一归一成 epoch 秒再比；直接按字符串字典序比会把同一时刻误判成乱序。只给接收时间的源仍按到达顺序处理。
+- 交易所时间戳只在 tick 被接纳之后才推进：否则一条「价脏但 ts 最新」的 tick 被丢弃后，会把随后一条「价正常、ts 介于两者之间」的 tick 判成乱序丢掉。
 - **基线不会锁死**：首个 tick 没有历史价时以该 symbol 全部规则的 `entry_price` 为基准（全部偏离超阈值才判脏）；该 symbol 没有任何规则时**不建立基线**（此时判断不了价格是否离谱）；连续 `price_rebaseline_ticks`（默认 3，0 关闭）个互相一致的异常价视为行情换档，`log.critical` 重设基线并计数 `price_rebaselined`。
-- `resume()` 会清空价格基线、交易所时间戳与静默起算点：否则旧基线会把已换档的行情永久判脏，旧起算点会让引擎在恢复后 1 秒内被再次刹车。
+- **换档不是「条数到了就翻」**：脏价连刷（行情源卡死重放、快照回灌、桩数据）同样会让若干条一致异常价连续到来，若无条件换档就会在错误价位触发止损。因此换档还要满足两条硬约束，并且换档那条**只更新基线、不参与触发评估**：
+  - 价位合理：相对现基线（无基线时相对最接近的 `entry_price`）的变动不超过 `price_rebaseline_max_move_pct`（默认 50%，A 股单日涨跌停远小于它；`<=0`/`None` 不限制）。实测 `100 → 0.01 ×3` 一律被拒，绝不产生 `trigger_price=0.01` 的止损单。
+  - 时间足够长：一致价必须持续 `price_rebaseline_min_seconds`（默认 3 秒），毫秒内连刷三条不足以换档（0 表示只按条数判定）。
+- `resume()` 会清空价格基线、交易所时间戳、换档窗口与静默起算点：否则旧基线会把已换档的行情永久判脏，旧起算点会让引擎在恢复后 1 秒内被再次刹车。
 - 行情静默看门狗：`feed_silence_halt_seconds` 默认 **关闭**（非交易时段的正常静默会在开盘前把引擎刹停）；显式配置后，超过该秒数没有**通过闸门**的 tick 即 `halt(feed silent...)`，`/state` 的 `last_tick_age` 暴露距上一有效 tick 的秒数；巡检粒度取 `min(1s, 阈值/2)`。
+- 看门狗**只在存在活跃规则时武装**：该 symbol 还没有规则（或重启后规则全是 `triggered`）时，首个 tick 会被闸门丢弃、静默计时永远不续命，照常武装就会在行情正常时误刹；从「无活跃规则」变成「有」（新增规则 / `rearm`）时静默窗口会重开，不会拿旧起算点立刻刹车。
 
 闸门参数在 CLI 上可调（同值也可直接传给 `TradingRuntime`）：
 
@@ -1339,6 +1345,8 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 | `--trading-price-deviation-pct` | 30 | 脏价格偏离阈值（%，`<=0` 关闭） |
 | `--trading-feed-silence-seconds` | 关闭 | 行情静默刹车阈值（秒） |
 | `--trading-rebaseline-ticks` | 3 | 连续多少条一致的异常价触发基线重设（0 关闭） |
+| `--trading-rebaseline-min-seconds` | 3 | 换档要求的最短持续时间（秒，`<=0` 只按条数判定） |
+| `--trading-rebaseline-max-move-pct` | 50 | 换档允许相对现基线的最大变动（%，`<=0` 不限制） |
 | `--trading-max-order-rate` | 50 | 每秒最大下单指令数 |
 
 边界：规则自带入场价/数量，引擎不维护真实持仓；券商回报、持仓对账、订单流消费组由交易网关负责。评估是单进程单线程，保证顺序但不做多核扩展。
@@ -1350,7 +1358,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（44）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN、基线重设、时间戳归一、observer 一致性、满队列停机、静默看门狗、CLI 接线、规则 rearm、失败重发、`parse_rule` 逐条边界）。全量套件当前为 `287 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（64）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）。全量套件当前为 `306 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -2048,6 +2056,21 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 - **§6 `job_queue.py` 覆盖盲区**：补齐失败退避（`2**n*5` 封顶 60s）、死信 `requeue`、租约过期回收（`LeaseExpired`）三类用例。
 
 未做、需要单独排期的：`run_engine`（radon F 级）等热点拆分、生产代码整体纳入 mypy、`cli.py` 的 `urlopen` scheme 白名单（URL 由固定 `http://` + 主机参数拼成，不存在用户可控 scheme）、以及上表仍开放的 2 条交易语义项（刹车期穿越的补偿单、缺口保护）。
+
+### 2026-12-23 第三轮复审（G1–G5）处理情况
+
+第三轮复审确认 F1–F12 全部闭环，对新暴露的 5 条残余设计问题只做「能挡住资金损失、代价可控」的部分：
+
+| 编号 | 问题（复审结论） | 处理 |
+|---|---|---|
+| G1 | 换档可被 3 条相同脏价利用：`100 → 0.01 ×3` 翻基线并在 0.01 触发止损单；同一机制还能让脏 tick 给静默看门狗续命 | 换档加两条硬约束：价位合理（`--trading-rebaseline-max-move-pct`，默认 50%）+ 时间足够久（`--trading-rebaseline-min-seconds`，默认 3s）；换档那条只重设基线、不参与触发评估。脏价连刷不再能翻基线，看门狗也不被它续命 |
+| G2 | `rearm` 对「已成功发出」的单无效：`intent_id` 不含 `rearm_count`，复位后同一键被去重窗口静默吞掉 | `Rule.rearm_count` 参与 `intent_id` / `client_order_id`，`rearm_rule()` 自增；成功单复位后生成新键真正重发（单测断言 `orders_sent` 1 → 2 且 `orders_deduped=0`） |
+| G3 | `parse_rule` 接受 inf / nan：`inf <= 0` 为 False 能穿过下界校验，`entry_price=inf` 会让偏离闸门恒为 False | `_positive()` 前置 `math.isfinite`，inf/-inf/nan 一律 400；五个数值字段参数化单测 |
+| G4 | 无活跃规则时看门狗会在正常行情下误刹（首个 tick 被闸门丢弃、静默计时不续命） | 看门狗只在存在活跃规则时武装；从「无活跃规则」变「有」时重开静默窗口，避免拿旧起算点立刻刹车 |
+| G5 | 被丢弃的脏 tick 已先推进 `_last_exchange_ts`，把随后一条正常 tick 判成乱序 | 时间戳提交挪到 tick 接纳之后 |
+| — | mypy 生产代码 151 errors / 19 files；bandit `cli.py` 三处 `urlopen`（B310）；`run_engine` F(126) 等 E/F 级热点 | 仍未动：属独立的类型/复杂度治理变更集，不在本轮范围（`cli.py` 的 URL 由固定 scheme + 主机参数拼成，不存在用户可控 scheme） |
+
+本轮质量门禁：`ruff check` 全绿、`ruff format --check` 全绿、仓库既定 mypy 范围（`tests/audit`）Success、`pytest` 306 passed / 7 skipped（3 个 `test_cli.py` 用例在引擎 daemon 常驻时按已知口径假失败）。
 
 ### 复现与回滚
 

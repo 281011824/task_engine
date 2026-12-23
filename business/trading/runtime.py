@@ -69,6 +69,8 @@ class TradingRuntime:
         price_deviation_pct: float | None = 30.0,
         feed_silence_halt_seconds: float | None = None,
         price_rebaseline_ticks: int = 3,
+        price_rebaseline_min_seconds: float | None = 3.0,
+        price_rebaseline_max_move_pct: float | None = 50.0,
     ) -> None:
         if price_deviation_pct is not None and price_deviation_pct <= 0:
             raise ValueError("price_deviation_pct must be > 0 or None")
@@ -76,6 +78,16 @@ class TradingRuntime:
             raise ValueError("feed_silence_halt_seconds must be > 0 or None")
         if price_rebaseline_ticks < 0:
             raise ValueError("price_rebaseline_ticks must be >= 0")
+        if (
+            price_rebaseline_min_seconds is not None
+            and price_rebaseline_min_seconds < 0
+        ):
+            raise ValueError("price_rebaseline_min_seconds must be >= 0 or None")
+        if (
+            price_rebaseline_max_move_pct is not None
+            and price_rebaseline_max_move_pct <= 0
+        ):
+            raise ValueError("price_rebaseline_max_move_pct must be > 0 or None")
         self._lock = threading.RLock()
         self._publish = publish or (lambda account, payload: None)
         self._tick_observer = tick_observer
@@ -85,9 +97,13 @@ class TradingRuntime:
         self._last_price: dict[str, tuple[float, str]] = {}
         self._last_exchange_ts: dict[str, float] = {}
         self._suspect_prices: dict[str, list[float]] = {}
+        # 当前换档窗口里第一条可疑价的到达时刻（monotonic），用于「条数 + 时间」双确认
+        self._suspect_since: dict[str, float] = {}
         self._price_deviation_pct = price_deviation_pct
         self._feed_silence_halt_seconds = feed_silence_halt_seconds
         self._price_rebaseline_ticks = price_rebaseline_ticks
+        self._price_rebaseline_min_seconds = price_rebaseline_min_seconds
+        self._price_rebaseline_max_move_pct = price_rebaseline_max_move_pct
         # 看门狗检查粒度必须小于阈值，否则 0.5s 阈值要等 1s 才被看到
         self._saver_wait = (
             1.0
@@ -178,8 +194,12 @@ class TradingRuntime:
         with self._lock:
             if rule.rule_id in self._rules:
                 raise ValueError(f"rule already exists: {rule.rule_id}")
+            was_armed = self._watchdog_armed_locked()
             self._rules[rule.rule_id] = rule
             self._by_symbol.setdefault(rule.symbol, []).append(rule.rule_id)
+            if not was_armed:
+                # 从「没有活跃规则」变成「有」：重开静默窗口，否则会拿旧起算点立刻误刹
+                self._reopen_watchdog_locked()
             try:
                 self._store.save(list(self._rules.values()))
             except OSError as exc:
@@ -214,18 +234,26 @@ class TradingRuntime:
         下单失败后规则已经是 `triggered`（并发数已计入决策），`resume()` 不会
         重发。是否重发属于资金决策，只能由运维确认（未成交 / 已撤单）后显式
         调用；对非 triggered 的规则是幂等的，直接返回当前快照。
+
+        复位会自增 `rearm_count`（参与 `intent_id`）：否则「已成功发出」的单
+        复位后仍是同一个键，被执行器去重窗口当成重放静默吞掉，规则转回
+        `triggered` 却不会有任何订单发出去。
         """
         with self._lock:
             rule = self._rules.get(rule_id)
             if rule is None:
                 return None
             if rule.status == "triggered":
+                was_armed = self._watchdog_armed_locked()
                 rule.status = "active"
                 rule.triggered_at = None
                 rule.trigger_reason = None
+                rule.rearm_count += 1
                 symbols = self._by_symbol.setdefault(rule.symbol, [])
                 if rule_id not in symbols:
                     symbols.append(rule_id)
+                if not was_armed:
+                    self._reopen_watchdog_locked()
                 try:
                     self._store.save(list(self._rules.values()))
                 except OSError as exc:
@@ -257,6 +285,7 @@ class TradingRuntime:
             self._last_price.clear()
             self._last_exchange_ts.clear()
             self._suspect_prices.clear()
+            self._suspect_since.clear()
         # 重新武装刹车：否则本次 resume 之后通道再坏也不会二次刹车（fail-open）
         self._executor.rearm()
         log.warning("trading resumed by operator")
@@ -285,6 +314,8 @@ class TradingRuntime:
                 "last_tick_age": self._last_tick_age(),
                 "price_deviation_pct": self._price_deviation_pct,
                 "price_rebaseline_ticks": self._price_rebaseline_ticks,
+                "price_rebaseline_min_seconds": self._price_rebaseline_min_seconds,
+                "price_rebaseline_max_move_pct": self._price_rebaseline_max_move_pct,
                 "feed_silence_halt_seconds": self._feed_silence_halt_seconds,
                 "decisions": self.decisions,
                 "orders_sent": self._executor.sent,
@@ -312,7 +343,15 @@ class TradingRuntime:
                 admitted = True
                 self._last_price[tick.symbol] = (tick.price, tick.ts_engine)
                 self._last_tick_monotonic = time.monotonic()
-                if verdict == "snapshot":
+                if verdict == "rebaselined":
+                    # 换档价只用来重设基线：让这条报价直接参与评估，等于
+                    # 允许「连刷几条相同脏价 → 在脏价位触发止损」。
+                    log.warning(
+                        "rebaselined tick not evaluated: %s price=%s",
+                        tick.symbol,
+                        tick.price,
+                    )
+                elif verdict == "snapshot":
                     self.ticks_snapshot += 1
                 elif not self._halted:
                     fatal_reason = self._evaluate_tick(tick)
@@ -326,13 +365,14 @@ class TradingRuntime:
 
     # ------------------------------------------------------------ 内部
     def _admit_tick(self, tick: Tick) -> str:
-        """脏行情闸门；返回 ``"live"`` / ``"snapshot"`` / ``"dropped"``。
+        """脏行情闸门；返回 ``"live"`` / ``"snapshot"`` / ``"rebaselined"`` / ``"dropped"``。
 
         - 非有限价格（NaN/Inf）直接丢弃：否则所有 `</>` 比较都为 False，
           会绕过全部闸门并写坏价格基线；
         - `ts_exchange` 回退视为乱序，整条丢弃且不回退 `_last_price`；
         - 价格相对上一 tick（无历史时相对 `entry_price`）偏离超阈值视为脏数据；
-        - 连续 `price_rebaseline_ticks` 个互相一致的异常价视为行情换档，重设基线。
+        - 连续 `price_rebaseline_ticks` 个价位合理、且持续足够久的异常价视为
+          行情换档，重设基线；换档那条只更新基线，不进入触发评估。
         """
         if not math.isfinite(tick.price):
             self.ticks_price_anomaly += 1
@@ -340,6 +380,7 @@ class TradingRuntime:
                 "non-finite price dropped: %s price=%r", tick.symbol, tick.price
             )
             return "dropped"
+        stamp: float | None = None
         if tick.ts_exchange is not None:
             stamp = _parse_ts(tick.ts_exchange)
             if stamp is None:
@@ -362,27 +403,33 @@ class TradingRuntime:
                         last,
                     )
                     return "dropped"
-                # 该 tick 已是本 symbol 见过的最新交易所时间
-                self._last_exchange_ts[tick.symbol] = stamp
         previous = self._last_price.get(tick.symbol)
         if previous is None and not self._entry_prices(tick.symbol):
             # 无任何参照（首个 tick 且该 symbol 没有规则）时不建立基线：
             # 此时判断不了价格是否离谱，写进去会把后续正常价格永久判脏。
             return "dropped"
-        if self._tick_price_is_anomalous(
-            tick, previous
-        ) and not self._rebaseline_locked(tick):
-            self.ticks_price_anomaly += 1
-            log.warning(
-                "price anomaly dropped: %s price=%s previous=%s limit=%s%%",
-                tick.symbol,
-                tick.price,
-                previous[0] if previous is not None else None,
-                self._price_deviation_pct,
-            )
-            return "dropped"
+        verdict = "snapshot" if tick.source == "snapshot" else "live"
+        if self._tick_price_is_anomalous(tick, previous):
+            if not self._rebaseline_locked(tick):
+                self.ticks_price_anomaly += 1
+                log.warning(
+                    "price anomaly dropped: %s price=%s previous=%s limit=%s%%",
+                    tick.symbol,
+                    tick.price,
+                    previous[0] if previous is not None else None,
+                    self._price_deviation_pct,
+                )
+                return "dropped"
+            # 快照本来就不评估，无需换档标记
+            if verdict != "snapshot":
+                verdict = "rebaselined"
+        # 交易所时间戳只在 tick 被接纳后推进：先推进会让一条「价脏但 ts 最新」
+        # 的 tick 把随后的正常 tick 判成乱序丢掉。
+        if stamp is not None:
+            self._last_exchange_ts[tick.symbol] = stamp
         self._suspect_prices.pop(tick.symbol, None)
-        return "snapshot" if tick.source == "snapshot" else "live"
+        self._suspect_since.pop(tick.symbol, None)
+        return verdict
 
     def _evaluate_tick(self, tick: Tick) -> str:
         """评估该 tick 命中的所有规则；返回刹车原因（正常为空串）。"""
@@ -406,16 +453,27 @@ class TradingRuntime:
         return ""
 
     def _rebaseline_locked(self, tick: Tick) -> bool:
-        """连续 N 个互相一致的异常价 → 重设基线；返回是否已重设。
+        """连续 N 个「价位合理且持续够久」的一致异常价 → 重设基线；返回是否已重设。
 
         没有这条兜底，一次跳空或一次脏 tick 会让该 symbol 的正常价格永久
         判脏，止损再也发不出去（基线锁死）。`price_rebaseline_ticks=0` 关闭
         自动重设，只能靠 `resume()` 手工复位。
+
+        但「条数到了就换档」本身是可被利用的：行情源卡死重放、快照回灌或
+        桩数据都会连刷几条一致的离谱价，若直接换档，止损会在错误价位被
+        触发（100 → 0.01 ×3 → 以 0.01 触发市价卖单）。因此换档还要满足：
+
+        - 相对现基线（无基线时相对最接近的 `entry_price`）的变动不超过
+          `price_rebaseline_max_move_pct`（默认 50%，A 股单日涨跌停远小于它）；
+        - 一致价必须持续 `price_rebaseline_min_seconds`（默认 3s），而不是
+          几百毫秒内连刷三条。
         """
         limit = self._price_rebaseline_ticks
         if limit <= 0:
             return False
         suspects = self._suspect_prices.setdefault(tick.symbol, [])
+        if not suspects:
+            self._suspect_since[tick.symbol] = time.monotonic()
         suspects.append(tick.price)
         del suspects[:-limit]
         low = min(suspects)
@@ -425,20 +483,65 @@ class TradingRuntime:
             # 后面一致的新档位价格一直挡住，等于没有兜底）。
             suspects.clear()
             suspects.append(tick.price)
+            self._suspect_since[tick.symbol] = time.monotonic()
             return False
         if len(suspects) < limit:
             return False
         previous = self._last_price.get(tick.symbol)
+        if not self._rebaseline_is_plausible(tick.symbol, tick.price, previous):
+            log.error(
+                "price baseline re-base refused: %s %s -> %.6g exceeds %s%% move limit",
+                tick.symbol,
+                f"{previous[0]:.6g}" if previous is not None else "n/a",
+                tick.price,
+                self._price_rebaseline_max_move_pct,
+            )
+            return False
+        span = time.monotonic() - self._suspect_since[tick.symbol]
+        if (
+            self._price_rebaseline_min_seconds is not None
+            and span < self._price_rebaseline_min_seconds
+        ):
+            log.warning(
+                "price baseline re-base deferred: %s %.6g consistent for %.2fs < %ss",
+                tick.symbol,
+                tick.price,
+                span,
+                self._price_rebaseline_min_seconds,
+            )
+            return False
         log.critical(
-            "price baseline re-based: %s %s -> %.6g after %d consistent ticks",
+            "price baseline re-based: %s %s -> %.6g after %d consistent ticks in %.2fs",
             tick.symbol,
             f"{previous[0]:.6g}" if previous is not None else "n/a",
             tick.price,
             limit,
+            span,
         )
         self.price_rebaselined += 1
         suspects.clear()
         return True
+
+    def _rebaseline_is_plausible(
+        self, symbol: str, price: float, previous: tuple[float, str] | None
+    ) -> bool:
+        """换档目标价是否落在「合理价位」内，而不是一条离谱的脏价。
+
+        有历史基线时相对基线比较；还没有基线（symbol 从未被接纳过）时相对
+        最接近的 `entry_price` 比较——用最接近的那条是为了不让离场太远的
+        规则把一次正常换档挡死，同时仍能拦住 100 → 0.01 这类数量级错误。
+        """
+        limit = self._price_rebaseline_max_move_pct
+        if limit is None:
+            return True
+        if previous is not None and previous[0] > 0:
+            reference = previous[0]
+        else:
+            references = self._entry_prices(symbol)
+            if not references:
+                return True
+            reference = min(references, key=lambda item: abs(price - item))
+        return not self._deviates(price, reference, limit)
 
     def _tick_price_is_anomalous(
         self, tick: Tick, previous: tuple[float, str] | None
@@ -479,14 +582,19 @@ class TradingRuntime:
         return round(time.monotonic() - self._last_tick_monotonic, 3)
 
     def _check_feed_silence(self) -> None:
-        """行情静默看门狗：仅当启用 feed 且配置了阈值时生效。
+        """行情静默看门狗：仅当启用 feed、配置了阈值且有活跃规则时生效。
 
         默认关闭（`feed_silence_halt_seconds=None`），否则非交易时段的正常
-        静默会在开盘前就把引擎刹停。
+        静默会在开盘前就把引擎刹停。没有活跃规则时也不武装：此时该 symbol
+        的首个 tick 会被闸门丢弃（无基线、无可参照规则），静默计时永远不
+        续命，行情正常也会在阈值一到就误刹。
         """
         limit = self._feed_silence_halt_seconds
         if limit is None or self._feed is None:
             return
+        with self._lock:
+            if not self._watchdog_armed_locked():
+                return
         anchor = self._last_tick_monotonic
         if anchor is None:
             anchor = self._started_monotonic
@@ -495,6 +603,18 @@ class TradingRuntime:
         age = time.monotonic() - anchor
         if age >= limit:
             self.halt(f"feed silent for {age:.1f}s (limit {limit:.1f}s)")
+
+    def _watchdog_armed_locked(self) -> bool:
+        return any(rule.status == "active" for rule in self._rules.values())
+
+    def _reopen_watchdog_locked(self) -> None:
+        """重开静默窗口：看门狗从「未武装」变成「武装」时不能沿用旧起算点。
+
+        否则重启后规则全是 `triggered`、行情照常推送的引擎，运维补一条规则
+        或 rearm 一下就会拿引擎启动时刻当起算点，立刻被判定成行情静默。
+        """
+        self._started_monotonic = time.monotonic()
+        self._last_tick_monotonic = None
 
     def _symbols(self) -> list[str]:
         with self._lock:

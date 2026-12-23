@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -41,6 +42,8 @@ class Rule:
     low_watermark: float | None = None
     triggered_at: str | None = None
     trigger_reason: str | None = None
+    # 运维 rearm 的次数：参与 intent_id，保证「已成功发出」的单复位后能真正重发
+    rearm_count: int = 0
     created_at: str = field(default_factory=utc_ms_now)
 
     def to_dict(self) -> dict[str, Any]:
@@ -81,6 +84,11 @@ def _positive(value: Any, name: str) -> float:
         number = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{name} must be a number") from None
+    # inf / nan 必须单独拦：`inf <= 0` 为 False 能穿过下界校验，而
+    # `entry_price=inf` 会让偏离闸门恒为 False（abs(p-inf)/inf 是 nan），
+    # 等于把该规则之下的价格校验整个关掉。
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
     if number <= 0:
         raise ValueError(f"{name} must be > 0, got {number}")
     return number

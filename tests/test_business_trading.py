@@ -71,6 +71,28 @@ def test_parse_rule_rejects_bad_arguments() -> None:
         _rule(qty=0)
 
 
+@pytest.mark.parametrize(
+    "field", ["entry_price", "qty", "stop_loss", "take_profit", "trailing_distance"]
+)
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_parse_rule_rejects_non_finite_numbers(field, value) -> None:
+    """inf / nan 必须挡在规则入库前。
+
+    `inf <= 0` 为 False 能穿过下界校验，而 `entry_price=inf` 会让偏离闸门
+    恒为 False（`abs(p-inf)/inf` 是 nan），等于把该规则的价格校验整个关掉。
+    """
+    payload = {
+        "symbol": SYMBOL,
+        "side": "long",
+        "qty": 1,
+        "entry_price": 100,
+        "stop_loss": 95,
+    }
+    payload[field] = value
+    with pytest.raises(ValueError, match="must be a finite number"):
+        parse_rule(payload)
+
+
 # ---------------------------------------------------------------- 评估逻辑
 def test_long_stop_loss_triggers_once() -> None:
     rule = _rule()
@@ -540,6 +562,7 @@ def test_executor_stop_with_full_queue_does_not_block() -> None:
 def test_feed_silence_watchdog_halts_when_enabled(tmp_path) -> None:
     runtime = _runtime(tmp_path, enable_feed=True, feed_silence_halt_seconds=0.2)
     try:
+        _add_stop_rule(runtime)  # 看门狗只在有活跃规则时才武装
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline and not runtime.state()["halted"]:
             time.sleep(0.05)
@@ -591,20 +614,129 @@ def test_tick_without_rules_does_not_lock_baseline(tmp_path) -> None:
 
 def test_consistent_anomalies_rebaseline_instead_of_deadlock(tmp_path) -> None:
     """一次脏 tick 之后行情换档，不能把该 symbol 的正常价格永久判脏。"""
-    runtime = _runtime(tmp_path, price_rebaseline_ticks=3)
+    runtime = _runtime(
+        tmp_path, price_rebaseline_ticks=3, price_rebaseline_min_seconds=0
+    )
     try:
         _add_stop_rule(runtime)
         runtime.on_tick(_tick(100.0))
         runtime.on_tick(_tick(0.01))
         assert runtime.state()["ticks_price_anomaly"] == 1
 
-        # 60 相对 100 偏离 40%，单条被判脏；连续 3 条一致 → 重设基线并评估
+        # 60 相对 100 偏离 40%，单条被判脏；连续 3 条一致且在涨跌停带内 → 重设基线
         for _ in range(3):
             runtime.on_tick(_tick(60.0))
         state = runtime.state()
         assert state["price_rebaselined"] == 1
         assert state["last_price"][SYMBOL]["price"] == 60.0
-        assert state["decisions"] == 1  # 60 <= 95，止损在新基线下正常触发
+        assert state["decisions"] == 0  # 换档那条只更新基线，不参与触发
+
+        runtime.on_tick(_tick(60.0))  # 换档之后的新档位正常评估
+        assert runtime.state()["decisions"] == 1  # 60 <= 95，止损在新基线下触发
+    finally:
+        runtime.stop()
+
+
+def test_dirty_price_burst_cannot_rebaseline_or_order(tmp_path) -> None:
+    """100 → 0.01 ×3 不能翻基线，更不能在 0.01 触发止损单。"""
+    runtime = _runtime(tmp_path, price_rebaseline_ticks=3)
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(100.0))
+        for _ in range(3):
+            runtime.on_tick(_tick(0.01))
+        state = runtime.state()
+        assert state["price_rebaselined"] == 0
+        assert state["last_price"][SYMBOL]["price"] == 100.0
+        assert state["decisions"] == 0
+        assert runtime.list_rules()[0]["status"] == "active"
+
+        runtime.on_tick(_tick(94.0))  # 真实价格回来仍能正常评估
+        assert runtime.state()["decisions"] == 1
+    finally:
+        runtime.stop()
+
+
+def test_rebaseline_requires_sustained_window(tmp_path) -> None:
+    """换档要「条数 + 时间」双确认：毫秒内连刷三条一致价不足以翻基线。"""
+    runtime = _runtime(
+        tmp_path,
+        price_rebaseline_ticks=3,
+        price_rebaseline_min_seconds=0.3,
+    )
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(100.0))
+        for _ in range(3):
+            runtime.on_tick(_tick(60.0))
+        state = runtime.state()
+        assert state["price_rebaselined"] == 0
+        assert state["ticks_price_anomaly"] == 3
+        assert state["last_price"][SYMBOL]["price"] == 100.0
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and runtime.state()["price_rebaselined"] == 0:
+            runtime.on_tick(_tick(60.0))
+            time.sleep(0.05)
+        state = runtime.state()
+        assert state["price_rebaselined"] == 1
+        assert state["last_price"][SYMBOL]["price"] == 60.0
+        assert state["decisions"] == 0  # 换档那条不评估
+        assert runtime.list_rules()[0]["status"] == "active"
+
+        runtime.on_tick(_tick(60.0))
+        assert runtime.state()["decisions"] == 1
+        assert runtime.list_rules()[0]["status"] == "triggered"
+    finally:
+        runtime.stop()
+
+
+def test_feed_watchdog_not_armed_without_active_rules(tmp_path) -> None:
+    """没有活跃规则时不武装静默看门狗。
+
+    该 symbol 的首个 tick 会被闸门丢弃（无基线、无可参照规则），静默计时
+    永远不续命；若照常武装，行情正常也会在阈值一到就误刹。
+    """
+    runtime = _runtime(tmp_path, enable_feed=True, feed_silence_halt_seconds=0.5)
+    try:
+        time.sleep(1.0)
+        assert runtime.state()["halted"] is False
+
+        _add_stop_rule(runtime)  # 武装：起算点必须重开，不能拿引擎启动时刻
+        time.sleep(0.15)
+        assert runtime.state()["halted"] is False
+
+        time.sleep(1.2)  # 有活跃规则且真的没有行情 → 该刹
+        assert runtime.state()["halted"] is True
+        assert "feed silent" in runtime.state()["halt_reason"]
+    finally:
+        runtime.stop()
+
+
+def test_dirty_price_tick_does_not_poison_exchange_ts(tmp_path) -> None:
+    """「价脏但 ts 最新」的 tick 不能把随后一条正常 tick 判成乱序丢掉。"""
+    runtime = _runtime(tmp_path)
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(
+            Tick(
+                SYMBOL,
+                100.0,
+                utc_ms_now(),
+                ts_exchange="2026-12-23T10:00:00Z",
+            )
+        )
+        runtime.on_tick(
+            Tick(SYMBOL, 0.01, utc_ms_now(), ts_exchange="2026-12-23T10:00:09Z")
+        )
+        assert runtime.state()["ticks_price_anomaly"] == 1
+
+        runtime.on_tick(
+            Tick(SYMBOL, 94.0, utc_ms_now(), ts_exchange="2026-12-23T10:00:05Z")
+        )
+        state = runtime.state()
+        assert state["ticks_out_of_order"] == 0
+        assert state["decisions"] == 1
     finally:
         runtime.stop()
 
@@ -634,6 +766,7 @@ def test_resume_reopens_feed_silence_window(tmp_path) -> None:
     """resume 后不能沿用旧的静默起算点导致 1 秒内被再次刹车。"""
     runtime = _runtime(tmp_path, enable_feed=True, feed_silence_halt_seconds=1.0)
     try:
+        _add_stop_rule(runtime)
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not runtime.state()["halted"]:
             time.sleep(0.05)
@@ -724,6 +857,10 @@ def test_extension_wires_gate_params_from_cli(tmp_path) -> None:
             "2",
             "--trading-rebaseline-ticks",
             "4",
+            "--trading-rebaseline-min-seconds",
+            "5",
+            "--trading-rebaseline-max-move-pct",
+            "0",
         ]
     )
     ctx = ExtensionContext(
@@ -740,6 +877,8 @@ def test_extension_wires_gate_params_from_cli(tmp_path) -> None:
         assert state["price_deviation_pct"] == 5.0
         assert state["feed_silence_halt_seconds"] == 2.0
         assert state["price_rebaseline_ticks"] == 4
+        assert state["price_rebaseline_min_seconds"] == 5.0
+        assert state["price_rebaseline_max_move_pct"] is None  # CLI 的 <=0 = 不限制
     finally:
         extension.stop()
 
@@ -776,6 +915,35 @@ def test_triggered_rule_can_be_rearmed(tmp_path) -> None:
 
         runtime.on_tick(_tick(94.0))  # 复位后可再次触发
         assert runtime.state()["decisions"] == 2
+    finally:
+        runtime.stop()
+
+
+def test_rearm_after_successful_dispatch_sends_new_order(tmp_path) -> None:
+    """已成功发出的单 rearm 之后必须能真正重发。
+
+    `intent_id` 参与 `rearm_count`；否则复位后的规则拿回同一个键，被执行器
+    去重窗口当成重放静默吞掉——规则转回 triggered 却没有任何订单发出。
+    """
+    events: list[dict] = []
+    runtime = _runtime(
+        tmp_path, publish=lambda account, payload: events.append(payload)
+    )
+    try:
+        _add_stop_rule(runtime)
+        rule_id = runtime.list_rules()[0]["rule_id"]
+        runtime.on_tick(_tick(94.0))
+        _wait_until(lambda: runtime.state()["orders_sent"] == 1)
+        first_order_id = events[0]["client_order_id"]
+
+        snapshot = runtime.rearm_rule(rule_id)
+        assert snapshot is not None and snapshot["rearm_count"] == 1
+
+        runtime.on_tick(_tick(94.0))
+        _wait_until(lambda: runtime.state()["orders_sent"] == 2)
+        state = runtime.state()
+        assert state["orders_deduped"] == 0
+        assert events[-1]["client_order_id"] != first_order_id
     finally:
         runtime.stop()
 

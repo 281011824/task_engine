@@ -61,12 +61,16 @@ def _intent(rule: Rule, tick: Tick, reason: str, side: str) -> OrderIntent:
 
 
 def intent_id_for(rule: Rule, reason: str) -> str:
-    """确定性幂等键：同一规则实例、同一触发原因永远得到同一个 ID。
+    """确定性幂等键：同一规则实例、同一触发原因、同一重发次数永远得到同一个 ID。
 
     规则是「触发一次即转 triggered」的状态机，因此 (rule_id, created_at, reason)
     在一次持仓生命周期内唯一；键里不能掺 tick 时间戳，否则崩溃重放会生成新 ID，
     券商侧 client_order_id 去重随即失效。`created_at` 保证「删掉同名规则再新建」
     不会与旧规则的键撞车（否则新单会被当成重放静默丢弃）。
+
+    `rearm_count` 是唯一允许改变键的运维动作：`rearm_rule()` 自增它，复位后的
+    规则才会生成新键并真正重发；否则「已成功发出」的单复位后会被执行器去重
+    窗口当成重放静默吞掉（规则转 triggered，但没有任何订单发出）。
     """
-    raw = f"{rule.rule_id}|{rule.created_at}|{reason}"
+    raw = f"{rule.rule_id}|{rule.created_at}|{reason}|{rule.rearm_count}"
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
