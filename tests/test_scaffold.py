@@ -150,7 +150,10 @@ def test_generates_expected_tree(tmp_path: Path) -> None:
         "scripts/smoke.py",
     }
     assert expected <= {
-        str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()
+        # Windows 上 str(Path) 是反斜杠，比较前统一成正斜杠
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file()
     }
 
 
