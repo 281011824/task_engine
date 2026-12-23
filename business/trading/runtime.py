@@ -161,6 +161,8 @@ class TradingRuntime:
         with self._lock:
             self._halted = False
             self._halt_reason = ""
+        # 重新武装刹车：否则本次 resume 之后通道再坏也不会二次刹车（fail-open）
+        self._executor.rearm()
         log.warning("trading resumed by operator")
 
     def state(self) -> dict[str, Any]:
@@ -182,6 +184,8 @@ class TradingRuntime:
                 "decisions": self.decisions,
                 "orders_sent": self._executor.sent,
                 "orders_failed": self._executor.failed,
+                "orders_deduped": self._executor.deduped,
+                "brake_armed": self._executor.brake_armed,
                 "order_queue": self._executor.queue_depth,
                 "feed_status": self._feed_status,
                 "state_save_errors": self.state_save_errors,
@@ -202,15 +206,17 @@ class TradingRuntime:
                     intent = evaluate(rule, tick)
                     if intent is None:
                         continue
+                    # 先入队、后置状态：入队失败（队列满）时规则保持 active，
+                    # resume 后会用同一个确定性 intent_id 重新触发，不会丢单。
+                    if not self._executor.submit(intent):
+                        fatal_reason = "order queue full"
+                        break
                     rule.status = "triggered"
                     rule.triggered_at = intent.ts_engine
                     rule.trigger_reason = intent.reason
                     self._by_symbol[tick.symbol].remove(rule_id)
                     self.decisions += 1
                     self._dirty.set()
-                    if not self._executor.submit(intent):
-                        fatal_reason = "order queue full"
-                        break
         if self._tick_observer is not None:
             try:
                 self._tick_observer(tick)

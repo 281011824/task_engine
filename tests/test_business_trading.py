@@ -77,6 +77,28 @@ def test_long_stop_loss_triggers_once() -> None:
     assert intent.qty == 100 and intent.client_order_id == intent.intent_id
 
 
+def test_intent_id_is_deterministic_per_rule_and_reason() -> None:
+    rule = _rule(rule_id="fixed-rule")
+    first = evaluate(rule, _tick(95.0))
+    replay = evaluate(rule, _tick(94.0))  # 崩溃重放：价格与时间戳都不同
+    assert first is not None and replay is not None
+    assert first.intent_id == replay.intent_id
+    assert len(first.intent_id) == 32
+
+    same_id_other_reason = _rule(
+        rule_id="fixed-rule", stop_loss=None, take_profit=110.0
+    )
+    same_id_other_reason.created_at = rule.created_at  # 只让 reason 变化
+    other = evaluate(same_id_other_reason, _tick(110.0))
+    assert other is not None and other.intent_id != first.intent_id
+
+    # 同 rule_id 但新建实例（created_at 不同）→ 不能与旧规则撞键，否则新单被当重放丢弃
+    recreated = _rule(rule_id="fixed-rule")
+    recreated.created_at = "2099-01-01T00:00:00.000Z"
+    again = evaluate(recreated, _tick(95.0))
+    assert again is not None and again.intent_id != first.intent_id
+
+
 def test_long_take_profit() -> None:
     rule = _rule(stop_loss=None, take_profit=110.0)
     assert evaluate(rule, _tick(109.9)) is None
@@ -168,6 +190,79 @@ def test_executor_dry_run_publishes_event() -> None:
     assert events[0][1]["client_order_id"] == "i1"
 
 
+def test_executor_dedupes_same_intent_id() -> None:
+    events: list[tuple[str, dict]] = []
+    executor = OrderExecutor(
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=True,
+        publish=lambda account, payload: events.append((account, payload)),
+    )
+    intent = OrderIntent(
+        intent_id="dup-key",
+        rule_id="r1",
+        account="acc",
+        symbol=SYMBOL,
+        side="sell",
+        qty=100,
+        order_type="market",
+        reason="stop_loss",
+        trigger_price=95.0,
+        ts_engine=utc_ms_now(),
+    )
+    executor.start()
+    try:
+        assert executor.submit(intent) is True
+        assert executor.submit(intent) is True  # 重放视为幂等成功，不触发刹车
+        deadline = time.time() + 2
+        while not events and time.time() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+    finally:
+        executor.stop()
+    assert executor.deduped == 1
+    assert [payload["status"] for _, payload in events] == ["dry_run"]
+
+
+def test_fatal_brake_rearms_after_resume(monkeypatch) -> None:
+    halts: list[str] = []
+    executor = OrderExecutor(
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=False,
+        publish=lambda account, payload: None,
+        on_fatal=halts.append,
+    )
+
+    def _boom(event: dict) -> None:
+        raise ConnectionError("channel down")
+
+    monkeypatch.setattr(executor, "_xadd", _boom)
+    intent = OrderIntent(
+        intent_id="fatal-key",
+        rule_id="r1",
+        account="acc",
+        symbol=SYMBOL,
+        side="sell",
+        qty=100,
+        order_type="market",
+        reason="stop_loss",
+        trigger_price=95.0,
+        ts_engine=utc_ms_now(),
+    )
+    executor._dispatch(intent)
+    assert halts == ["order channel send failed"]
+    assert executor.brake_armed is False
+
+    executor._dispatch(intent)  # 闩锁期内不重复刹车
+    assert len(halts) == 1
+
+    executor.rearm()
+    assert executor.brake_armed is True
+    executor._dispatch(intent)
+    assert len(halts) == 2  # 复位后通道再坏必须再次刹车
+
+
 # ---------------------------------------------------------------- 运行时
 def test_runtime_triggers_and_halts(tmp_path) -> None:
     bus = EventBus()
@@ -244,6 +339,67 @@ def test_runtime_restores_triggered_state(tmp_path) -> None:
         assert restored.list_rules()[0]["status"] == "triggered"
     finally:
         restored.stop()
+
+
+def test_rejected_submit_keeps_rule_active_and_replays_same_intent(
+    tmp_path, monkeypatch
+) -> None:
+    runtime = _runtime(tmp_path)
+    submitted: list[OrderIntent] = []
+
+    def _reject(intent: OrderIntent) -> bool:
+        submitted.append(intent)
+        return False
+
+    try:
+        runtime.add_rule(
+            {
+                "symbol": SYMBOL,
+                "account": "acc",
+                "side": "long",
+                "qty": 100,
+                "entry_price": 100.0,
+                "stop_loss": 95.0,
+            }
+        )
+        monkeypatch.setattr(runtime._executor, "submit", _reject)
+        runtime.on_tick(_tick(94.0))
+
+        state = runtime.state()
+        assert state["halted"] is True
+        assert state["decisions"] == 0
+        # 没入队就不能标记已触发，否则 resume 后这笔止损永远不会再发
+        assert runtime.list_rules()[0]["status"] == "active"
+
+        runtime.resume()
+
+        def _accept(intent: OrderIntent) -> bool:
+            submitted.append(intent)
+            return True
+
+        monkeypatch.setattr(runtime._executor, "submit", _accept)
+        runtime.on_tick(_tick(93.0))  # 恢复后重放，价格已变
+
+        assert len(submitted) == 2
+        assert submitted[1].intent_id == submitted[0].intent_id
+        assert runtime.state()["decisions"] == 1
+        assert runtime.list_rules()[0]["status"] == "triggered"
+    finally:
+        runtime.stop()
+
+
+def test_resume_rearms_the_fatal_brake(tmp_path) -> None:
+    runtime = _runtime(tmp_path)
+    try:
+        runtime._executor._fatal("order channel send failed")
+        assert runtime.state()["halted"] is True
+        assert runtime.state()["brake_armed"] is False
+
+        runtime.resume()
+        assert runtime.state()["halted"] is False
+        assert runtime.state()["brake_armed"] is True
+    finally:
+        runtime.stop()
 
 
 # ---------------------------------------------------------------- API

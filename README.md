@@ -1290,7 +1290,9 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 
 - 默认 **dry-run**；`--trading-live` 才写 `trading:orders`。
 - 订单发送走有界队列（默认 1000）+ 每秒限速（默认 50）；队列满或 Redis 写失败立即 `halt`，不静默丢单。
-- `client_order_id = intent_id`，网关重发可幂等去重。
+- `client_order_id = intent_id`，且 `intent_id = sha256(rule_id|rule.created_at|触发原因)[:32]`：规则是「触发一次即转 triggered」的状态机，因此同一规则实例同一原因在崩溃重放后得到同一个 ID，网关侧可幂等去重；`created_at` 保证删除后重建的同名规则不会撞旧键。执行器另有一层进程内 intent_id 去重（窗口 4096），重复提交不会二次入队。
+- 规则只有在订单成功入队后才转 `triggered`；入队失败（队列满）时规则保持 `active` 并刹车，resume 后重新触发，不丢单也不重复下单。
+- `resume` 会重新武装失败刹车（`/state` 里 `brake_armed` 可见）；否则一次发送失败后运维恢复，通道再坏也不会二次刹车。
 - 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账。
 - 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
 - 重连 Redis 后先读最新快照再续订，避免价格空窗。
@@ -1304,7 +1306,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（12）覆盖交易链路。全量套件当前为 `127 passed / 7 skipped`。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（17）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered）。全量套件当前为 `251 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -2059,7 +2061,7 @@ python3 tests/audit/run_gate.py --write-baseline /tmp/task_engine_audit_gate.jso
 ### 不可比 / 容易误解的点
 
 - 本引擎的 SQLite 队列是**本机持久化**，不是跨机 broker；跨机要么走协调模式（Redis 期望状态），要么外接 broker。
-- 三者的投递语义都是 **at-least-once**，都可能重复执行；业务必须用幂等键/事务兜底（交易扩展已用 `intent_id` 做券商侧幂等键）。
+- 三者的投递语义都是 **at-least-once**，都可能重复执行；业务必须用幂等键/事务兜底（交易扩展已用确定性 `intent_id` 做券商侧幂等键，并在执行器内做进程内去重）。
 - ARQ 的“悲观执行”会在 worker 停机时取消并重跑任务；本引擎靠租约过期 + 重试恢复，二者恢复路径不同，但都不是 exactly-once。
 - Taskiq 的调度依赖额外常驻 `taskiq scheduler` 进程；本引擎的周期任务由任务自身 `idle_seconds()` 决定，没有集中 cron 视图。
 

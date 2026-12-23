@@ -79,16 +79,27 @@ def _dumps(value: Any) -> str:
     try:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError) as exc:
-        text = json.dumps(
+        return json.dumps(
             {
                 "_serialization_error": f"{type(exc).__name__}: {exc}",
                 "repr": repr(value)[:1_000],
             },
             ensure_ascii=False,
         )
-    if len(text) > _MAX_RESULT_CHARS:
-        text = text[:_MAX_RESULT_CHARS] + "…(truncated)"
-    return text
+    if len(text) <= _MAX_RESULT_CHARS:
+        return text
+    # 截断必须仍是合法 JSON：读取端要能区分「超长被截断」与「数据损坏」，
+    # 旧实现直接切字符串会产出非法 JSON，被 _to_api 误判成 _invalid_json。
+    # 预览长度按转义最坏翻倍预留，保证信封本身不超限。
+    preview = text[: (_MAX_RESULT_CHARS - 200) // 2]
+    return json.dumps(
+        {
+            "_truncated": True,
+            "_original_chars": len(text),
+            "_preview": preview,
+        },
+        ensure_ascii=False,
+    )
 
 
 class JobQueueStore:

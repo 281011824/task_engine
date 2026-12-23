@@ -1,4 +1,4 @@
-"""订单出口：有界队列 + 独立发送线程 + 限速 + 失败即刹车。"""
+"""订单出口：有界队列 + 独立发送线程 + 限速 + 幂等去重 + 失败即刹车。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -15,6 +16,9 @@ from .models import OrderIntent
 log = logging.getLogger(__name__)
 
 _SENTINEL = None
+
+# 进程内 intent_id 去重窗口；跨进程/跨重启由券商侧 client_order_id 兜底。
+_MAX_SEEN_INTENTS = 4096
 
 
 class OrderExecutor:
@@ -44,9 +48,14 @@ class OrderExecutor:
         self._thread: threading.Thread | None = None
         self._client: Any = None
         self._lock = threading.Lock()
+        self._fatal_lock = threading.Lock()
         self._fatal_reported = False
+        self._seen_lock = threading.Lock()
+        self._seen: set[str] = set()
+        self._seen_order: deque[str] = deque()
         self.sent = 0
         self.failed = 0
+        self.deduped = 0
 
     # ------------------------------------------------------------ 外部
     def start(self) -> None:
@@ -56,12 +65,45 @@ class OrderExecutor:
         self._thread.start()
 
     def submit(self, intent: OrderIntent) -> bool:
-        """非阻塞入队；队列满返回 False，由调用方立即刹车。"""
+        """非阻塞入队；队列满返回 False，由调用方立即刹车。
+
+        同一 intent_id 重复提交只入队一次：at-least-once 重放（崩溃恢复、
+        规则重评估）不会产生第二笔订单，返回 True 以免调用方误判为刹车。
+        """
+        with self._seen_lock:
+            if intent.intent_id in self._seen:
+                self.deduped += 1
+                log.warning(
+                    "duplicate order intent suppressed: %s %s",
+                    intent.intent_id,
+                    intent.rule_id,
+                )
+                return True
         try:
             self._queue.put_nowait(intent)
-            return True
         except queue.Full:
             return False
+        with self._seen_lock:
+            self._seen.add(intent.intent_id)
+            self._seen_order.append(intent.intent_id)
+            while len(self._seen_order) > _MAX_SEEN_INTENTS:
+                self._seen.discard(self._seen_order.popleft())
+        return True
+
+    def rearm(self) -> None:
+        """重新武装失败刹车。
+
+        `_fatal_reported` 是一次性闩锁：不复位的话，运维 resume 之后通道再坏
+        也不会二次刹车，交易会在失败中继续放行（fail-open）。
+        """
+        with self._fatal_lock:
+            self._fatal_reported = False
+
+    @property
+    def brake_armed(self) -> bool:
+        """刹车是否处于可触发状态；False 表示已触发过且尚未 rearm。"""
+        with self._fatal_lock:
+            return not self._fatal_reported
 
     def stop(self) -> None:
         self._stop.set()
@@ -143,8 +185,9 @@ class OrderExecutor:
             return self._client
 
     def _fatal(self, reason: str) -> None:
-        if self._fatal_reported:
-            return
-        self._fatal_reported = True
+        with self._fatal_lock:
+            if self._fatal_reported:
+                return
+            self._fatal_reported = True
         if self._on_fatal is not None:
             self._on_fatal(reason)

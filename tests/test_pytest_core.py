@@ -393,6 +393,23 @@ class TestJobQueuePriorityAndRecovery:
         finally:
             store.close()
 
+    def test_oversized_result_truncates_as_valid_json(self, tmp_path):
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            store.enqueue(class_path="x.Job", max_attempts=1)
+            claimed = store.claim("worker-a", 60)
+            assert claimed is not None
+            huge = {"blob": "x" * 50_000}
+            assert store.succeed(claimed["id"], claimed["lease_token"], huge) is True
+
+            result = store.get(claimed["id"])["result"]
+            # 超长结果必须是可解析的截断信封，而不是被误判成损坏数据
+            assert result["_truncated"] is True
+            assert result["_original_chars"] > 20_000
+            assert result["_preview"].startswith('{"blob": "x')
+        finally:
+            store.close()
+
 
 # ================================================================== 7. async run_once 兼容
 # ==================================================================

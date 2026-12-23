@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import uuid
+import hashlib
 
 from task_engine.core.events import utc_ms_now
 
@@ -46,7 +46,7 @@ def evaluate(rule: Rule, tick: Tick) -> OrderIntent | None:
 
 def _intent(rule: Rule, tick: Tick, reason: str, side: str) -> OrderIntent:
     return OrderIntent(
-        intent_id=uuid.uuid4().hex,
+        intent_id=intent_id_for(rule, reason),
         rule_id=rule.rule_id,
         account=rule.account,
         symbol=rule.symbol,
@@ -58,3 +58,15 @@ def _intent(rule: Rule, tick: Tick, reason: str, side: str) -> OrderIntent:
         ts_engine=utc_ms_now(),
         ts_exchange=tick.ts_exchange,
     )
+
+
+def intent_id_for(rule: Rule, reason: str) -> str:
+    """确定性幂等键：同一规则实例、同一触发原因永远得到同一个 ID。
+
+    规则是「触发一次即转 triggered」的状态机，因此 (rule_id, created_at, reason)
+    在一次持仓生命周期内唯一；键里不能掺 tick 时间戳，否则崩溃重放会生成新 ID，
+    券商侧 client_order_id 去重随即失效。`created_at` 保证「删掉同名规则再新建」
+    不会与旧规则的键撞车（否则新单会被当成重放静默丢弃）。
+    """
+    raw = f"{rule.rule_id}|{rule.created_at}|{reason}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
