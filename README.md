@@ -1297,17 +1297,31 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 - 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
 - 重连 Redis 后先读最新快照再续订，避免价格空窗；快照只回填最新价并计入 `ticks_snapshot`，不参与规则评估（陈旧快照不会下单）。
 
-脏行情三道闸（`TradingRuntime.on_tick`，命中即不进入评估，只计数并在 `/state` 可见）：
+脏行情闸门（`TradingRuntime.on_tick` → `_admit_tick`，命中即不进入评估，只计数并在 `/state` 可见）：
 
 | 闸门 | 判定 | 行为 | 计数 |
 |---|---|---|---|
+| 非有限价格 | `price` 为 NaN / Inf | 整条丢弃（否则所有 `</>` 比较都为 False，会绕过全部闸门） | `ticks_price_anomaly` |
 | 陈旧快照 | `tick.source == "snapshot"` | 只更新 `last_price`，不评估 | `ticks_snapshot` |
-| 乱序 tick | `ts_exchange` 早于该 symbol 已见的最大值 | 整条丢弃，不回退 `last_price` | `ticks_out_of_order` |
+| 乱序 tick | `ts_exchange` 归一成 epoch 后早于该 symbol 已见的最大值 | 整条丢弃，不回退 `last_price` | `ticks_out_of_order` |
+| 时间戳坏格式 | `ts_exchange` 解析失败（时区/类型混用） | 跳过单调校验，tick 照常处理，不抛异常 | `ticks_bad_ts` |
 | 价格离谱 | 相对上一 tick 偏离 > `price_deviation_pct`（默认 30，可传 `None` 关闭） | 整条丢弃，不写价格基线、不评估 | `ticks_price_anomaly` |
 
-- 首个 tick 没有历史价，基准退化为该 symbol 上所有规则的 `entry_price`，且只有全部偏离超阈值才判脏；`/state` 的 `price_deviation_pct` 显示当前阈值。
-- 代价要说清：阈值过小时，重启后价格已远离入场价的品种会被持续判脏（止损发不出去），需要调大阈值或人工确认后再 resume。只有 `ts_exchange` 的源能检测乱序，只给接收时间的源仍按到达顺序处理。
-- 行情静默看门狗：`feed_silence_halt_seconds` 默认 **关闭**（非交易时段的正常静默会在开盘前把引擎刹停）；显式配置后，超过该秒数没有 tick 即 `halt(feed silent...)`，`/state` 的 `last_tick_age` 暴露距上一 tick 的秒数。
+只有通过闸门的 tick 才会更新价格基线、静默计时和 `tick_observer`（SSE `/stream/ticks`），保证行情视图与决策视图一致。
+
+- `ts_exchange` 支持 `Z` / `+08:00` 的 ISO-8601 与 int/float epoch（秒或毫秒），统一归一成 epoch 秒再比；直接按字符串字典序比会把同一时刻误判成乱序。只给接收时间的源仍按到达顺序处理。
+- **基线不会锁死**：首个 tick 没有历史价时以该 symbol 全部规则的 `entry_price` 为基准（全部偏离超阈值才判脏）；该 symbol 没有任何规则时**不建立基线**（此时判断不了价格是否离谱）；连续 `price_rebaseline_ticks`（默认 3，0 关闭）个互相一致的异常价视为行情换档，`log.critical` 重设基线并计数 `price_rebaselined`。
+- `resume()` 会清空价格基线、交易所时间戳与静默起算点：否则旧基线会把已换档的行情永久判脏，旧起算点会让引擎在恢复后 1 秒内被再次刹车。
+- 行情静默看门狗：`feed_silence_halt_seconds` 默认 **关闭**（非交易时段的正常静默会在开盘前把引擎刹停）；显式配置后，超过该秒数没有**通过闸门**的 tick 即 `halt(feed silent...)`，`/state` 的 `last_tick_age` 暴露距上一有效 tick 的秒数；巡检粒度取 `min(1s, 阈值/2)`。
+
+闸门参数在 CLI 上可调（同值也可直接传给 `TradingRuntime`）：
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `--trading-price-deviation-pct` | 30 | 脏价格偏离阈值（%，`<=0` 关闭） |
+| `--trading-feed-silence-seconds` | 关闭 | 行情静默刹车阈值（秒） |
+| `--trading-rebaseline-ticks` | 3 | 连续多少条一致的异常价触发基线重设（0 关闭） |
+| `--trading-max-order-rate` | 50 | 每秒最大下单指令数 |
 
 边界：规则自带入场价/数量，引擎不维护真实持仓；券商回报、持仓对账、订单流消费组由交易网关负责。评估是单进程单线程，保证顺序但不做多核扩展。
 
@@ -1318,7 +1332,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（23）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格拦截、满队列停机、静默看门狗）。全量套件当前为 `260 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（31）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN、基线重设、时间戳归一、observer 一致性、满队列停机、静默看门狗与 CLI 接线）。全量套件当前为 `272 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -1462,6 +1476,12 @@ curl -X POST http://127.0.0.1:8766/api/v1/jobs/<task_id>/retry -d '{}'
 
 `GET /api/v1/run/{task_id}` 和 `GET /api/v1/jobs` 会返回 `level` 与内部 `priority`。死信任务的错误类型会保留在 `error.type`，完整异常只写服务端日志；`GET /api/v1/jobs?status=dead` 可用于告警或人工恢复。
 
+**终态清理与租约回收（2026-12-23 复审修复）**
+
+- 终态任务保留最近 2000 条，但清理是**摊销**的：每 64 次入队才检查一次，用 `(status, finished_at)` 覆盖索引数出溢出量，再按索引序只删溢出那几行。旧实现每次 `enqueue()` 都在写事务里做「全终态排序 + `NOT IN` 反连接」，终态表写满 2000 行后单次入队多付约 8.5 ms（实测入队 1992 → 114 tasks/s）；修复后在同样「2000 条终态 + 2000 条 pending」的表上实测 **2911 tasks/s**。
+- 无在跑任务时，租约回收（`recover_expired`）按 `lease_seconds/3` 节流，不再每次唤醒都起 `BEGIN IMMEDIATE` 写事务去和入队抢 SQLite 单写锁。
+- 启动时是否强制回收全库 `running` 由 `recover_on_start` 控制：单 Manager 默认 `True`（回收上次遗留）；**协调模式（`store` 非空）自动传 `False`**，避免第二个实例起来就把别的 Manager 正在跑的任务全部回收重跑。
+
 ### 异步 I/O 任务
 
 `ThreadService.run_once` 可以直接写成 `async def`：
@@ -1534,7 +1554,7 @@ systemd 场景也可以不传 `--log-file`，由 `StandardOutput=journal` 统一
 
 ### SQLite 维护
 
-引擎已经自动裁剪历史（每服务 500 条）和终态任务（2000 条）。建议每天低峰期做一次 checkpoint + 一致性备份：
+引擎已经自动裁剪历史（每服务 500 条）和终态任务（2000 条）。终态裁剪是摊销执行的（每 64 次入队一次，按 `(status, finished_at)` 索引只删溢出量），因此稳态入队不会被清理拖慢。建议每天低峰期做一次 checkpoint + 一致性备份：
 
 ```bash
 python scripts/db_maintenance.py \
@@ -1793,6 +1813,7 @@ python3 run.py --http-port 18765 --api-port 18766 \
 | EventBus publish | **144,300 events/s** | 3.60 ms | 6.42 ms | 1 个订阅者；延迟=发布→poll 收到 |
 | EventBus consume | 143,426 events/s | — | — | 与上同一轮，50,000 事件 |
 | JobQueue `enqueue` | **3,977 jobs/s** | 0.174 ms | 0.300 ms | SQLite WAL，单进程串行 |
+| JobQueue `enqueue`（稳态：2000 终态 + 2000 pending） | **2,911 jobs/s** | — | — | 2026-12-23 复审后实测；修复前同场景 114 jobs/s |
 | JobQueue `claim` | **1,504 jobs/s** | 0.436 ms | 0.655 ms | `BEGIN IMMEDIATE` + 租约 token |
 | JobQueue `succeed` | 1,504 jobs/s | 0.142 ms | 0.227 ms | 与 claim 串行配对 |
 | JobQueue claim+succeed | **1,504 jobs/s** | — | — | 3,000 个任务排空，0 残留 |
@@ -1982,6 +2003,27 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 | 无 re-arm 接口 | ⚠️ 开放 | 无独立 `/rearm` 路由与撤单补偿；`executor.rearm` 只复位失败刹车闩锁 |
 
 这些是**当前实现的行为事实**；门禁把它们原样打印进对比表，**不能**据此判定“通过/失败”。唯一视为失败的情况是用例执行抛异常——那说明基线本身坏了。开放的三条属于 Phase 1+，修掉后用例保持不变、期望值随之更新即可。
+
+### 2026-12-23 全维度复审（F1–F12）处理情况
+
+第二轮复审在 8 条旧边界之上又提了 F1–F12。本轮修掉的：
+
+| 编号 | 问题 | 处理 |
+|---|---|---|
+| F1 | 价格闸门基线锁死：脏 tick 写坏基线 / `resume()` 不清基线 | 无规则时不建基线；脏 tick 不入基线；连续 3 条一致异常价自动重设（`price_rebaselined`）；`resume()` 清空基线 |
+| F2 | 新闸门参数未接 CLI | `--trading-price-deviation-pct` / `--trading-feed-silence-seconds` / `--trading-rebaseline-ticks` 已接线，含 CLI→runtime 单测 |
+| F3 | 看门狗被丢弃的脏 tick 续命 | `_last_tick_monotonic` 只在通过闸门的 tick 上更新 |
+| F4 | `resume()` 后 1 秒内再次刹车 | `resume()` 重置静默起算点与 `last_tick_age` |
+| F5 | `ts_exchange` 时区/格式/类型混用误判乱序 | 统一解析成 epoch 秒；坏格式只计 `ticks_bad_ts` 不抛异常 |
+| F6 | observer/SSE 在闸门前就看到脏 tick | 只有通过闸门的 tick 才推给 observer |
+| F7 | NaN 绕过闸门；看门狗粒度 1 s | 闸门最前面 `math.isfinite`；巡检粒度 `min(1s, 阈值/2)` |
+| F8 | `_prune_locked` 每次入队全表排序 | 覆盖索引 + 每 64 次入队摊销 + 只删溢出量；实测 114 → 2911 tasks/s |
+| F9 | 每次唤醒都跑 `recover_expired()` 写事务 | 无在跑任务时按 `lease/3` 节流 |
+| F10 | 启动无条件回收全库 `running` | `recover_on_start` 开关，协调模式自动关闭 |
+| F11 | `sha1` / 非恒时 token 比较 / 硬编码 `/tmp` | `usedforsecurity=False`、`hmac.compare_digest`、`tempfile.gettempdir()`（cli 与 run 共用） |
+| F12 | `run.py` 不可达 `return 0` | 删除 |
+
+未做、需要单独排期的：`run_engine`（F 级复杂度）等热点拆分、生产代码整体纳入 mypy、`cli.py` 的 `urlopen` scheme 白名单（URL 由固定 `http://` + 主机参数拼成，不存在用户可控 scheme）、以及上表仍开放的 3 条交易语义项。
 
 ### 复现与回滚
 

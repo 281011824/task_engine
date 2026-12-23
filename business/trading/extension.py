@@ -15,6 +15,13 @@ from .runtime import TradingRuntime
 log = logging.getLogger(__name__)
 
 
+def _optional_positive(value: float | None) -> float | None:
+    """CLI 用 `<=0` 表示「关闭」；转成运行时约定的 None，避免两套语义。"""
+    if value is None or value <= 0:
+        return None
+    return value
+
+
 class TradingExtension(Extension):
     name = "trading"
 
@@ -57,6 +64,24 @@ class TradingExtension(Extension):
             type=float,
             default=50.0,
             help="每秒最大下单指令数（默认 50）",
+        )
+        parser.add_argument(
+            "--trading-price-deviation-pct",
+            type=float,
+            default=30.0,
+            help="脏价格闸门阈值（相对上一价的偏离百分比，默认 30；<=0 表示关闭）",
+        )
+        parser.add_argument(
+            "--trading-feed-silence-seconds",
+            type=float,
+            default=None,
+            help="行情静默刹车阈值（秒）；缺省关闭，非交易时段不会误刹",
+        )
+        parser.add_argument(
+            "--trading-rebaseline-ticks",
+            type=int,
+            default=3,
+            help="连续多少个一致的异常价视为行情换档并重设基线（默认 3；0 关闭）",
         )
 
     def register_routes(self, ctx: ExtensionContext) -> None:
@@ -107,6 +132,11 @@ class TradingExtension(Extension):
             max_per_second=args.trading_max_order_rate,
             publish=publish_order_event,
             tick_observer=observe_tick,
+            price_deviation_pct=_optional_positive(args.trading_price_deviation_pct),
+            feed_silence_halt_seconds=_optional_positive(
+                args.trading_feed_silence_seconds
+            ),
+            price_rebaseline_ticks=args.trading_rebaseline_ticks,
         )
         self._runtime.start()
         log.info(

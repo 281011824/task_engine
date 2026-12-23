@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 _MAX_RESULT_CHARS = 20_000
 _MAX_ERROR_CHARS = 8_000
+# 终态任务保留上限；每 _PRUNE_EVERY 次入队才检查一次，清理只删溢出量。
+_MAX_TERMINAL_JOBS = 2_000
+_PRUNE_EVERY = 64
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -58,6 +61,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     error_text    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs (status, available_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_terminal ON jobs (status, finished_at);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value INTEGER NOT NULL
@@ -165,6 +169,7 @@ class JobQueueStore:
                     "INSERT INTO meta (key, value) VALUES ('job_seq', ?)",
                     (int(max_seq or 0),),
                 )
+        self._enqueues_since_prune = 0
 
     def _backfill_seq_locked(self) -> None:
         """给升级前没有 seq 的历史任务按创建时间补号；必须持有事务。"""
@@ -561,17 +566,34 @@ class JobQueueStore:
         }
 
     def _prune_locked(self) -> None:
-        """只保留最近 2000 条终态任务，避免无限增长。"""
+        """按摊销方式清理终态任务：每 `_PRUNE_EVERY` 次入队才检查一次。
+
+        旧实现每次 enqueue 都做「全终态排序 + NOT IN 反连接」，终态表写满
+        2000 行后单次入队多付 ~8.5ms（入队吞吐 1992 → 114/s）。现在先用
+        `(status, finished_at)` 索引数出溢出量，再按索引序只删溢出那几行。
+        必须在调用方的事务里执行。
+        """
+        self._enqueues_since_prune += 1
+        if self._enqueues_since_prune < _PRUNE_EVERY:
+            return
+        self._enqueues_since_prune = 0
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('succeeded', 'dead')"
+        ).fetchone()
+        overflow = int(row["n"]) - _MAX_TERMINAL_JOBS
+        if overflow <= 0:
+            return
         self._conn.execute(
             """
             DELETE FROM jobs
-             WHERE status IN ('succeeded', 'dead')
-               AND id NOT IN (
-                   SELECT id FROM jobs
-                    WHERE status IN ('succeeded', 'dead')
-                    ORDER BY finished_at DESC LIMIT 2000
-               )
-            """
+             WHERE id IN (
+                 SELECT id FROM jobs
+                  WHERE status IN ('succeeded', 'dead')
+                  ORDER BY finished_at ASC
+                  LIMIT ?
+             )
+            """,
+            (overflow,),
         )
 
 
@@ -587,6 +609,7 @@ class JobRunner:
         lease_seconds: float = 300.0,
         max_attempts: int = 3,
         poll_interval: float = 0.5,
+        recover_on_start: bool = True,
     ) -> None:
         if concurrency < 1:
             raise ValueError(f"concurrency must be >= 1, got {concurrency}")
@@ -598,6 +621,9 @@ class JobRunner:
         self._lease = lease_seconds
         self._max_attempts = max_attempts
         self._poll = poll_interval
+        self._recover_on_start = recover_on_start
+        self._recover_interval = max(lease_seconds / 3.0, 0.5)
+        self._last_recover = 0.0
         self._stop_event = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -606,9 +632,12 @@ class JobRunner:
         self._active_lock = threading.Lock()
 
     def start(self) -> None:
-        # 单 Manager 场景：启动时立即回收上次遗留的 running 任务
-        expired = self._store.expire_all_running()
+        # 单 Manager 场景：启动时立即回收上次遗留的 running 任务。
+        # 多实例/协调模式必须关掉（recover_on_start=False）：同库里的 running
+        # 可能是别的 Manager 正在跑的任务，强制回收会导致重复执行。
+        expired = self._store.expire_all_running() if self._recover_on_start else 0
         recovered = self._store.recover_expired()
+        self._last_recover = time.monotonic()
         if expired or recovered:
             logger.info(
                 "job queue recovery: expired_running=%d recovered=%d",
@@ -645,11 +674,25 @@ class JobRunner:
             if self._stop_event.is_set():
                 break
             try:
-                self._store.recover_expired()
+                self._recover_if_due()
                 self._renew_active()
                 self._pump()
             except Exception:
                 logger.exception("job runner loop failed")
+
+    def _recover_if_due(self) -> None:
+        """回收过期租约；无在跑任务时按 `lease/3` 节流，避免每次唤醒都写锁。
+
+        每轮唤醒都起 `BEGIN IMMEDIATE` 会和 enqueue 的写事务在同一 SQLite
+        单写者上互排队（实测 e2e 只有纯入队的 1/7）。
+        """
+        with self._active_lock:
+            has_active = bool(self._active)
+        now = time.monotonic()
+        if not has_active and now - self._last_recover < self._recover_interval:
+            return
+        self._store.recover_expired()
+        self._last_recover = now
 
     def _renew_active(self) -> None:
         # 租约较长时无需每个轮询周期都写 SQLite；按 1/3 租约续租即可，

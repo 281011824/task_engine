@@ -464,7 +464,10 @@ def _load_class_from_file(file_path: str, class_name: str) -> type[ThreadService
     path = Path(file_path).resolve()
     if not path.is_file():
         raise ValueError(f"task file not found: {path}")
-    digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:12]
+    # 仅用于从文件路径派生模块别名，非安全用途（unsafe hash 无需安全强度）
+    digest = hashlib.sha1(str(path).encode("utf-8"), usedforsecurity=False).hexdigest()[
+        :12
+    ]
     module_name = f"_worker_task_{digest}"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:

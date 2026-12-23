@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,7 +23,7 @@ if str(_PKG) not in sys.path:
 
 import pytest
 from task_engine import ThreadService
-from task_engine.core.job_queue import JobQueueStore
+from task_engine.core.job_queue import JobQueueStore, JobRunner
 
 
 # ================================================================== 1. TaskManager 状态机
@@ -411,7 +412,103 @@ class TestJobQueuePriorityAndRecovery:
             store.close()
 
 
-# ================================================================== 7. async run_once 兼容
+# ================================================================== 7. 终态清理 / 租约回收
+# ==================================================================
+class TestJobQueueTerminalPruneAndRecovery:
+    def test_terminal_prune_is_bounded_and_drops_oldest(self, tmp_path, monkeypatch):
+        from task_engine.core import job_queue as job_queue_module
+
+        monkeypatch.setattr(job_queue_module, "_MAX_TERMINAL_JOBS", 3)
+        monkeypatch.setattr(job_queue_module, "_PRUNE_EVERY", 1)
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            ids = []
+            for i in range(6):
+                job_id = store.enqueue(class_path=f"x.Job{i}")
+                claimed = store.claim("worker-a", 60)
+                assert claimed is not None and claimed["id"] == job_id
+                assert store.succeed(job_id, claimed["lease_token"], {"i": i})
+                ids.append(job_id)
+
+            done = store.list(status="succeeded", limit=100)
+            # 上限 3 + 最近一次入队后新完成的那条（prune 是摊销的）
+            assert len(done) <= 4
+            kept = {row["task_id"] for row in done}
+            assert ids[0] not in kept  # 最旧的先被删
+            assert ids[-1] in kept
+        finally:
+            store.close()
+
+    def test_recover_on_start_can_be_disabled_for_shared_db(
+        self, tmp_path, monkeypatch
+    ):
+        """协调模式同库多实例：B 启动不能回收 A 正在跑的任务。"""
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            job_id = store.enqueue(class_path="x.Job")
+            claimed = store.claim("manager-a", 60)
+            assert claimed is not None and claimed["id"] == job_id
+
+            calls: list[int] = []
+            monkeypatch.setattr(
+                store, "expire_all_running", lambda: calls.append(1) or 0
+            )
+            runner = JobRunner(store, lambda job: None, recover_on_start=False)
+            runner.start()
+            try:
+                time.sleep(0.2)
+            finally:
+                runner.stop()
+            assert calls == []
+            assert store.get(job_id)["status"] == "in_progress"
+        finally:
+            store.close()
+
+    def test_recover_on_start_defaults_to_force_expire(self, tmp_path, monkeypatch):
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            calls: list[int] = []
+            monkeypatch.setattr(
+                store, "expire_all_running", lambda: calls.append(1) or 0
+            )
+            runner = JobRunner(store, lambda job: None)
+            runner.start()
+            try:
+                time.sleep(0.1)
+            finally:
+                runner.stop()
+            assert calls == [1]
+        finally:
+            store.close()
+
+    def test_idle_runner_does_not_recover_on_every_wake(self, tmp_path, monkeypatch):
+        """无在跑任务时，回收写事务按 lease/3 节流，不再每次唤醒都起事务。"""
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            calls: list[int] = []
+            original = store.recover_expired
+
+            def counted():
+                calls.append(1)
+                return original()
+
+            monkeypatch.setattr(store, "recover_expired", counted)
+            runner = JobRunner(
+                store, lambda job: None, poll_interval=0.02, lease_seconds=300.0
+            )
+            runner.start()
+            try:
+                for _ in range(5):
+                    runner.wake()
+                    time.sleep(0.05)
+            finally:
+                runner.stop()
+            assert len(calls) == 1  # 只有启动时那一次
+        finally:
+            store.close()
+
+
+# ================================================================== 8. async run_once 兼容
 # ==================================================================
 class _AsyncOnceService(ThreadService):
     name = "async_once_test"

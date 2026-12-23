@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from logging.handlers import RotatingFileHandler
@@ -290,8 +291,8 @@ def run_engine(
         if not ok1 or not ok2:
             log.error("端口清理失败，daemon 模式拒绝启动（避免形成僵尸进程）")
             return 1
-        # 清理旧 PID 文件
-        old_pid = Path(f"/tmp/task_engine_{http_port}.pid")
+        # 清理旧 PID 文件（与 cli.py 共用同一个临时目录）
+        old_pid = Path(tempfile.gettempdir()) / f"task_engine_{http_port}.pid"
         if old_pid.exists():
             try:
                 old_pid.unlink()
@@ -820,8 +821,8 @@ def run_engine(
         "配置同步已启动：%s（每 %.1fs）", config_store.tasks_dir, config_sync_interval
     )
 
-    # 🆕 写 PID 文件（与 cli.py 约定一致）
-    _pid_file = Path(f"/tmp/task_engine_{http_port}.pid")
+    # 🆕 写 PID 文件（与 cli.py 约定一致：同一个临时目录）
+    _pid_file = Path(tempfile.gettempdir()) / f"task_engine_{http_port}.pid"
     _pid_file.write_text(str(os.getpid()))
     log.debug("PID file written: %s", _pid_file)
 
@@ -1227,7 +1228,6 @@ def main(argv: list[str] | None = None) -> int:
         for item in conflicts:
             print(json.dumps({"error": item}, ensure_ascii=False))
         return 2 if conflicts else 0
-        return 0
 
     return run_engine(
         tasks_package=packages,

@@ -16,7 +16,9 @@ class Tick:
     symbol: str
     price: float
     ts_engine: str
-    ts_exchange: str | None = None
+    # 交易所时间戳允许 str（ISO-8601）或 int/float（epoch 秒/毫秒）：
+    # 不同行情源混用是常态，归一比较放在 runtime 里做。
+    ts_exchange: str | int | float | None = None
     source: str = "live"
 
 
@@ -62,7 +64,7 @@ class OrderIntent:
     reason: str
     trigger_price: float
     ts_engine: str
-    ts_exchange: str | None = None
+    ts_exchange: str | int | float | None = None
 
     @property
     def client_order_id(self) -> str:

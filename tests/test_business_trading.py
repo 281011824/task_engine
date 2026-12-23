@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import socket
 import threading
 import time
 import urllib.request
+from datetime import datetime, timezone
 
 import pytest
 from task_engine.business.trading import TradingRuntime
 from task_engine.business.trading.api import ORDER_TOPIC, TICK_TOPIC, register_routes
 from task_engine.business.trading.engine import evaluate
 from task_engine.business.trading.executor import OrderExecutor
+from task_engine.business.trading.extension import TradingExtension, _optional_positive
 from task_engine.business.trading.models import OrderIntent, Rule, Tick, parse_rule
 from task_engine.core.events import EventBus, utc_ms_now
-from task_engine.core.extensions import RouteRegistry
+from task_engine.core.extensions import ExtensionContext, RouteRegistry
 from task_engine.network.http.api_server import APIServer
 
 SYMBOL = "600519.SH"
@@ -555,6 +558,194 @@ def test_feed_silence_watchdog_is_off_by_default(tmp_path) -> None:
         assert runtime.state()["feed_silence_halt_seconds"] is None
     finally:
         runtime.stop()
+
+
+# ---------------------------------------------------------------- 闸门边界回归
+def _add_stop_rule(runtime: TradingRuntime) -> None:
+    runtime.add_rule(
+        {
+            "symbol": SYMBOL,
+            "account": "acc",
+            "side": "long",
+            "qty": 100,
+            "entry_price": 100.0,
+            "stop_loss": 95.0,
+        }
+    )
+
+
+def test_tick_without_rules_does_not_lock_baseline(tmp_path) -> None:
+    """首个脏 tick 落在「还没有规则」的 symbol 上时不能写进价格基线。"""
+    runtime = _runtime(tmp_path)
+    try:
+        runtime.on_tick(_tick(0.01))
+        assert SYMBOL not in runtime.state()["last_price"]
+
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(94.0))  # 相对 entry_price 正常，应能触发
+        assert runtime.state()["decisions"] == 1
+    finally:
+        runtime.stop()
+
+
+def test_consistent_anomalies_rebaseline_instead_of_deadlock(tmp_path) -> None:
+    """一次脏 tick 之后行情换档，不能把该 symbol 的正常价格永久判脏。"""
+    runtime = _runtime(tmp_path, price_rebaseline_ticks=3)
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(100.0))
+        runtime.on_tick(_tick(0.01))
+        assert runtime.state()["ticks_price_anomaly"] == 1
+
+        # 60 相对 100 偏离 40%，单条被判脏；连续 3 条一致 → 重设基线并评估
+        for _ in range(3):
+            runtime.on_tick(_tick(60.0))
+        state = runtime.state()
+        assert state["price_rebaselined"] == 1
+        assert state["last_price"][SYMBOL]["price"] == 60.0
+        assert state["decisions"] == 1  # 60 <= 95，止损在新基线下正常触发
+    finally:
+        runtime.stop()
+
+
+def test_dirty_ticks_do_not_refresh_feed_silence_clock(tmp_path) -> None:
+    """被闸门丢弃的 tick 不能给静默看门狗续命。"""
+    runtime = _runtime(tmp_path, enable_feed=True, feed_silence_halt_seconds=0.3)
+    try:
+        _add_stop_rule(runtime)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            runtime.on_tick(Tick(SYMBOL, 0.01, utc_ms_now()))  # 全部判脏
+            time.sleep(0.05)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not runtime.state()["halted"]:
+            time.sleep(0.05)
+        state = runtime.state()
+        assert state["halted"] is True
+        assert "feed silent" in state["halt_reason"]
+        assert state["ticks_price_anomaly"] > 0
+    finally:
+        runtime.stop()
+
+
+def test_resume_reopens_feed_silence_window(tmp_path) -> None:
+    """resume 后不能沿用旧的静默起算点导致 1 秒内被再次刹车。"""
+    runtime = _runtime(tmp_path, enable_feed=True, feed_silence_halt_seconds=1.0)
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not runtime.state()["halted"]:
+            time.sleep(0.05)
+        assert runtime.state()["halted"] is True
+
+        runtime.resume()
+        assert runtime.state()["halted"] is False
+        time.sleep(0.3)  # 旧实现会在这里因为旧起算点再次刹车
+        assert runtime.state()["halted"] is False
+        assert runtime.state()["last_tick_age"] is None
+    finally:
+        runtime.stop()
+
+
+def test_ts_exchange_formats_are_normalized(tmp_path) -> None:
+    """Z / +08:00 / epoch 毫秒混用不能误判乱序，坏格式只计数不抛异常。"""
+    runtime = _runtime(tmp_path)
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(
+            Tick(
+                SYMBOL,
+                100.0,
+                utc_ms_now(),
+                ts_exchange="2026-12-23T09:30:00+08:00",  # = 01:30:00Z
+            )
+        )
+        latest = datetime(2026, 12, 23, 1, 30, 6, tzinfo=timezone.utc)
+        runtime.on_tick(
+            Tick(
+                SYMBOL,
+                94.0,
+                utc_ms_now(),
+                ts_exchange=int(latest.timestamp() * 1000),  # 毫秒 epoch，更新
+            )
+        )
+        state = runtime.state()
+        assert state["ticks_out_of_order"] == 0
+        assert state["ticks_bad_ts"] == 0
+        assert state["decisions"] == 1
+
+        runtime.on_tick(Tick(SYMBOL, 93.0, utc_ms_now(), ts_exchange="not-a-time"))
+        assert runtime.state()["ticks_bad_ts"] == 1  # 坏格式跳过校验，不进乱序
+    finally:
+        runtime.stop()
+
+
+def test_observer_only_sees_admitted_ticks(tmp_path) -> None:
+    """SSE/observer 不能把被闸门丢弃的脏 tick 推给前端。"""
+    seen: list[float] = []
+    runtime = _runtime(tmp_path, tick_observer=lambda tick: seen.append(tick.price))
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(100.0))
+        runtime.on_tick(_tick(0.01))
+        assert seen == [100.0]
+    finally:
+        runtime.stop()
+
+
+def test_non_finite_price_is_dropped(tmp_path) -> None:
+    """NaN 的所有比较都为 False，必须在闸门最前面拦掉。"""
+    runtime = _runtime(tmp_path)
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(float("nan")))
+        state = runtime.state()
+        assert SYMBOL not in state["last_price"]
+        assert state["ticks_price_anomaly"] == 1
+        assert state["decisions"] == 0
+
+        runtime.on_tick(_tick(94.0))
+        assert runtime.state()["decisions"] == 1
+    finally:
+        runtime.stop()
+
+
+def test_extension_wires_gate_params_from_cli(tmp_path) -> None:
+    """新闸门参数必须能从 CLI 透传到运行时。"""
+    parser = argparse.ArgumentParser()
+    extension = TradingExtension()
+    extension.register_cli(parser)
+    args = parser.parse_args(
+        [
+            "--trading-price-deviation-pct",
+            "5",
+            "--trading-feed-silence-seconds",
+            "2",
+            "--trading-rebaseline-ticks",
+            "4",
+        ]
+    )
+    ctx = ExtensionContext(
+        args=args,
+        event_bus=EventBus(),
+        routes=RouteRegistry(),
+        state_dir=str(tmp_path),
+        stop_event=threading.Event(),
+    )
+    args.trading_state = str(tmp_path / "state.json")  # 不依赖 run.py 的默认路径
+    extension.start(ctx)
+    try:
+        state = extension.status()["trading"]
+        assert state["price_deviation_pct"] == 5.0
+        assert state["feed_silence_halt_seconds"] == 2.0
+        assert state["price_rebaseline_ticks"] == 4
+    finally:
+        extension.stop()
+
+    # CLI 的 <=0 约定映射为「关闭」，与运行时 None 语义一致
+    assert _optional_positive(0.0) is None
+    assert _optional_positive(-1.0) is None
+    assert _optional_positive(2.5) == 2.5
 
 
 # ---------------------------------------------------------------- API

@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -616,7 +617,7 @@ def _print_result(result: dict, ok_emoji: str, ok_msg: str, ascii_only: bool) ->
 
 # ================================================================== 引擎进程生命周期
 
-_PID_DIR = Path("/tmp")
+_PID_DIR = Path(tempfile.gettempdir())
 
 
 def _pid_file_path(health_port: int) -> Path:

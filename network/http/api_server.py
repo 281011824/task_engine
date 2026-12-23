@@ -44,6 +44,7 @@
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import itertools
 import json
@@ -179,6 +180,8 @@ class APIServer:
                 concurrency=job_concurrency,
                 lease_seconds=job_lease_seconds,
                 max_attempts=job_max_attempts,
+                # 协调模式下同库可能有别的实例在跑任务，启动即强制回收会导致重复执行
+                recover_on_start=store is None,
             )
             if job_store is not None
             else None
@@ -246,7 +249,8 @@ class APIServer:
                     auth = self.headers.get("Authorization", "")
                     if auth.startswith("Bearer "):
                         header_val = auth[7:]
-                return header_val == token
+                # 恒时比较，避免通过响应时间逐字节猜 token（本地/内网风险 LOW，但零成本）
+                return hmac.compare_digest(header_val, token)
 
             def _send_auth_required(self) -> None:
                 self._send_json(401, {"error": "authentication required"})
