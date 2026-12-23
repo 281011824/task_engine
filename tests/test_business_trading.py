@@ -46,7 +46,7 @@ def _runtime(tmp_path, **kwargs) -> TradingRuntime:
         snapshot_prefix="test:last:",
         order_stream="test:orders",
         dry_run=True,
-        enable_feed=False,
+        enable_feed=kwargs.pop("enable_feed", False),
         **kwargs,
     )
     runtime.start()
@@ -398,6 +398,161 @@ def test_resume_rearms_the_fatal_brake(tmp_path) -> None:
         runtime.resume()
         assert runtime.state()["halted"] is False
         assert runtime.state()["brake_armed"] is True
+    finally:
+        runtime.stop()
+
+
+# ---------------------------------------------------------------- 脏行情与停机
+def test_snapshot_tick_only_backfills_price(tmp_path) -> None:
+    runtime = _runtime(tmp_path)
+    try:
+        runtime.add_rule(
+            {
+                "symbol": SYMBOL,
+                "account": "acc",
+                "side": "long",
+                "qty": 100,
+                "entry_price": 100.0,
+                "stop_loss": 95.0,
+            }
+        )
+        runtime.on_tick(
+            Tick(symbol=SYMBOL, price=94.0, ts_engine=utc_ms_now(), source="snapshot")
+        )
+        state = runtime.state()
+        assert state["decisions"] == 0
+        assert state["ticks_snapshot"] == 1
+        assert state["last_price"][SYMBOL]["price"] == 94.0
+        assert runtime.list_rules()[0]["status"] == "active"
+    finally:
+        runtime.stop()
+
+
+def test_out_of_order_tick_does_not_roll_back_price(tmp_path) -> None:
+    runtime = _runtime(tmp_path)
+    try:
+        runtime.add_rule(
+            {
+                "symbol": SYMBOL,
+                "account": "acc",
+                "side": "long",
+                "qty": 100,
+                "entry_price": 100.0,
+                "stop_loss": 95.0,
+            }
+        )
+        runtime.on_tick(
+            Tick(
+                symbol=SYMBOL,
+                price=120.0,
+                ts_engine=utc_ms_now(),
+                ts_exchange="2026-12-21T10:00:05.000Z",
+            )
+        )
+        runtime.on_tick(
+            Tick(
+                symbol=SYMBOL,
+                price=94.0,
+                ts_engine=utc_ms_now(),
+                ts_exchange="2026-12-21T10:00:01.000Z",
+            )
+        )
+        state = runtime.state()
+        assert state["ticks_out_of_order"] == 1
+        assert state["last_price"][SYMBOL]["price"] == 120.0
+        assert state["decisions"] == 0
+        assert runtime.list_rules()[0]["status"] == "active"
+    finally:
+        runtime.stop()
+
+
+def test_price_anomaly_is_dropped_without_poisoning_baseline(tmp_path) -> None:
+    runtime = _runtime(tmp_path)
+    try:
+        runtime.add_rule(
+            {
+                "symbol": SYMBOL,
+                "account": "acc",
+                "side": "long",
+                "qty": 100,
+                "entry_price": 100.0,
+                "stop_loss": 95.0,
+            }
+        )
+        runtime.on_tick(_tick(0.01))  # 首笔 tick 相对 entry_price 剥离谱
+        state = runtime.state()
+        assert state["ticks_price_anomaly"] == 1
+        assert state["decisions"] == 0
+        assert SYMBOL not in state["last_price"]
+
+        runtime.on_tick(_tick(94.0))  # 正常 tick 不被脏价格污染，可正常触发
+        assert runtime.state()["decisions"] == 1
+        assert runtime.state()["last_price"][SYMBOL]["price"] == 94.0
+
+        runtime.on_tick(_tick(0.01))  # 已建基线后脏 tick 也不回退最新价
+        state = runtime.state()
+        assert state["ticks_price_anomaly"] == 2
+        assert state["last_price"][SYMBOL]["price"] == 94.0
+        assert state["decisions"] == 1
+    finally:
+        runtime.stop()
+
+
+def test_executor_stop_with_full_queue_does_not_block() -> None:
+    events: list[tuple[str, dict]] = []
+    executor = OrderExecutor(
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=True,
+        publish=lambda account, payload: events.append((account, payload)),
+        max_queue=2,
+    )
+    intents = [
+        OrderIntent(
+            intent_id=f"full-{i}",
+            rule_id="r1",
+            account="acc",
+            symbol=SYMBOL,
+            side="sell",
+            qty=100,
+            order_type="market",
+            reason="stop_loss",
+            trigger_price=95.0,
+            ts_engine=utc_ms_now(),
+        )
+        for i in range(2)
+    ]
+    # 不启动消费线程，把有界队列占满后停机
+    for intent in intents:
+        assert executor.submit(intent) is True
+    assert executor.queue_depth == 2
+
+    started = time.monotonic()
+    executor.stop()
+    assert time.monotonic() - started < 1.5
+    assert [payload["status"] for _, payload in events] == ["canceled", "canceled"]
+
+
+def test_feed_silence_watchdog_halts_when_enabled(tmp_path) -> None:
+    runtime = _runtime(tmp_path, enable_feed=True, feed_silence_halt_seconds=0.2)
+    try:
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and not runtime.state()["halted"]:
+            time.sleep(0.05)
+        state = runtime.state()
+        assert state["halted"] is True
+        assert "feed silent" in state["halt_reason"]
+        assert state["last_tick_age"] is None
+    finally:
+        runtime.stop()
+
+
+def test_feed_silence_watchdog_is_off_by_default(tmp_path) -> None:
+    runtime = _runtime(tmp_path, enable_feed=True)
+    try:
+        time.sleep(1.2)  # 至少跨过一次 saver 巡检
+        assert runtime.state()["halted"] is False
+        assert runtime.state()["feed_silence_halt_seconds"] is None
     finally:
         runtime.stop()
 

@@ -107,7 +107,11 @@ class OrderExecutor:
 
     def stop(self) -> None:
         self._stop.set()
-        self._queue.put(_SENTINEL)
+        try:
+            self._queue.put_nowait(_SENTINEL)
+        except queue.Full:
+            # 队列满时不能阻塞停机：消费线程的 get 已有 0.2s 超时且会看到 _stop。
+            log.warning("order queue full at stop; sentinel skipped")
         if self._thread is not None:
             self._thread.join(2.0)
         cancelled = 0

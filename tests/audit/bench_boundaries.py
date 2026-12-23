@@ -1,7 +1,9 @@
 """交易低延迟模块的边界行为记录（P0 只记录，不作为告警判据）。
 
-这些用例暴露的是**当前实现的行为**（例如陈旧快照仍会下单），其中多数属于
-Phase 1 待修复项；门禁只把它们打印进对比报告，不据此判定失败。
+这些用例固定暴露交易热路径的 8 条已知边界。其中 5 条已在 P0 边界治理中修掉
+（陈旧快照、行情静默、脏价格、乱序 tick、队列满停机），用例保留是为了防回归；
+其余 3 条仍是**当前实现的开放行为**（下单失败后规则滞留 triggered、刹车期间
+价格穿越、无独立 re-arm 路由）。门禁只把它们打印进对比报告，不据此判定失败；
 唯一视为失败的是「用例执行抛异常」——那说明基线本身被破坏。
 
 用法:
@@ -24,10 +26,11 @@ if __package__ in (None, ""):
 
 from common import write_json
 from task_engine.business.trading import api as trading_api
+from task_engine.business.trading.executor import OrderExecutor
 from task_engine.business.trading.feed import RedisTickFeed
 from task_engine.core.events import EventBus
 from task_engine.core.extensions import RouteRegistry
-from trading_helpers import make_rule, make_runtime, make_tick
+from trading_helpers import make_intent, make_rule, make_runtime, make_tick
 
 TS_NOW = "2026-12-21T10:00:00.000Z"
 
@@ -47,7 +50,7 @@ class _FakeRedis:
 
 
 def case_stale_snapshot() -> dict[str, Any]:
-    """过期快照恢复后是否仍参与实时判定。"""
+    """过期快照恢复后是否仍参与实时判定（已修：快照只回填最新价）。"""
     tmp = tempfile.mkdtemp(prefix="te_bd_stale_")
     events: list[dict[str, Any]] = []
     runtime = _runtime(
@@ -77,10 +80,10 @@ def case_stale_snapshot() -> dict[str, Any]:
         return {
             "triggered": state["decisions"],
             "rule_status": runtime.list_rules()[0]["status"],
-            "tick_source": "snapshot",
-            "tick_ts_engine": "2026-12-18T09:30:00.000Z (3 天前)",
+            "last_price": state["last_price"].get("AAA"),
+            "ticks_snapshot": state["ticks_snapshot"],
             "order_trigger_price": events[0]["trigger_price"] if events else None,
-            "note": "快照价格与时间戳均过期，仍被当作实时行情评估并下单",
+            "note": ("快照只回填最新价并计入 ticks_snapshot，不再进入规则评估（已修）"),
         }
     finally:
         runtime.stop()
@@ -94,19 +97,21 @@ def case_silent_feed() -> dict[str, Any]:
         [make_rule("r1", "AAA")],
         enable_feed=True,
         tick_channel="audit:none",
+        feed_silence_halt_seconds=0.6,
     )
     try:
-        time.sleep(0.8)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not runtime.state()["halted"]:
+            time.sleep(0.05)
         state = runtime.state()
         return {
             "feed_status": state["feed_status"],
             "halted": state["halted"],
-            "has_last_tick_age_field": any(
-                "tick" in key and "age" in key for key in state
-            ),
-            "state_keys": sorted(state),
+            "halt_reason": state["halt_reason"],
+            "last_tick_age": state["last_tick_age"],
             "note": (
-                "行情不可达时 feed_status=reconnecting，但引擎不刹车、无超时告警字段"
+                "看门狗默认关闭（非交易时段会误刹）；显式配置 "
+                "feed_silence_halt_seconds 后静默超时即刹车（已修）"
             ),
         }
     finally:
@@ -125,11 +130,16 @@ def case_price_anomaly() -> dict[str, Any]:
     try:
         runtime.on_tick(make_tick(price=0.01, ts_engine=TS_NOW))
         time.sleep(0.2)
+        state = runtime.state()
         return {
-            "decisions": runtime.state()["decisions"],
+            "decisions": state["decisions"],
+            "ticks_price_anomaly": state["ticks_price_anomaly"],
             "order_trigger_price": events[0]["trigger_price"] if events else None,
-            "halted": runtime.state()["halted"],
-            "note": "仅校验 price>0，无相对最新价偏离阈值，脏 tick 可直接触发市价单",
+            "halted": state["halted"],
+            "note": (
+                "偏离上一价/入场价超 price_deviation_pct（默认 30%）的 tick "
+                "直接丢弃，不写入价格基线、不触发市价单（已修）"
+            ),
         }
     finally:
         runtime.stop()
@@ -149,6 +159,7 @@ def case_out_of_order() -> dict[str, Any]:
             make_tick(
                 price=120.0,
                 ts_engine="2026-12-21T10:00:05.000Z",
+                ts_exchange="2026-12-21T10:00:05.000Z",
             )
         )
         first = runtime.state()["last_price"]["AAA"]
@@ -156,14 +167,20 @@ def case_out_of_order() -> dict[str, Any]:
             make_tick(
                 price=94.0,
                 ts_engine="2026-12-21T10:00:01.000Z",
+                ts_exchange="2026-12-21T10:00:01.000Z",
             )
         )
         time.sleep(0.2)
+        state = runtime.state()
         return {
             "last_price_after_newer": first,
-            "decisions_from_older_tick": runtime.state()["decisions"],
-            "halted": runtime.state()["halted"],
-            "note": "无 ts_exchange 单调校验，迟到的旧 tick 会把最新价回退并触发止损",
+            "last_price_after_older": state["last_price"]["AAA"],
+            "ticks_out_of_order": state["ticks_out_of_order"],
+            "decisions_from_older_tick": state["decisions"],
+            "note": (
+                "按 ts_exchange 单调性丢弃迟到 tick，最新价不回退（已修）；"
+                "不提供 ts_exchange 的源无法检测"
+            ),
         }
     finally:
         runtime.stop()
@@ -189,21 +206,33 @@ def case_queue_full() -> dict[str, Any]:
             runtime.on_tick(make_tick(price=80.0, symbol=f"S{i}", ts_engine=TS_NOW))
             time.sleep(0.05)
         state = runtime.state()
+        # 单测 sentinel 行为：队列满且消费线程未启动时 stop() 不得卡死
+        probe = OrderExecutor(
+            redis_url="redis://127.0.0.1:1/0",
+            stream="audit:orders",
+            dry_run=True,
+            publish=lambda account, payload: None,
+            max_queue=1,
+        )
+        probe.submit(make_intent("probe-full"))
+        started = time.monotonic()
+        probe.stop()
+        stop_cost_ms = round((time.monotonic() - started) * 1000, 2)
+        release.set()
         stopper = threading.Thread(target=runtime.stop, name="stop-probe", daemon=True)
         stopper.start()
-        stopper.join(1.5)
-        deadlocked = stopper.is_alive()
-        release.set()
         stopper.join(3.0)
         return {
             "halted": state["halted"],
             "halt_reason": state["halt_reason"],
             "decisions": state["decisions"],
             "queue_depth": state["order_queue"],
-            "stop_deadlocked_1_5s": deadlocked,
-            "stop_finished_after_release": not stopper.is_alive(),
+            "full_queue_stop_cost_ms": stop_cost_ms,
+            "full_queue_stop_blocked": stop_cost_ms > 500,
+            "runtime_stop_finished": not stopper.is_alive(),
             "note": (
-                "有界队列满 -> 刹车；此时 stop() 对满队列阻塞 put(sentinel) 卡住停机"
+                "有界队列满 -> 刹车；sentinel 改用 put_nowait，队列满时 stop() 立即返回"
+                "（已修）；runtime 停机耗时仍受在途 publish 回调约束"
             ),
         }
     finally:
@@ -248,6 +277,8 @@ def case_halt_gap() -> dict[str, Any]:
         tmp,
         [make_rule("r1", "AAA")],
         publish=lambda account, payload: events.append(payload),
+        # 本用例只考察缺口行为，关掉价格合理性带以免 40% 偏差把 tick 丢掉
+        price_deviation_pct=None,
     )
     try:
         runtime.halt("operator")
@@ -288,7 +319,10 @@ def case_no_rearm() -> dict[str, Any]:
             "rule_status": rules[0]["status"],
             "has_rearm_endpoint": any("rearm" in path.lower() for path in routes),
             "routes": routes,
-            "note": "触发后进入终态 triggered 且从索引移除，无 re-arm / 撤单补偿接口",
+            "note": (
+                "触发后进入终态 triggered 且从索引移除；无独立 /rearm 路由与撤单补偿"
+                "（executor.rearm 只复位失败刹车闩锁）"
+            ),
         }
     finally:
         runtime.stop()

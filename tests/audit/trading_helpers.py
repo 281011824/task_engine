@@ -57,9 +57,12 @@ def make_tick(
     price: float = 100.0,
     symbol: str = "AAA",
     ts_engine: str = "2026-01-01T00:00:00.000Z",
+    ts_exchange: str | None = None,
 ) -> Tick:
     """构造行情 tick；默认用固定时间戳，保证重放确定性。"""
-    return Tick(symbol=symbol, price=price, ts_engine=ts_engine)
+    return Tick(
+        symbol=symbol, price=price, ts_engine=ts_engine, ts_exchange=ts_exchange
+    )
 
 
 def make_runtime(
@@ -76,6 +79,8 @@ def make_runtime(
     tick_channel: str = "audit:ticks",
     snapshot_prefix: str = "audit:last:",
     order_stream: str = "audit:orders",
+    price_deviation_pct: float | None = 30.0,
+    feed_silence_halt_seconds: float | None = None,
 ) -> TradingRuntime:
     """落盘规则并启动运行时（不连真实 Redis，feed 默认关闭）。"""
     RuleStore(state_path).save(rules)
@@ -91,6 +96,8 @@ def make_runtime(
         max_per_second=max_per_second,
         publish=publish or (lambda account, payload: None),
         tick_observer=observer,
+        price_deviation_pct=price_deviation_pct,
+        feed_silence_halt_seconds=feed_silence_halt_seconds,
     )
     runtime.start()
     return runtime

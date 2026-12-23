@@ -1293,9 +1293,21 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 - `client_order_id = intent_id`，且 `intent_id = sha256(rule_id|rule.created_at|触发原因)[:32]`：规则是「触发一次即转 triggered」的状态机，因此同一规则实例同一原因在崩溃重放后得到同一个 ID，网关侧可幂等去重；`created_at` 保证删除后重建的同名规则不会撞旧键。执行器另有一层进程内 intent_id 去重（窗口 4096），重复提交不会二次入队。
 - 规则只有在订单成功入队后才转 `triggered`；入队失败（队列满）时规则保持 `active` 并刹车，resume 后重新触发，不丢单也不重复下单。
 - `resume` 会重新武装失败刹车（`/state` 里 `brake_armed` 可见）；否则一次发送失败后运维恢复，通道再坏也不会二次刹车。
-- 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账。
+- 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账；队列打满时停机也不会阻塞（sentinel 用 `put_nowait`，消费线程本身带 0.2s 超时）。
 - 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
-- 重连 Redis 后先读最新快照再续订，避免价格空窗。
+- 重连 Redis 后先读最新快照再续订，避免价格空窗；快照只回填最新价并计入 `ticks_snapshot`，不参与规则评估（陈旧快照不会下单）。
+
+脏行情三道闸（`TradingRuntime.on_tick`，命中即不进入评估，只计数并在 `/state` 可见）：
+
+| 闸门 | 判定 | 行为 | 计数 |
+|---|---|---|---|
+| 陈旧快照 | `tick.source == "snapshot"` | 只更新 `last_price`，不评估 | `ticks_snapshot` |
+| 乱序 tick | `ts_exchange` 早于该 symbol 已见的最大值 | 整条丢弃，不回退 `last_price` | `ticks_out_of_order` |
+| 价格离谱 | 相对上一 tick 偏离 > `price_deviation_pct`（默认 30，可传 `None` 关闭） | 整条丢弃，不写价格基线、不评估 | `ticks_price_anomaly` |
+
+- 首个 tick 没有历史价，基准退化为该 symbol 上所有规则的 `entry_price`，且只有全部偏离超阈值才判脏；`/state` 的 `price_deviation_pct` 显示当前阈值。
+- 代价要说清：阈值过小时，重启后价格已远离入场价的品种会被持续判脏（止损发不出去），需要调大阈值或人工确认后再 resume。只有 `ts_exchange` 的源能检测乱序，只给接收时间的源仍按到达顺序处理。
+- 行情静默看门狗：`feed_silence_halt_seconds` 默认 **关闭**（非交易时段的正常静默会在开盘前把引擎刹停）；显式配置后，超过该秒数没有 tick 即 `halt(feed silent...)`，`/state` 的 `last_tick_age` 暴露距上一 tick 的秒数。
 
 边界：规则自带入场价/数量，引擎不维护真实持仓；券商回报、持仓对账、订单流消费组由交易网关负责。评估是单进程单线程，保证顺序但不做多核扩展。
 
@@ -1306,7 +1318,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（17）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered）。全量套件当前为 `251 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（23）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格拦截、满队列停机、静默看门狗）。全量套件当前为 `260 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -1796,7 +1808,7 @@ python3 run.py --http-port 18765 --api-port 18766 \
 
 ### 怎么读这些数字
 
-- **纯计算路径很快**：`evaluate` 0.5 µs、`on_tick` 1.8 µs，单核可支撑数十万 tick/s；瓶颈不在判定逻辑。
+- **纯计算路径很快**：`evaluate` 0.5 µs、`on_tick` 1.8 µs（微基准均值/p50），单核可支撑数十万 tick/s；瓶颈不在判定逻辑。**别把均值当承诺**：同一指标的 p99 见 `slo.json` 的 `low.on_tick_100rule.p99_ms`（22.5 µs），按 p99 口径单核约 4.4 万 tick/s，容量规划请用 p99 而不是 p50。
 - **SQLite 单写者决定队列上限**：约 4k 入队/s、1.5k 领取/s。这是“落盘 + 租约栅栏”的代价；超过 5k/s 应分库、批量提交或换 broker。
 - **EventBus 的 p50 3.6 ms 不是 publish 成本**：144k/s 吞吐说明单次约 7 µs；3.6 ms 主要是订阅线程被唤醒的调度延迟。追求低延迟时应在同线程直接分发，而不是跨线程 poll。
 - **HTTP 是 stdlib 服务**：`/health` 约 905 QPS、一次性任务约 308 runs/s（8 并发）。需要更高入口吞吐时，用 Worker 池/多实例，或在前端加生产级 WSGI/ASGI 网关。
@@ -1956,9 +1968,20 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 
 ### 边界行为只记录、不改判
 
-`bench_boundaries.py` 固定跑 8 个已知边界：陈旧快照仍下单、行情静默不刹车、`price=0.01` 触发、乱序 tick 回退最新价、队列打满后 `stop()` 卡住、下单失败后规则滞留 `triggered`、刹车期间价格穿越、无 re-arm 接口。
+`bench_boundaries.py` 固定跑 8 个已知边界。下表是 2026-12-23 的现状（用例保留作为防回归）：
 
-这些是**当前实现的行为事实**，审计报告已列为 Phase 1 待修项；门禁把它们原样打印进对比表，**不能**据此判定“通过/失败”。唯一视为失败的情况是用例执行抛异常——那说明基线本身坏了。
+| 边界 | 现状 | 行为 |
+|---|---|---|
+| 陈旧快照 | ✅ 已修 | 快照只回填 `last_price`，计入 `ticks_snapshot`，不进入评估 |
+| 行情静默不刹车 | ✅ 已修（默认关） | 配置 `feed_silence_halt_seconds` 后静默超时即 `halt`；`last_tick_age` 可见 |
+| `price=0.01` 触发 | ✅ 已修 | 偏离超 `price_deviation_pct`（默认 30%）的 tick 丢弃，不写基线 |
+| 乱序 tick 回退最新价 | ✅ 已修 | 按 `ts_exchange` 单调性丢弃迟到 tick；无该字段的源无法检测 |
+| 队列打满后 `stop()` 卡住 | ✅ 已修 | sentinel 改 `put_nowait`，满队列停机立即返回 |
+| 下单失败后规则滞留 `triggered` | ⚠️ 开放 | 发送失败即刹车，但规则已 `triggered`；resume 不重发，需人工补单 |
+| 刹车期间价格穿越 | ⚠️ 开放 | 恢复后在穿越后的价格触发，无缺口保护/补偿单 |
+| 无 re-arm 接口 | ⚠️ 开放 | 无独立 `/rearm` 路由与撤单补偿；`executor.rearm` 只复位失败刹车闩锁 |
+
+这些是**当前实现的行为事实**；门禁把它们原样打印进对比表，**不能**据此判定“通过/失败”。唯一视为失败的情况是用例执行抛异常——那说明基线本身坏了。开放的三条属于 Phase 1+，修掉后用例保持不变、期望值随之更新即可。
 
 ### 复现与回滚
 

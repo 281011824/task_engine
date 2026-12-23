@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -35,7 +36,13 @@ class TradingRuntime:
         max_per_second: float = 50.0,
         publish: Callable[[str, dict[str, Any]], None] | None = None,
         tick_observer: Callable[[Tick], None] | None = None,
+        price_deviation_pct: float | None = 30.0,
+        feed_silence_halt_seconds: float | None = None,
     ) -> None:
+        if price_deviation_pct is not None and price_deviation_pct <= 0:
+            raise ValueError("price_deviation_pct must be > 0 or None")
+        if feed_silence_halt_seconds is not None and feed_silence_halt_seconds <= 0:
+            raise ValueError("feed_silence_halt_seconds must be > 0 or None")
         self._lock = threading.RLock()
         self._publish = publish or (lambda account, payload: None)
         self._tick_observer = tick_observer
@@ -43,10 +50,18 @@ class TradingRuntime:
         self._rules: dict[str, Rule] = {}
         self._by_symbol: dict[str, list[str]] = {}
         self._last_price: dict[str, tuple[float, str]] = {}
+        self._last_exchange_ts: dict[str, str] = {}
+        self._price_deviation_pct = price_deviation_pct
+        self._feed_silence_halt_seconds = feed_silence_halt_seconds
+        self._started_monotonic: float | None = None
+        self._last_tick_monotonic: float | None = None
         self._halted = False
         self._halt_reason = ""
         self._feed_status = "disabled" if not enable_feed else "idle"
         self.ticks = 0
+        self.ticks_snapshot = 0
+        self.ticks_out_of_order = 0
+        self.ticks_price_anomaly = 0
         self.decisions = 0
         self.state_save_errors = 0
 
@@ -75,6 +90,7 @@ class TradingRuntime:
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
+        self._started_monotonic = time.monotonic()
         try:
             loaded = self._store.load()
         except Exception as exc:  # noqa: BLE001 — 状态损坏时刹车，而不是拖垮引擎
@@ -181,6 +197,12 @@ class TradingRuntime:
                     for symbol, (price, at) in self._last_price.items()
                 },
                 "ticks": self.ticks,
+                "ticks_snapshot": self.ticks_snapshot,
+                "ticks_out_of_order": self.ticks_out_of_order,
+                "ticks_price_anomaly": self.ticks_price_anomaly,
+                "last_tick_age": self._last_tick_age(),
+                "price_deviation_pct": self._price_deviation_pct,
+                "feed_silence_halt_seconds": self._feed_silence_halt_seconds,
                 "decisions": self.decisions,
                 "orders_sent": self._executor.sent,
                 "orders_failed": self._executor.failed,
@@ -193,30 +215,46 @@ class TradingRuntime:
 
     # ------------------------------------------------------------ tick 入口
     def on_tick(self, tick: Tick) -> None:
-        """由行情线程调用；评估在同一线程内串行完成，保证顺序确定。"""
+        """由行情线程调用；评估在同一线程内串行完成，保证顺序确定。
+
+        三类脏行情不进入规则评估：
+        - `source="snapshot"`：断线恢复的陈旧快照只回填最新价，绝不下单；
+        - `ts_exchange` 回退：迟到/乱序 tick 直接丢弃，绝不回退 `_last_price`；
+        - 价格相对上一 tick（无历史时相对 `entry_price`）偏离超阈值：视为脏数据，
+          丢弃并累加 `ticks_price_anomaly`，避免 `0.01` 这类 tick 触发市价单。
+        """
         fatal_reason = ""
         with self._lock:
             self.ticks += 1
-            self._last_price[tick.symbol] = (tick.price, tick.ts_engine)
-            if not self._halted:
-                for rule_id in list(self._by_symbol.get(tick.symbol, ())):
-                    rule = self._rules.get(rule_id)
-                    if rule is None or rule.status != "active":
-                        continue
-                    intent = evaluate(rule, tick)
-                    if intent is None:
-                        continue
-                    # 先入队、后置状态：入队失败（队列满）时规则保持 active，
-                    # resume 后会用同一个确定性 intent_id 重新触发，不会丢单。
-                    if not self._executor.submit(intent):
-                        fatal_reason = "order queue full"
-                        break
-                    rule.status = "triggered"
-                    rule.triggered_at = intent.ts_engine
-                    rule.trigger_reason = intent.reason
-                    self._by_symbol[tick.symbol].remove(rule_id)
-                    self.decisions += 1
-                    self._dirty.set()
+            self._last_tick_monotonic = time.monotonic()
+            if self._exchange_ts_regressed(tick):
+                self.ticks_out_of_order += 1
+                log.warning(
+                    "out-of-order tick dropped: %s price=%s ts_exchange=%s (last %s)",
+                    tick.symbol,
+                    tick.price,
+                    tick.ts_exchange,
+                    self._last_exchange_ts.get(tick.symbol),
+                )
+            else:
+                previous = self._last_price.get(tick.symbol)
+                if self._tick_price_is_anomalous(tick, previous):
+                    self.ticks_price_anomaly += 1
+                    log.warning(
+                        "price anomaly dropped: %s price=%s previous=%s limit=%s%%",
+                        tick.symbol,
+                        tick.price,
+                        previous[0] if previous is not None else None,
+                        self._price_deviation_pct,
+                    )
+                else:
+                    if tick.ts_exchange is not None:
+                        self._last_exchange_ts[tick.symbol] = tick.ts_exchange
+                    self._last_price[tick.symbol] = (tick.price, tick.ts_engine)
+                    if tick.source == "snapshot":
+                        self.ticks_snapshot += 1
+                    elif not self._halted:
+                        fatal_reason = self._evaluate_tick(tick)
         if self._tick_observer is not None:
             try:
                 self._tick_observer(tick)
@@ -226,6 +264,94 @@ class TradingRuntime:
             self.halt(fatal_reason)
 
     # ------------------------------------------------------------ 内部
+    def _evaluate_tick(self, tick: Tick) -> str:
+        """评估该 tick 命中的所有规则；返回刹车原因（正常为空串）。"""
+        for rule_id in list(self._by_symbol.get(tick.symbol, ())):
+            rule = self._rules.get(rule_id)
+            if rule is None or rule.status != "active":
+                continue
+            intent = evaluate(rule, tick)
+            if intent is None:
+                continue
+            # 先入队、后置状态：入队失败（队列满）时规则保持 active，
+            # resume 后会用同一个确定性 intent_id 重新触发，不会丢单。
+            if not self._executor.submit(intent):
+                return "order queue full"
+            rule.status = "triggered"
+            rule.triggered_at = intent.ts_engine
+            rule.trigger_reason = intent.reason
+            self._by_symbol[tick.symbol].remove(rule_id)
+            self.decisions += 1
+            self._dirty.set()
+        return ""
+
+    def _tick_price_is_anomalous(
+        self, tick: Tick, previous: tuple[float, str] | None
+    ) -> bool:
+        """价格是否离谱到不能参与判定（脏 tick 不得写入价格基线）。
+
+        有历史价时相对历史价比较；首个 tick 没有历史价，则以该 symbol 上
+        所有规则的 `entry_price` 为基准，且只有全部偏离超阈值才判定为脏——
+        单条规则离场太远不应该让整条行情流被丢掉。
+        """
+        limit = self._price_deviation_pct
+        if limit is None:
+            return False
+        if previous is not None and previous[0] > 0:
+            return self._deviates(tick.price, previous[0], limit)
+        references = self._entry_prices(tick.symbol)
+        if not references:
+            return False
+        return all(self._deviates(tick.price, ref, limit) for ref in references)
+
+    def _entry_prices(self, symbol: str) -> list[float]:
+        prices: list[float] = []
+        for rule_id in self._by_symbol.get(symbol, ()):
+            rule = self._rules.get(rule_id)
+            if rule is not None:
+                prices.append(rule.entry_price)
+        return prices
+
+    @staticmethod
+    def _deviates(price: float, reference: float, limit_pct: float) -> bool:
+        if reference <= 0:
+            return False
+        return abs(price - reference) / reference * 100.0 > limit_pct
+
+    def _exchange_ts_regressed(self, tick: Tick) -> bool:
+        """交易所时间戳是否早于该 symbol 已见的最后一个。
+
+        只比较字典序：provider 必须给同格式的 UTC ISO-8601 字符串；缺失
+        `ts_exchange` 的 tick 跳过该检查（很多源只有接收时间）。
+        """
+        if tick.ts_exchange is None:
+            return False
+        last = self._last_exchange_ts.get(tick.symbol)
+        return last is not None and tick.ts_exchange < last
+
+    def _last_tick_age(self) -> float | None:
+        if self._last_tick_monotonic is None:
+            return None
+        return round(time.monotonic() - self._last_tick_monotonic, 3)
+
+    def _check_feed_silence(self) -> None:
+        """行情静默看门狗：仅当启用 feed 且配置了阈值时生效。
+
+        默认关闭（`feed_silence_halt_seconds=None`），否则非交易时段的正常
+        静默会在开盘前就把引擎刹停。
+        """
+        limit = self._feed_silence_halt_seconds
+        if limit is None or self._feed is None:
+            return
+        anchor = self._last_tick_monotonic
+        if anchor is None:
+            anchor = self._started_monotonic
+        if anchor is None:
+            return
+        age = time.monotonic() - anchor
+        if age >= limit:
+            self.halt(f"feed silent for {age:.1f}s (limit {limit:.1f}s)")
+
     def _symbols(self) -> list[str]:
         with self._lock:
             return sorted(self._by_symbol)
@@ -246,6 +372,7 @@ class TradingRuntime:
             if self._dirty.wait(1.0):
                 self._dirty.clear()
                 self._save_now()
+            self._check_feed_silence()
 
     def _save_now(self) -> None:
         with self._lock:
