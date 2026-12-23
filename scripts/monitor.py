@@ -24,11 +24,6 @@ def fetch(path: str, base: str = "http://127.0.0.1:8765") -> dict:
         return {"error": str(exc)}
 
 
-def print_section(title: str, payload: dict) -> None:
-    print(f"\n{'=' * 12} {title} {'=' * 12}")
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
-
-
 def main() -> int:
     print("Polling HealthServer every 2s. Ctrl+C to quit.\n")
     try:

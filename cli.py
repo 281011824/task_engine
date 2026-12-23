@@ -795,46 +795,6 @@ def cmd_run(args, extra_args: list[str] | None = None) -> int:
     return run_mod.main(extra_args or [])
 
 
-def _extract_engine_args(args) -> list[str]:
-    """从 CLI args 里挑出属于 run.py 的参数。"""
-    known = [
-        "--tasks-package",
-        "--http-host",
-        "--http-port",
-        "--only",
-        "--once",
-        "--list-services",
-        "--watch-dir",
-        "--scan-interval",
-        "--no-hot-registry",
-        "--auto-start-new",
-        "--isolation",
-        "--api-port",
-        "--auth-token",
-        "--coordination",
-        "--redis-url",
-        "--instance-id",
-        "--zone",
-        "--capacity",
-        "--key-prefix",
-    ]
-    remaining: list[str] = []
-    items = args.engine_args or []
-    i = 0
-    while i < len(items):
-        token = items[i]
-        if token in known:
-            remaining.append(token)
-            if i + 1 < len(items) and not items[i + 1].startswith("-"):
-                remaining.append(items[i + 1])
-                i += 2
-                continue
-        else:
-            remaining.append(token)
-        i += 1
-    return remaining
-
-
 # ================================================================== main
 _GLOBAL_CMDS = frozenset(
     ["run", "list", "status", "types", "discover", "stop", "pause", "resume"]
