@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import socket
 import threading
 import time
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 
 import pytest
 from task_engine.business.trading import TradingRuntime
+from task_engine.business.trading import runtime as trading_runtime
 from task_engine.business.trading.api import ORDER_TOPIC, TICK_TOPIC, register_routes
 from task_engine.business.trading.engine import evaluate
 from task_engine.business.trading.executor import OrderExecutor
@@ -709,6 +711,88 @@ def test_feed_watchdog_not_armed_without_active_rules(tmp_path) -> None:
         time.sleep(1.2)  # 有活跃规则且真的没有行情 → 该刹
         assert runtime.state()["halted"] is True
         assert "feed silent" in runtime.state()["halt_reason"]
+    finally:
+        runtime.stop()
+
+
+def test_dirty_tick_logs_are_rate_limited(tmp_path, caplog, monkeypatch) -> None:
+    """脏价洪泛不能把日志刷成风暴：同 symbol 同类别按窗口折叠成计数汇总。
+
+    `/state` 的 `ticks_price_anomaly` 仍是逐条计数，限流只作用于日志。
+    """
+    monkeypatch.setattr(trading_runtime, "_DIRTY_LOG_INTERVAL", 0.05)
+    runtime = _runtime(tmp_path)
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(100.0))
+        with caplog.at_level(
+            logging.WARNING, logger="task_engine.business.trading.runtime"
+        ):
+            caplog.clear()
+            for _ in range(50):
+                runtime.on_tick(_tick(0.01))
+            first_burst = [
+                record
+                for record in caplog.records
+                if "price anomaly dropped" in record.getMessage()
+            ]
+            assert len(first_burst) == 1  # 50 条脏 tick 只写 1 行
+
+            time.sleep(0.06)  # 跨过限流窗口
+            runtime.on_tick(_tick(0.01))
+        lines = [
+            record.getMessage()
+            for record in caplog.records
+            if "price anomaly dropped" in record.getMessage()
+        ]
+        assert len(lines) == 2
+        assert any("suppressed 49" in record.getMessage() for record in caplog.records)
+        assert runtime.state()["ticks_price_anomaly"] == 51
+    finally:
+        runtime.stop()
+
+
+def test_unreachable_rebaseline_warns(tmp_path, caplog) -> None:
+    """换档幅度上限不大于脏价阈值时换档路径不可达，必须告警而不是静默失效。
+
+    换档只对「已判脏」的 tick 生效（偏差 > price_deviation_pct），可接受的
+    换档幅度却更小，两者叠加等于把兜底路径整个关掉。
+    """
+    with caplog.at_level(
+        logging.WARNING, logger="task_engine.business.trading.runtime"
+    ):
+        runtime = _runtime(
+            tmp_path, price_deviation_pct=30.0, price_rebaseline_max_move_pct=20.0
+        )
+    try:
+        assert any(
+            "re-base is unreachable" in record.getMessage() for record in caplog.records
+        )
+    finally:
+        runtime.stop()
+
+
+def test_state_exposes_per_symbol_tick_age(tmp_path) -> None:
+    """多 symbol 下要能看出「哪个 symbol 断流」，全局 last_tick_age 做不到。"""
+    runtime = _runtime(tmp_path)
+    try:
+        _add_stop_rule(runtime)
+        runtime.add_rule(
+            {
+                "symbol": "000001.SZ",
+                "side": "long",
+                "qty": 100,
+                "entry_price": 10.0,
+                "stop_loss": 9.0,
+            }
+        )
+        assert runtime.state()["symbol_tick_age"] == {SYMBOL: None, "000001.SZ": None}
+
+        runtime.on_tick(_tick(100.0))
+        ages = runtime.state()["symbol_tick_age"]
+        assert ages[SYMBOL] is not None and ages[SYMBOL] >= 0
+        assert ages["000001.SZ"] is None  # 该 symbol 从未收到通过闸门的 tick
+        assert runtime.state()["last_tick_age"] is not None
     finally:
         runtime.stop()
 

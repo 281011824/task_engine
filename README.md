@@ -1334,9 +1334,13 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 - **换档不是「条数到了就翻」**：脏价连刷（行情源卡死重放、快照回灌、桩数据）同样会让若干条一致异常价连续到来，若无条件换档就会在错误价位触发止损。因此换档还要满足两条硬约束，并且换档那条**只更新基线、不参与触发评估**：
   - 价位合理：相对现基线（无基线时相对最接近的 `entry_price`）的变动不超过 `price_rebaseline_max_move_pct`（默认 50%，A 股单日涨跌停远小于它；`<=0`/`None` 不限制）。实测 `100 → 0.01 ×3` 一律被拒，绝不产生 `trigger_price=0.01` 的止损单。
   - 时间足够长：一致价必须持续 `price_rebaseline_min_seconds`（默认 3 秒），毫秒内连刷三条不足以换档（0 表示只按条数判定）。
+  - **可达性约束**：换档只对「已判脏」的 tick 生效（偏差 `> price_deviation_pct`），所以 `max_move_pct` 必须**大于** `price_deviation_pct`，否则换档永远不可达（等于关掉「基线不锁死」这条兜底）。两者配置冲突时启动会打 `price baseline re-base is unreachable` 告警，不会静默失效。
+  - 想收紧到 A 股口径时**两个阈值要一起降**，例如 `--trading-price-deviation-pct 25 --trading-rebaseline-max-move-pct 30`（主板 ±10%、创业板/科创板 ±20%、ST ±5%，单日不可能出现 30% 以上的真实跳空）；默认值保持宽松是因为该扩展不只服务 A 股，加密货币/期货 30% 日内波动是常态。
+- **脏 tick 日志限流**：闸门拒绝日志按「类别 + symbol」做 5 秒窗口限流，同窗口内只写一行并补一条 `suppressed N similar lines` 汇总；`/state` 的 `ticks_*` 计数逐条累加，**不丢信号**。行情源卡死重放时逐条写日志会产生上千行/秒（实测 ≈150 KB/s 持续灌盘），而运维真正需要的是「计数在涨 + 一眼看到拒绝原因」。
 - `resume()` 会清空价格基线、交易所时间戳、换档窗口与静默起算点：否则旧基线会把已换档的行情永久判脏，旧起算点会让引擎在恢复后 1 秒内被再次刹车。
 - 行情静默看门狗：`feed_silence_halt_seconds` 默认 **关闭**（非交易时段的正常静默会在开盘前把引擎刹停）；显式配置后，超过该秒数没有**通过闸门**的 tick 即 `halt(feed silent...)`，`/state` 的 `last_tick_age` 暴露距上一有效 tick 的秒数；巡检粒度取 `min(1s, 阈值/2)`。
 - 看门狗**只在存在活跃规则时武装**：该 symbol 还没有规则（或重启后规则全是 `triggered`）时，首个 tick 会被闸门丢弃、静默计时永远不续命，照常武装就会在行情正常时误刹；从「无活跃规则」变成「有」（新增规则 / `rearm`）时静默窗口会重开，不会拿旧起算点立刻刹车。
+- 看门狗是**全局**的（任一 symbol 有 tick 就续命），多 symbol 部署下「某个 symbol 断流」不会体现在 `last_tick_age`；`/state` 的 `symbol_tick_age` 按有活跃规则的 symbol 逐个给出距上一条有效 tick 的秒数（`null` 表示该 symbol 至今没有通过闸门的 tick），用于定位是哪个标的断流，刹车判定仍走全局口径。
 
 闸门参数在 CLI 上可调（同值也可直接传给 `TradingRuntime`）：
 
@@ -1358,7 +1362,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（64）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）。全量套件当前为 `306 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（67）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）。全量套件当前为 `312 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -2071,6 +2075,21 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 | — | mypy 生产代码 151 errors / 19 files；bandit `cli.py` 三处 `urlopen`（B310）；`run_engine` F(126) 等 E/F 级热点 | 仍未动：属独立的类型/复杂度治理变更集，不在本轮范围（`cli.py` 的 URL 由固定 scheme + 主机参数拼成，不存在用户可控 scheme） |
 
 本轮质量门禁：`ruff check` 全绿、`ruff format --check` 全绿、仓库既定 mypy 范围（`tests/audit`）Success、`pytest` 306 passed / 7 skipped（3 个 `test_cli.py` 用例在引擎 daemon 常驻时按已知口径假失败）。
+
+### 2026-12-23 第四轮复审（H1–H5）处理情况
+
+第四轮复审确认 G1–G5 全部闭环（含 `100 → 0.01 ×3` 零订单、成功单 rearm 换键且跨重启稳定），交易层评级 B− → A−，并对剩余 5 条 P2/P3 逐条处置：
+
+| 编号 | 问题（复审结论） | 处理 |
+|---|---|---|
+| H1 | 脏价洪泛无日志限流：每条被拒 tick 各写一行，行情源卡死重放时 ≈1,000 行/s、≈150 KB/s 持续灌盘 | 按「类别 + symbol」做 5 秒窗口限流，窗口内只写一行并补 `suppressed N similar lines` 汇总；`/state` 的 `ticks_*` 计数逐条累加不丢信号。单测断言 50 条脏 tick 只写 1 行 |
+| H2 | `add_rule` / `rearm` 无条件重开静默窗口，会掩盖「本来就已断流」 | **不改**：两者在进程内不可区分（都是「无活跃规则 + 无被接纳 tick」），重开窗口是给刚武装的看门狗一个公平的等待期，否则新增规则会立刻误刹。可见性交给 `last_tick_age` / `symbol_tick_age`——断流与否运维一眼可见 |
+| H3 | 看门狗是全局的，多 symbol 时「某标的断流」不可见 | `/state` 新增 `symbol_tick_age`：按有活跃规则的 symbol 逐个给出距上一条有效 tick 的秒数（`null` = 从未有 tick 通过闸门）。刹车仍走全局口径（`halt` 是资金级全局动作，不宜按 symbol 拆分） |
+| H4 | `test_generates_expected_tree` 用 `str(Path)` 比对正斜杠路径，Windows 必失败 | 改为 `p.relative_to(root).as_posix()` |
+| H5 | `max_move_pct=50` 对 A 股偏宽（100 → 51 持续 3s 仍会被接受） | **不降默认值**：换档只对「已判脏」的 tick 生效，`max_move_pct` 必须大于 `price_deviation_pct`（30）才可达，直接降到 20 会让换档路径静默失效、基线重新锁死。改为①启动时检测该冲突并告警 `price baseline re-base is unreachable`；②文档给出 A 股口径的组合配置（`--trading-price-deviation-pct 25 --trading-rebaseline-max-move-pct 30`） |
+| — | mypy 生产代码 151 errors / 19 files；bandit `cli.py` 三处 B310；`run_engine` F(126)、scaffold 新增两个 D 级（`load_file`、`validate`）；`worker`/`worker_pool` 覆盖率 0% | 仍未动：属独立的类型/复杂度/覆盖率治理变更集，不在本轮范围 |
+
+本轮质量门禁：`ruff check` / `ruff format --check` 全绿、既定 mypy 范围 Success、`pytest` 312 passed / 7 skipped（0 失败，引擎 daemon 已停）。
 
 ### 复现与回滚
 

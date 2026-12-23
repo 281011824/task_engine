@@ -23,6 +23,10 @@ log = logging.getLogger(__name__)
 # 判定「连续异常价是否属于同一新档位」的容差：同一档位内波动不该超 2%。
 _REBASELINE_SPREAD_PCT = 2.0
 
+# 脏 tick 日志限流窗口：同类别同 symbol 每 N 秒最多一行，其余折叠成计数汇总。
+# 闸门计数（/state 的 ticks_* ）才是可靠信号；日志只用于「看一眼发生了什么」。
+_DIRTY_LOG_INTERVAL = 5.0
+
 
 def _parse_ts(value: Any) -> float | None:
     """把交易所时间戳归一成 epoch 秒；无法解析返回 None。
@@ -88,6 +92,20 @@ class TradingRuntime:
             and price_rebaseline_max_move_pct <= 0
         ):
             raise ValueError("price_rebaseline_max_move_pct must be > 0 or None")
+        if (
+            price_deviation_pct is not None
+            and price_rebaseline_max_move_pct is not None
+            and price_rebaseline_max_move_pct <= price_deviation_pct
+            and price_rebaseline_ticks > 0
+        ):
+            # 换档只对「已判脏的 tick」生效，可接受的换档幅度却更小，等于把
+            # 兜底路径整个关掉：不报错（配置本身合法），但必须让它可见。
+            log.warning(
+                "price baseline re-base is unreachable: max_move_pct=%s <= "
+                "price_deviation_pct=%s (every anomaly is refused)",
+                price_rebaseline_max_move_pct,
+                price_deviation_pct,
+            )
         self._lock = threading.RLock()
         self._publish = publish or (lambda account, payload: None)
         self._tick_observer = tick_observer
@@ -112,6 +130,11 @@ class TradingRuntime:
         )
         self._started_monotonic: float | None = None
         self._last_tick_monotonic: float | None = None
+        # 每个 symbol 最后一条被接纳 tick 的时刻：看门狗是全局的，多 symbol 时
+        # 「某个 symbol 断了」不会体现在 last_tick_age 上，这里单独留存
+        self._last_symbol_tick: dict[str, float] = {}
+        # 脏 tick 日志限流：key = 类别:symbol → (窗口起点, 窗口内被压掉的行数)
+        self._dirty_logs: dict[str, tuple[float, int]] = {}
         self._halted = False
         self._halt_reason = ""
         self._feed_status = "disabled" if not enable_feed else "idle"
@@ -284,8 +307,10 @@ class TradingRuntime:
             self._last_tick_monotonic = None
             self._last_price.clear()
             self._last_exchange_ts.clear()
+            self._last_symbol_tick.clear()
             self._suspect_prices.clear()
             self._suspect_since.clear()
+            self._dirty_logs.clear()
         # 重新武装刹车：否则本次 resume 之后通道再坏也不会二次刹车（fail-open）
         self._executor.rearm()
         log.warning("trading resumed by operator")
@@ -312,6 +337,7 @@ class TradingRuntime:
                 "ticks_bad_ts": self.ticks_bad_ts,
                 "price_rebaselined": self.price_rebaselined,
                 "last_tick_age": self._last_tick_age(),
+                "symbol_tick_age": self._symbol_tick_age(),
                 "price_deviation_pct": self._price_deviation_pct,
                 "price_rebaseline_ticks": self._price_rebaseline_ticks,
                 "price_rebaseline_min_seconds": self._price_rebaseline_min_seconds,
@@ -343,6 +369,7 @@ class TradingRuntime:
                 admitted = True
                 self._last_price[tick.symbol] = (tick.price, tick.ts_engine)
                 self._last_tick_monotonic = time.monotonic()
+                self._last_symbol_tick[tick.symbol] = self._last_tick_monotonic
                 if verdict == "rebaselined":
                     # 换档价只用来重设基线：让这条报价直接参与评估，等于
                     # 允许「连刷几条相同脏价 → 在脏价位触发止损」。
@@ -376,8 +403,13 @@ class TradingRuntime:
         """
         if not math.isfinite(tick.price):
             self.ticks_price_anomaly += 1
-            log.warning(
-                "non-finite price dropped: %s price=%r", tick.symbol, tick.price
+            self._log_tick_drop(
+                "non_finite",
+                tick.symbol,
+                logging.WARNING,
+                "non-finite price dropped: %s price=%r",
+                tick.symbol,
+                tick.price,
             )
             return "dropped"
         stamp: float | None = None
@@ -386,7 +418,10 @@ class TradingRuntime:
             if stamp is None:
                 # 时区/格式/类型混用不该让 tick 抛异常，记一次计数后跳过单调校验
                 self.ticks_bad_ts += 1
-                log.warning(
+                self._log_tick_drop(
+                    "bad_ts",
+                    tick.symbol,
+                    logging.WARNING,
                     "unparsable ts_exchange ignored: %s %r",
                     tick.symbol,
                     tick.ts_exchange,
@@ -395,7 +430,10 @@ class TradingRuntime:
                 last = self._last_exchange_ts.get(tick.symbol)
                 if last is not None and stamp < last:
                     self.ticks_out_of_order += 1
-                    log.warning(
+                    self._log_tick_drop(
+                        "out_of_order",
+                        tick.symbol,
+                        logging.WARNING,
                         "out-of-order tick dropped: %s price=%s ts=%s (last %s)",
                         tick.symbol,
                         tick.price,
@@ -412,7 +450,10 @@ class TradingRuntime:
         if self._tick_price_is_anomalous(tick, previous):
             if not self._rebaseline_locked(tick):
                 self.ticks_price_anomaly += 1
-                log.warning(
+                self._log_tick_drop(
+                    "anomaly",
+                    tick.symbol,
+                    logging.WARNING,
                     "price anomaly dropped: %s price=%s previous=%s limit=%s%%",
                     tick.symbol,
                     tick.price,
@@ -489,7 +530,10 @@ class TradingRuntime:
             return False
         previous = self._last_price.get(tick.symbol)
         if not self._rebaseline_is_plausible(tick.symbol, tick.price, previous):
-            log.error(
+            self._log_tick_drop(
+                "rebase_refused",
+                tick.symbol,
+                logging.ERROR,
                 "price baseline re-base refused: %s %s -> %.6g exceeds %s%% move limit",
                 tick.symbol,
                 f"{previous[0]:.6g}" if previous is not None else "n/a",
@@ -502,7 +546,10 @@ class TradingRuntime:
             self._price_rebaseline_min_seconds is not None
             and span < self._price_rebaseline_min_seconds
         ):
-            log.warning(
+            self._log_tick_drop(
+                "rebase_deferred",
+                tick.symbol,
+                logging.WARNING,
                 "price baseline re-base deferred: %s %.6g consistent for %.2fs < %ss",
                 tick.symbol,
                 tick.price,
@@ -580,6 +627,49 @@ class TradingRuntime:
         if self._last_tick_monotonic is None:
             return None
         return round(time.monotonic() - self._last_tick_monotonic, 3)
+
+    def _symbol_tick_age(self) -> dict[str, float | None]:
+        """每个 symbol 距上一条被接纳 tick 的秒数（只列有活跃规则的 symbol）。
+
+        静默看门狗是全局的（任一 symbol 有 tick 就续命），多 symbol 部署下
+        「某个 symbol 断流」不会体现在 `last_tick_age` 上，这里逐个暴露便于
+        定位；`None` 表示该 symbol 至今没有通过闸门的 tick。
+        """
+        now = time.monotonic()
+        ages: dict[str, float | None] = {}
+        for symbol in sorted(
+            {rule.symbol for rule in self._rules.values() if rule.status == "active"}
+        ):
+            stamp = self._last_symbol_tick.get(symbol)
+            ages[symbol] = None if stamp is None else round(now - stamp, 3)
+        return ages
+
+    def _log_tick_drop(
+        self, category: str, symbol: str, level: int, message: str, *args: Any
+    ) -> None:
+        """脏 tick 日志限流：同类别同 symbol 每 `_DIRTY_LOG_INTERVAL` 秒最多一行。
+
+        闸门计数（`/state` 的 `ticks_*`）才是可靠信号；每条脏 tick 都写一行，
+        行情源卡死重放时会产生上千行/秒的日志风暴（实测 1,000 条/s ≈ 150 KB/s
+        持续灌盘）。限流只压日志，不影响计数与丢弃行为；窗口内被压掉的行数会
+        在下一行后面补一条 `suppressed N` 汇总，因此信息不会丢。
+        """
+        now = time.monotonic()
+        previous = self._dirty_logs.get(key := f"{category}:{symbol}")
+        if previous is not None and now - previous[0] < _DIRTY_LOG_INTERVAL:
+            self._dirty_logs[key] = (previous[0], previous[1] + 1)
+            return
+        suppressed = 0 if previous is None else previous[1]
+        self._dirty_logs[key] = (now, 0)
+        log.log(level, message, *args)
+        if suppressed:
+            log.log(
+                level,
+                "%s: suppressed %d similar lines in the last %gs",
+                key,
+                suppressed,
+                _DIRTY_LOG_INTERVAL,
+            )
 
     def _check_feed_silence(self) -> None:
         """行情静默看门狗：仅当启用 feed、配置了阈值且有活跃规则时生效。
