@@ -30,6 +30,15 @@
 
   其他：
     GET    /api/v1/task-types          列出引擎里可用的任务类（"我能提交什么"）
+
+  语义 D — 外部任务租约（不在本进程跑，但仍受引擎监控）：
+    POST   /api/v1/external/tasks                    注册外部任务，返回 task_id
+    POST   /api/v1/external/tasks/{id}/heartbeat     心跳 + 回传 runs/errors/last_result
+    GET    /api/v1/external/tasks                    全部外部任务（含 lost 判定）
+    GET    /api/v1/external/tasks/{id}               单个外部任务
+    GET    /api/v1/external/tasks/{id}/commands      拉取并清空待执行指令
+    POST   /api/v1/external/tasks/{id}/pause|resume|terminate|stop
+    DELETE /api/v1/external/tasks/{id}               注销租约
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
 
@@ -53,6 +62,12 @@ from task_engine.core.coordination.models import (
     DesiredState,
 )
 from task_engine.core.events import utc_ms_now
+from task_engine.core.external import (
+    ExternalTaskError,
+    ExternalTaskExists,
+    ExternalTaskNotFound,
+    ExternalTaskRegistry,
+)
 from task_engine.core.history import RunHistoryStore
 from task_engine.core.job_queue import JobRunner
 from task_engine.core.params import build_params
@@ -127,8 +142,15 @@ class APIServer:
         job_lease_seconds: float = 300.0,
         job_max_attempts: int = 3,
         extension_routes: Any = None,
+        external_registry: ExternalTaskRegistry | None = None,
     ) -> None:
         self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
+        # 🆕 外部任务租约表：未注入时自建一份，保证端点始终可用（单机/测试场景）
+        self._external = (
+            external_registry
+            if external_registry is not None
+            else ExternalTaskRegistry()
+        )
         self._list_lock = threading.RLock()  # AF-01 fix: 保护 append/remove + 迭代快照
         self._worker = worker  # 🆕 Manager+Worker 模式：任务操作转发给 Worker
         # 🆕 业务扩展路由表（由 Extension 在启动前注册）
@@ -383,13 +405,30 @@ class APIServer:
                             },
                         )
 
-                # 🆕 /api/v1/tasks           → TaskManager 列出运行中 task_id（可选）
+                # 🆕 /api/v1/tasks           → TaskManager 运行中 task_id + 外部任务租约
                 elif path == "/api/v1/tasks":
-                    if server_ref._task_manager is None:
-                        self._send_json(404, {"error": "task_manager not configured"})
+                    tasks = (
+                        server_ref._task_manager.list_tasks()
+                        if server_ref._task_manager is not None
+                        else []
+                    )
+                    payload: dict[str, Any] = {"tasks": tasks, "count": len(tasks)}
+                    if server_ref._external is not None:
+                        external = server_ref._external.snapshot()
+                        payload["external"] = external
+                        payload["external_count"] = external["count"]
+                    if server_ref._task_manager is None and not payload.get(
+                        "external_count"
+                    ):
+                        self._send_json(
+                            404,
+                            {
+                                "error": "task_manager not configured",
+                                "hint": "external tasks are served here only when registered",
+                            },
+                        )
                     else:
-                        tasks = server_ref._task_manager.list_tasks()
-                        self._send_json(200, {"tasks": tasks, "count": len(tasks)})
+                        self._send_json(200, payload)
 
                 # 🆕 /api/v1/tasks/{id}      → TaskManager 查询单个 task（可选）
                 elif path.startswith("/api/v1/tasks/"):
@@ -404,6 +443,19 @@ class APIServer:
                             )
                         else:
                             self._send_json(200, t)
+
+                # 🆕 /api/v1/external/tasks[/{id}[/commands]] → 外部任务租约
+                elif path == "/api/v1/external/tasks":
+                    server_ref._handle_external_list(self)
+
+                elif path.startswith("/api/v1/external/tasks/"):
+                    rest = path[len("/api/v1/external/tasks/") :]
+                    if rest.endswith("/commands"):
+                        server_ref._handle_external_commands(
+                            self, rest[: -len("/commands")]
+                        )
+                    else:
+                        server_ref._handle_external_detail(self, rest)
 
                 # 根路径：发现入口
                 elif path in ("/api", "/api/v1", "/api/v1/"):
@@ -467,6 +519,37 @@ class APIServer:
                 # 业务扩展路由（自行读取 body）；未命中再走内置路由
                 if server_ref._dispatch_extension(self, path):
                     return
+
+                # 🆕 外部任务租约：注册 / 心跳 / 控制指令（body 均可选，自行读取）
+                if path == "/api/v1/external/tasks":
+                    ok, payload = self._read_json()
+                    if not ok:
+                        self._send_json(400, payload)
+                        return
+                    server_ref._handle_external_register(self, payload)
+                    return
+                if path.startswith("/api/v1/external/tasks/"):
+                    rest = path[len("/api/v1/external/tasks/") :]
+                    if rest.endswith("/heartbeat"):
+                        ok, payload = self._read_json_optional()
+                        if not ok:
+                            self._send_json(400, payload)
+                            return
+                        server_ref._handle_external_heartbeat(
+                            self, rest[: -len("/heartbeat")], payload
+                        )
+                        return
+                    for suffix, command in (
+                        ("/pause", "pause"),
+                        ("/resume", "resume"),
+                        ("/terminate", "stop"),
+                        ("/stop", "stop"),
+                    ):
+                        if rest.endswith(suffix):
+                            server_ref._handle_external_control(
+                                self, rest[: -len(suffix)], command
+                            )
+                            return
 
                 # 🆕 POST /api/v1/services/{name}/pause|resume|terminate 允许空 body
                 #    先处理这些路由（不需要 JSON body）
@@ -711,7 +794,10 @@ class APIServer:
                     self._send_auth_required()
                     return
 
-                if path.startswith("/api/v1/services/"):
+                if path.startswith("/api/v1/external/tasks/"):
+                    task_id = path[len("/api/v1/external/tasks/") :]
+                    server_ref._handle_external_delete(self, task_id)
+                elif path.startswith("/api/v1/services/"):
                     name = path[len("/api/v1/services/") :]
                     server_ref._handle_delete_service(self, name)
                 elif server_ref._dispatch_extension(self, path):
@@ -971,6 +1057,129 @@ class APIServer:
         if self._extension_routes is None:
             return False
         return bool(self._extension_routes.dispatch(handler.command, path, handler))
+
+    # ================================================================== 外部任务租约
+    # 外部进程（非本引擎托管）通过心跳租约登记自己；引擎只排队控制指令，
+    # 由外部进程拉取执行。判活逻辑在 core/external.py，HTTP 层只做参数校验。
+    def _handle_external_list(self, handler) -> None:
+        handler._send_json(200, self._external.snapshot())
+
+    def _handle_external_detail(self, handler, task_id: str) -> None:
+        record = self._external.get(task_id)
+        if record is None:
+            handler._send_json(
+                404, {"error": "external task not found", "task_id": task_id}
+            )
+            return
+        handler._send_json(200, record)
+
+    def _handle_external_commands(self, handler, task_id: str) -> None:
+        try:
+            commands = self._external.pop_commands(task_id)
+        except ExternalTaskNotFound:
+            handler._send_json(
+                404,
+                {
+                    "error": "external task not found",
+                    "task_id": task_id,
+                    "hint": "re-register with POST /api/v1/external/tasks",
+                },
+            )
+            return
+        handler._send_json(200, {"task_id": task_id, "commands": commands})
+
+    def _handle_external_register(self, handler, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            handler._send_json(400, {"error": "payload must be a JSON object"})
+            return
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip():
+            handler._send_json(400, {"error": "name is required"})
+            return
+        task_id = payload.get("task_id")
+        if task_id is not None and not isinstance(task_id, str):
+            handler._send_json(400, {"error": "task_id must be a string"})
+            return
+        pid = payload.get("pid")
+        if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int)):
+            handler._send_json(400, {"error": "pid must be an integer"})
+            return
+        meta = payload.get("meta") or {}
+        if not isinstance(meta, dict):
+            handler._send_json(400, {"error": "meta must be a JSON object"})
+            return
+        try:
+            record = self._external.register(
+                name,
+                task_id=task_id,
+                pid=pid,
+                endpoint=str(payload.get("endpoint") or ""),
+                meta=meta,
+            )
+        except ExternalTaskExists as exc:
+            handler._send_json(409, {"error": str(exc)})
+            return
+        except ExternalTaskError as exc:
+            handler._send_json(400, {"error": str(exc)})
+            return
+        logger.info(
+            "external task registered: %s (%s)", record["name"], record["task_id"]
+        )
+        handler._send_json(201, record)
+
+    def _handle_external_heartbeat(self, handler, task_id: str, payload: dict) -> None:
+        body = payload if isinstance(payload, dict) else {}
+        status = body.get("status")
+        if status is not None and not isinstance(status, str):
+            handler._send_json(400, {"error": "status must be a string"})
+            return
+        try:
+            record = self._external.heartbeat(
+                task_id,
+                status=status,
+                runs=body.get("runs"),
+                errors=body.get("errors"),
+                last_result=body.get("last_result"),
+            )
+        except ExternalTaskNotFound:
+            handler._send_json(
+                404,
+                {
+                    "error": "external task not found",
+                    "task_id": task_id,
+                    "hint": "re-register with POST /api/v1/external/tasks",
+                },
+            )
+            return
+        except (ExternalTaskError, TypeError, ValueError) as exc:
+            handler._send_json(400, {"error": str(exc)})
+            return
+        handler._send_json(200, record)
+
+    def _handle_external_control(self, handler, task_id: str, command: str) -> None:
+        try:
+            record = self._external.enqueue_command(task_id, command)
+        except ExternalTaskNotFound:
+            handler._send_json(
+                404, {"error": "external task not found", "task_id": task_id}
+            )
+            return
+        except ExternalTaskError as exc:
+            handler._send_json(400, {"error": str(exc)})
+            return
+        logger.info("external task %s queued command %s", task_id, command)
+        handler._send_json(202, record)
+
+    def _handle_external_delete(self, handler, task_id: str) -> None:
+        if not task_id:
+            handler._send_json(400, {"error": "task_id required"})
+            return
+        if not self._external.unregister(task_id):
+            handler._send_json(
+                404, {"error": "external task not found", "task_id": task_id}
+            )
+            return
+        handler._send_json(200, {"task_id": task_id, "status": "unregistered"})
 
     def _handle_workers(self, handler) -> None:
         """GET /api/v1/workers — Worker 池视图。"""

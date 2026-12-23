@@ -1,0 +1,78 @@
+"""进程内运行时单例：配置 + 计数 + 最近执行时间（线程安全）。
+
+任务和扩展都从这里拿配置与计数，**不允许**各自再读一次环境变量，
+否则配置会出现第二个来源。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from {{name}}.config import Settings, from_env
+
+_LOCK = threading.RLock()
+_settings: Settings | None = None
+_counters: dict[str, int] = {}
+_last_run: dict[str, float] = {}
+_started_mono = time.perf_counter()
+
+
+def settings() -> Settings:
+    """首次调用时按环境变量构造，之后复用同一实例。"""
+    global _settings
+    with _LOCK:
+        if _settings is None:
+            _settings = from_env()
+        return _settings
+
+
+def configure(value: Settings) -> None:
+    """由扩展在 start() 阶段写入命令行覆盖后的最终配置。"""
+    global _settings
+    with _LOCK:
+        _settings = value
+
+
+def incr(key: str, amount: int = 1) -> int:
+    """累加计数，返回累加后的值。"""
+    with _LOCK:
+        _counters[key] = _counters.get(key, 0) + amount
+        return _counters[key]
+
+
+def counter(key: str) -> int:
+    with _LOCK:
+        return _counters.get(key, 0)
+
+
+def mark_run(task_name: str) -> None:
+    """记录任务最近一次执行时刻（monotonic，免疫系统校时）。"""
+    with _LOCK:
+        _last_run[task_name] = time.perf_counter()
+
+
+def snapshot(*, now: float | None = None) -> dict[str, Any]:
+    """指标快照：计数、各任务距上次执行的秒数、进程运行时长。"""
+    moment = time.perf_counter() if now is None else now
+    with _LOCK:
+        counters = dict(_counters)
+        ages = {
+            name: round(moment - mark, 3) for name, mark in sorted(_last_run.items())
+        }
+        return {
+            "counters": counters,
+            "task_age_seconds": ages,
+            "uptime_seconds": round(moment - _started_mono, 3),
+        }
+
+
+def reset() -> None:
+    """测试用：清空全部运行时状态。"""
+    global _settings, _started_mono
+    with _LOCK:
+        _settings = None
+        _counters.clear()
+        _last_run.clear()
+        _started_mono = time.perf_counter()

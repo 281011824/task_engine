@@ -1,0 +1,44 @@
+"""周期任务基类：把「调度细节」与「业务 tick()」隔开。
+
+继承它只需实现 ``tick()``：返回值自动写进引擎的 ``last_result``，
+执行周期来自 ``config.Settings.tick_interval``。
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import Any
+
+from task_engine import ThreadService
+
+from {{name}}.services import runtime
+
+
+class IntervalTask(ThreadService, ABC):
+    """每 ``tick_interval`` 秒执行一次。"""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._ticks = 0
+
+    def idle_seconds(self) -> float:
+        """两次执行的间隔；引擎会把下限夹到 0.1s。"""
+        return runtime.settings().tick_interval
+
+    def run_once(self) -> dict[str, Any]:
+        self._ticks += 1
+        payload = self.tick()
+        payload.setdefault("task", self.name)
+        payload.setdefault("tick", self._ticks)
+        runtime.mark_run(self.name)
+        runtime.incr(f"{self.name}.runs")
+        # 引擎不会自动回填 run_once 的返回值，必须显式写 last_result
+        self.last_result = payload
+        return payload
+
+    @abstractmethod
+    def tick(self) -> dict[str, Any]:
+        """一轮业务逻辑；返回值必须可被 JSON 序列化。"""
+
+    def status(self) -> dict[str, Any]:
+        return {"mode": "tick", "ticks": self._ticks}

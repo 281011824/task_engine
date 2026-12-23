@@ -1,0 +1,10 @@
+"""``python -m {{name}}`` 入口：一行转发到 {{entry_module}}.main()。"""
+
+from __future__ import annotations
+
+import sys
+
+from {{name}}.{{entry_module}} import main
+
+if __name__ == "__main__":
+    sys.exit(main())

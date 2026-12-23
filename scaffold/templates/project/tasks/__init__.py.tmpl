@@ -1,0 +1,9 @@
+"""任务层：每个 .py 放一个 ThreadService 子类，引擎启动时自动发现。
+
+⚠️ 本文件**不要** import 任何任务类：引擎用 ``obj.__module__ == mod.__name__``
+判断类归属，在这里 import 会让任务被认成「不属于任何任务模块」而漏发现。
+"""
+
+from __future__ import annotations
+
+# 只放包说明与共享常量；任务类留在各自的模块里。

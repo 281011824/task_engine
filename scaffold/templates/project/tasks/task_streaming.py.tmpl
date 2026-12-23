@@ -1,0 +1,85 @@
+"""{{task}} 任务（流式型）：持续消费事件总线主题 ``{{prefix}}.input``。
+
+结构说明：
+* ``step()`` 每次处理一批事件并返回处理数量，异常直接抛给引擎；
+* 首次 ``step()`` 时才建主题/订阅（扩展启动顺序不确定，延迟建最稳）；
+* ``stop()`` 里关闭订阅并置幂等标志，引擎重试也不会重复释放。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from task_engine import TaskParams
+from task_engine.core.events import EventBus, Subscription, get_event_bus
+
+from {{name}}.services import runtime
+from {{name}}.tasks.base import StreamingTask
+from {{name}}.tasks.bus import INPUT_TOPIC, ensure_topic, require_subscription
+
+
+@dataclass(frozen=True)
+class {{params_class}}(TaskParams):
+    """任务参数契约：只放业务标识。"""
+
+    label: str = "{{task}}"
+
+    def __post_init__(self) -> None:
+        if not self.label.strip():
+            raise ValueError("label must not be blank")
+
+
+class {{class_name}}(StreamingTask):
+    """TODO：一句话说明这个任务做什么。"""
+
+    name = "{{service_name}}"
+    params_schema = {{params_class}}
+    execution = "{{task_execution}}"
+
+    def __init__(self, *, event_bus: EventBus | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        params = self.params
+        if not isinstance(params, {{params_class}}):
+            raise TypeError("params_schema must be {{params_class}}")
+        self._label = params.label
+        self._bus = event_bus or get_event_bus()
+        self._subscription: Subscription | None = None
+        self._handled = 0
+
+    def step(self) -> int:
+        """处理一批事件；没有事件时返回 0（基类会让出 CPU）。"""
+        subscription = self._ensure_subscription()
+        batch = subscription.poll(self.poll_timeout)
+        handled = 0
+        for event in batch.events:
+            # TODO: 把 payload 换成真正的业务处理；需要下发就先 bus.publish(...)
+            _ = (event.payload, self._label)
+            handled += 1
+        if batch.gaps:
+            runtime.incr(f"{self.name}.gaps", batch.gaps)
+        if handled:
+            self._handled += handled
+            runtime.incr(f"{self.name}.events", handled)
+        return handled
+
+    def _ensure_subscription(self) -> Subscription:
+        if self._subscription is not None:
+            return self._subscription
+        ensure_topic(self._bus, INPUT_TOPIC)
+        self._subscription = require_subscription(self._bus, INPUT_TOPIC)
+        self.logger.info("%s 已订阅 %s", self.name, INPUT_TOPIC)
+        return self._subscription
+
+    def stop(self) -> None:
+        super().stop()
+        subscription, self._subscription = self._subscription, None
+        if subscription is not None:
+            subscription.close()
+
+    def status(self) -> dict[str, Any]:
+        return {
+            **super().status(),
+            "handled": self._handled,
+            "topic": INPUT_TOPIC,
+        }

@@ -16,7 +16,14 @@
 from .core.base import ThreadService  # noqa: I001
 from .core.history import RunHistoryStore
 from .core.params import ParamContractError, TaskParams
-from .core.registry import ServiceDescriptor, construct_service, discover_services
+from .core.registry import (
+    ServiceDescriptor,
+    construct_service,
+    discover_packages,
+    discover_services,
+)
+from .core.execution import ExecutionError, resolve_execution
+from .core.external import ExternalTaskRegistry
 from .network.http.health import HealthServer
 from .network.http.api_server import APIServer
 from .core.events import Batch, Event, EventBus, Gap, Subscription, get_event_bus
@@ -36,7 +43,11 @@ __all__ = [
     "RunHistoryStore",
     "ServiceDescriptor",
     "construct_service",
+    "discover_packages",
     "discover_services",
+    "ExecutionError",
+    "resolve_execution",
+    "ExternalTaskRegistry",
     "HealthServer",
     "APIServer",
     "Batch",

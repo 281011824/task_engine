@@ -1,0 +1,65 @@
+"""配置测试：默认值合理、环境变量生效、非法值必须报错（不静默回退）。"""
+
+from __future__ import annotations
+
+import pytest
+
+from {{name}}.config import (
+    DEFAULT_HTTP_PORT,
+    Settings,
+    from_env,
+    with_overrides,
+)
+
+
+def test_defaults_are_consistent() -> None:
+    settings = Settings()
+
+    assert settings.http_port == DEFAULT_HTTP_PORT
+    assert settings.api_port != settings.http_port
+    assert settings.tick_interval > 0
+
+
+def test_env_variables_override_defaults() -> None:
+    settings = from_env(
+        {
+            "{{env_prefix}}HTTP_HOST": "0.0.0.0",
+            "{{env_prefix}}HTTP_PORT": "9100",
+            "{{env_prefix}}API_PORT": "9101",
+            "{{env_prefix}}TICK_INTERVAL": "2.5",
+        }
+    )
+
+    assert settings.http_host == "0.0.0.0"
+    assert settings.http_port == 9100
+    assert settings.api_port == 9101
+    assert settings.tick_interval == 2.5
+
+
+def test_bad_env_value_names_the_variable() -> None:
+    with pytest.raises(ValueError, match="{{env_prefix}}HTTP_PORT"):
+        from_env({"{{env_prefix}}HTTP_PORT": "abc"})
+
+
+def test_port_must_be_in_range() -> None:
+    with pytest.raises(ValueError, match="http_port"):
+        Settings(http_port=0)
+
+
+def test_ports_must_differ() -> None:
+    with pytest.raises(ValueError, match="不能相同"):
+        Settings(http_port=9000, api_port=9000)
+
+
+def test_interval_must_be_reachable_by_engine() -> None:
+    # 引擎调度下限是 0.1s，配得更小只会骗自己
+    with pytest.raises(ValueError, match="tick_interval"):
+        Settings(tick_interval=0.01)
+
+
+def test_with_overrides_only_applies_explicit_values() -> None:
+    base = Settings()
+
+    assert with_overrides(base) == base
+    assert with_overrides(base, tick_interval=5.0).tick_interval == 5.0
+    assert with_overrides(base, http_port=9999).http_port == 9999

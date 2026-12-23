@@ -1,0 +1,19 @@
+"""{{description}}
+
+本骨架由 ``task_engine.cli new-project`` 生成（execution = {{execution}}），标准结构::
+
+    config.py      唯一配置源（Settings）
+{{layout_rows}}
+    tasks/         任务层：ThreadService 子类 + 基类
+    services/      运行时层：配置单例、计数、健康判定
+    tests/         无需引擎即可跑的用例
+    scripts/       运维脚本（smoke 自动验收）
+
+运行：``{{entry_command}}``（工作目录为本项目的上一级）。
+"""
+
+from __future__ import annotations
+
+__version__ = "0.1.0"
+
+__all__ = ["__version__"]

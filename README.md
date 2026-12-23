@@ -3,8 +3,13 @@
 `stock_services` 任务引擎的**独立副本**。核心层零业务依赖：单机 sample 模式不需要 MySQL / Redis / Tushare；多实例协调模式需要 Redis；业务扩展（如 `business/trading`）按需引入自己的依赖（`redis`），核心代码不随之改变。
 复制整个 `task_engine/` 目录到任意 Python 3.10+ 项目即可使用。
 
+> 本轮新增三条能力：任务只需**声明**执行载体（`thread/async/process/auto`），实际载体由引擎解析决定；外部进程任务可通过**租约 + 心跳**纳入同一套监控与控制；`python cli.py new-project` 可按 `inline / external` 两种形态生成子项目骨架。
+
 **📖 架构、教程与交付进度 →** [docs/architecture.html](docs/architecture.html)
 （整体架构 · 单机/多实例实操 · 容错与安全 · API/CLI 速查 · 45 分钟浸泡证据 · 后续路线）
+
+**🧑‍💻 第三方开发者教程 →** [docs/developer-guide.html](docs/developer-guide.html)
+（15 分钟跑通 · 写任务 · 执行载体与外部任务 · Extension/事件总线 · 远程链路 · 多实例 · 生产部署与质量门禁）
 
 **📁 目录职责与新增文件落位 →** [docs/STRUCTURE.md](docs/STRUCTURE.md)
 
@@ -18,7 +23,9 @@ task_engine/
 ├── __init__.py                  ← 顶层 re-export（ThreadService / APIServer / EventBus / Extension 等）
 ├── core/                        ← ① 核心模块（零业务语义、零网络协议）
 │   ├── base.py                  │   ThreadService 基类（守护线程 + Event 唤醒 + 指数退避）
-│   ├── registry.py              │   自动发现 discover_services + 反射注入 construct_service
+│   ├── execution.py             │   执行载体声明与解析（thread / async / process / auto）
+│   ├── external.py              │   外部任务租约表（注册 / 心跳判活 / 指令队列）
+│   ├── registry.py              │   自动发现 discover_services + 反射注入 construct_service + 多包合并
 │   ├── hot_registry.py          │   热发现注册表（文件 sha256 版本化 / 滚动升级）
 │   ├── process_service.py       │   子进程隔离（Pipe + heartbeat + 指数退避自动重启）
 │   ├── events.py                │   通用事件总线（主题 / 重放 / 合并 / Gap）
@@ -55,7 +62,8 @@ task_engine/
 │   ├── redis_consumer.py        │   示例：Redis Stream 消费（收到消息即 dispatch）
 │   ├── nng_consumer.py          │   示例：NNG PULL 消费（跨平台）
 │   ├── nng_control.py           │   示例：NNG 控制面双向通信
-│   └── registry_task.py         │   热发现扫描任务（由引擎统一监控）
+│   ├── registry_task.py         │   热发现扫描任务（由引擎统一监控）
+│   └── video_samples.py         │   外部定义、内部引用：把 video_samples 的 4 个任务拉进默认任务包
 ├── adapters/                    ← ④ 适配器模块（与正式版 stock_services 对接）
 │   └── bridge.py                │   sample ↔ 正式版依赖适配 / 契约桥接
 ├── business/                    ← ⑤ 特殊功能模块（通过 Extension 挂载，核心不感知）
@@ -81,6 +89,12 @@ task_engine/
 │   ├── monitor.py               │   HealthServer /status 轮询面板（2s 刷新）
 │   └── deploy/
 │       └── task-engine.service.example │ systemd 单元模板
+├── scaffold/                    ← 子项目脚手架（new-project，两种执行形态）
+│   ├── spec.py                  │   参数契约 + 校验（字段默认值的唯一真源）
+│   ├── config_file.py           │   project.cfg 读写（模板含全部参数注释）
+│   ├── generator.py             │   模板渲染与文件落位（只补缺失文件）
+│   ├── cli.py                   │   命令行入口（命令行参数 > 配置文件 > 默认值）
+│   └── templates/project/       │   骨架模板（inline：app.py；external：run.py + client.py）
 ├── tests/                       ← ⑦ 测试模块
 │   ├── conftest.py              ← pytest 夹具（fake ThreadService / deps 池）
 │   ├── test_pytest_core.py      ← 核心套件（base/registry/health/api_server/transport）
@@ -91,6 +105,11 @@ task_engine/
 │   ├── test_extensions.py       ← 扩展机制（CLI/路由/鉴权/生命周期）
 │   ├── test_core_purity.py      ← 架构守护（core/network 禁止业务标识与反向依赖）
 │   ├── test_business_trading.py ← 交易业务层（规则/持久化/dry-run/API/SSE）
+│   ├── test_multi_package.py    ← 多任务包统一加载（重名即启动失败）
+│   ├── test_scaffold.py         ← 脚手架（模板默认值 / 参数优先级 / 两步流程 / 生成物）
+│   ├── test_execution.py        ← 执行载体声明与解析（auto 决策 / 非法声明）
+│   ├── test_external.py         ← 外部任务租约（判活 / 指令队列 / HTTP 端点 / 监控聚合）
+│   ├── test_video_reference.py  ← 外部定义、内部引用（只验关系，不启动硬件）
 │   ├── bench_task_engine.py     ← 单进程性能基准（吞吐 / p50 / p95，JSON 输出）
 │   ├── local_task.py            ← 本地 HTTP 客户端演示（4 例）
 │   ├── remote_task.py           ← 远程执行（NNG 控制面）演示
@@ -102,6 +121,7 @@ task_engine/
     ├── STRUCTURE.md             │   目录职责与命名规范（重构后布局的唯一真源）
     ├── README.md                │   完整教程 + 架构剖析
     ├── architecture.html        │   可视化架构全景图
+    ├── developer-guide.html     │   第三方开发者接入教程（含执行载体与外部任务）
     ├── multi-instance-coordination.html │ 多实例协调详解
     ├── deployment_checklist.md  │   部署检查清单
     ├── task-engine-audit*.html  │   审计与年度复盘（2 份）
@@ -111,6 +131,84 @@ task_engine/
         ├── smoke-test-20261201/
         └── smoke-test-report/
 ```
+
+---
+
+## 🧭 模块框图：目录 × 功能 × 关联
+
+> 上面的目录树回答「文件放在哪」，这里回答「模块之间怎么连」。箭头方向就是 import 方向，只能向下。
+
+```mermaid
+flowchart TD
+    subgraph ENTRY["入口 · 组合根"]
+        R["run.py<br/>参数解析 · 依赖池 · 扩展加载 · 协调 · 信号"]
+        C["cli.py<br/>run / stop / status · 单任务控制"]
+        P["__init__.py<br/>顶层 re-export（导入顺序 = 依赖顺序）"]
+    end
+    subgraph MOUNT["挂载层 · 可插拔"]
+        B["business/trading<br/>规则 · 行情 · 执行 · SSE"]
+        A["adapters/bridge<br/>sample ↔ 正式版依赖桥接"]
+        E["examples/<br/>demo · usecases · remote 客户端"]
+    end
+    subgraph PROTO["协议层"]
+        TR["network/transport.py<br/>RunRequest · RunResult · dispatch"]
+        HT["network/http/<br/>api_server · health · sse"]
+    end
+    subgraph CORE["核心层 · 零业务 / 零协议"]
+        BA["core/base · registry · hot_registry"]
+        JQ["core/job_queue · worker · worker_pool"]
+        EX["core/events · extensions · task_manager"]
+        CO["core/coordination/<br/>desired · store · leader · agent"]
+    end
+    T["tasks/<br/>ThreadService 子类（扁平，可被自动发现）"]
+    S["scripts/<br/>monitor · db_maintenance · deploy"]
+    TS["tests/<br/>单测 · 集成 · SLO 门禁"]
+    D["docs/<br/>教程 · 架构 · SPEC 归档"]
+
+    R -->|加载扩展| B
+    R -->|注册路由 / 事件总线| EX
+    R -->|启动健康与控制服务| HT
+    R -->|发现任务类| BA
+    R -->|启用协调| CO
+    C -->|HTTP 调用| HT
+    P -->|re-export 公共对象| BA
+    P -->|re-export 服务端类| HT
+    B -->|提交执行| TR
+    B -->|继承基类| BA
+    A -->|注入依赖| BA
+    E -->|本地调用| HT
+    E -->|远程提交| TR
+    HT -->|统一执行入口| TR
+    TR -->|实例化并运行| BA
+    CO -->|构造 / 收敛本地任务| BA
+    T -->|继承| BA
+    T -->|消费消息| TR
+    S -->|轮询 /status| HT
+    TS -.->|架构守护| BA
+    TS -.->|端点回归| HT
+```
+
+实线 = 直接 import / 调用；虚线 = 只做校验与验证，不参与运行时链路。
+
+| 目录 / 文件 | 功能 | 关联（→ 依赖谁；← 被谁依赖） |
+|---|---|---|
+| `run.py` / `cli.py` / `__init__.py` | 组合根：解析参数、准备依赖池、加载扩展、启停服务；CLI 提供零 curl 的控制面 | → 九类模块全部；← 无（进程入口） |
+| `core/` | 核心模块：生命周期、发现注入、事件总线、扩展契约、持久队列、Worker 池、一次性任务状态机、多实例协调 | → 仅标准库与自身（Redis 客户端按需懒加载）；← network / tasks / business / adapters / examples |
+| `network/` | 网络接口模块：`transport.dispatch()` 收敛三种入口，`http/` 提供 REST 管理、健康探针与 SSE | → core；← run / tasks / business / examples / scripts |
+| `tasks/` | 任务实例模块：所有 `ThreadService` 子类（示例、消费端、热发现扫描），目录扁平以配合发现根 | → core / network；← 引擎发现后调度 |
+| `business/` | 特殊功能模块：业务定制逻辑（`trading`：规则、行情订阅、执行、SSE），经 `Extension` 挂载 | → core / network；← 仅 run.py 通过 `--extension` 加载 |
+| `adapters/` | 适配器模块：与正式版 `stock_services` 的依赖适配与契约桥接 | → core；← 迁移期业务代码 |
+| `examples/` | 可运行示例：`demo.py`（V0~V12 全功能）、`usecases.py`、`remote/` 远程客户端 | → network / core；← 人与 CI 手动执行 |
+| `scripts/` | 脚本模块：状态面板、SQLite 维护、NNG 联调、systemd 部署模板 | → network / core；← 人、定时器、运维流程 |
+| `tests/` | 测试模块：单测、集成、性能基准、`audit/` SLO 门禁与架构守护 | → 全模块；← `make test` / CI |
+| `docs/` | 文档模块：教程、架构图、部署清单、SPEC 与报告归档（`specs/`） | → 无代码依赖；← 所有开发者 |
+
+四条依赖硬规则（由 [tests/test_core_purity.py](tests/test_core_purity.py) 守护）：
+
+1. `core/` 不 import `network/`、`business/`、`adapters/`，也不含任何业务字段。
+2. `network/` 不 import `business/`；业务通过 `Extension` 注册路由，而不是被核心引用。
+3. `tasks/` 只依赖 `core/` 与 `network/`。
+4. 依赖只能自上而下：入口 → 挂载 / 协议 → 核心。
 
 ---
 
@@ -168,6 +266,139 @@ make test           # 含 tests/test_pytest_core.py 与 tests/test_coordination.
 | `python cli.py status` | `GET /health` + `GET /ready` + `GET /status` | 引擎就绪检查 + 服务状态总览（最全面的健康检查） |
 | `python cli.py types` | `GET /api/v1/task-types` | 列出引擎能发现的所有任务类（Python 类路径） |
 | `python cli.py discover` | `POST /api/v1/discover` | 强制触发热发现扫描（跳过 scan_interval） |
+| `python cli.py new-project --name demo` | —（本地生成文件） | **生成外部任务子项目骨架**（见下节，不需要引擎在跑） |
+
+### 生成外部任务子项目（`new-project`）
+
+一条命令产出「可被引擎直接加载」的项目骨架：`config.py` + `app.py` + `tasks/` + `services/` + `tests/` + `scripts/smoke.py` + `Makefile`。
+
+**方式 A：两步（推荐）——先出配置，改完再生成代码**
+
+```bash
+# 1) 在 task_engine 同级目录创建待配置项目：只有 <项目名>/project.cfg
+python cli.py new-project video_task --init-config
+#    输出：/opt/plugins/video_task/project.cfg（含全部参数与注释）
+
+# 2) 按需编辑 project.cfg（tasks / mode / 端口 / [engine] path ...）
+
+# 3) 原地生成完整代码；已存在的 project.cfg 与已生成文件默认不覆盖
+python cli.py new-project --config /opt/plugins/video_task/project.cfg
+```
+
+**方式 B：一步——全部用命令行参数**
+
+```bash
+python cli.py new-project video_task --tasks detect,report --mode tick
+```
+
+其他常用形式：
+
+```bash
+python cli.py new-project --init-config -              # 模板打印到终端
+python cli.py new-project video_task --dry-run         # 只列将写入的文件
+python cli.py new-project --name demo --with-overwrite # 强制刷新模板文件（会覆盖同名文件）
+```
+
+要点：
+- 默认父目录是 **task_engine 的同级目录**，可用 `--dir` 指定；
+- `--config <项目名>/project.cfg` 会识别「配置文件所在目录名 == 项目名」并原地构建；
+- 生成只补齐缺失文件，配置与手改过的代码不会被悄悄覆盖；
+- 生成后在项目里 `make check` / `make up` / `make smoke` 即可验证；
+- `--execution inline`（默认）生成 `app.py`，任务注册进引擎；`--execution external`
+  生成 `run.py` + `client.py`，任务跑在独立进程但通过心跳被引擎监控（见下节）；
+- 单测在 `tests/test_scaffold.py`（模板默认值一致性、优先级、两步流程、生成物可被 `discover_services` 发现）。
+
+### 任务跑在哪：`execution` 声明与执行载体
+
+任务类只**声明**期望载体，最终用哪种由引擎解析决定（`core/execution.py`，启动日志逐条打印）：
+
+| 声明 | 解析结果 | 说明 |
+|------|----------|------|
+| `execution = "auto"`（默认） | `run_once` 是协程 → `async`，否则 `thread` | 引擎自动决策，不需要写死 |
+| `execution = "thread"` | `thread` | 显式线程载体（协程任务也允许：线程内跑独立事件循环） |
+| `execution = "async"` | `async` | 要求 `run_once` 是 `async def`，否则启动失败（返回码 2） |
+| `execution = "process"` | `process` | 必须显式声明：进程隔离要求构造参数/返回值可 pickle，不能被"猜"出来 |
+
+无论哪种载体，`start / stop / pause / resume / snapshot` 都由引擎统一调用，
+控制与监控权不随载体变化。声明与实现不一致（如声明 `async` 但写的是同步函数）
+**启动期直接失败**，不静默降级成线程执行。
+
+```python
+class DetectTask(ThreadService):
+    name = "detect"
+    execution = "process"   # 显式进程载体；启动日志：执行载体 detect → process(declared=process)
+```
+
+### 外部进程任务：租约 + 心跳 + 指令（引擎仍能监控）
+
+脚手架 `--execution external` 生成的项目不启动引擎：`run.py` 把任务跑在自己的进程里，
+`client.py` 负责与引擎通信。协议（全部走 APIServer，复用 `--auth-token`）：
+
+| 方法 | 路径 | 作用 |
+|------|------|------|
+| `POST` | `/api/v1/external/tasks` | 注册，返回 `task_id`（同 `task_id` 重复注册 → 409） |
+| `POST` | `/api/v1/external/tasks/{id}/heartbeat` | 心跳 + 回传 `runs / errors / last_result` |
+| `GET` | `/api/v1/external/tasks` | 全部外部任务（含 `lost` 判定与心跳年龄） |
+| `GET` | `/api/v1/external/tasks/{id}/commands` | 拉取并清空引擎下发的指令 |
+| `POST` | `/api/v1/external/tasks/{id}/pause\|resume\|terminate` | 排队控制指令 |
+| `DELETE` | `/api/v1/external/tasks/{id}` | 注销租约（正常退出时调用） |
+
+判活与边界：
+
+- 超过 **3 × 心跳周期**（引擎侧默认 5s，即 15s）没有心跳 → 状态变 `lost`；下一次心跳自动恢复；
+- 引擎**只排队指令，不直接杀进程**：`pause/resume/stop` 由外部进程拉取后自己执行；
+- 外部进程崩溃**不会被引擎自动重启**（进程不归引擎托管），引擎只如实报告 `lost`；
+- 同名旧租约处于 `lost` 时，新进程注册会自动清掉旧行，避免面板上留幽灵条目。
+
+监控入口：`GET /status` 的 `external` 区块、`GET /api/v1/tasks` 的 `external` 字段，
+以及 `python cli.py list` 的第二张表（NAME / STATUS / HEARTBEAT / RUNS / ERRORS）。
+
+### 外部定义、内部引用（`tasks/video_samples.py`）
+
+任务可以定义在引擎之外，再被引擎默认任务包引用，作为**内部任务**一起拉起。
+示例是 `video_samples` 子项目：4 个任务定义在 `video_samples/tasks/`，引擎侧只放一层薄引用：
+
+```python
+# task_engine/tasks/video_samples.py
+from video_samples.tasks.camera_task import CameraTask as _ExternalCameraTask
+
+
+class CameraTask(_ExternalCameraTask):
+    """name / params_schema / execution 全部继承，不复制业务逻辑。"""
+```
+
+为什么必须继承一层：`discover_services` 按 `obj.__module__ == 模块名` 判定归属
+（防止 `tasks/__init__.py` 误 import 导致漏发现）。原样 import 的类归属仍在外部包，
+不会被发现；继承后归属落在引用模块，`name` / 载体声明照旧继承。
+
+```bash
+cd /opt/plugins
+python -m task_engine.run          # Discovered N services 里会出现 4 个 video_*
+# 或只跑视频链路并带 /video/ 页面：
+python -m task_engine.run --only video_camera,video_grayscale,video_display,video_reporter \
+                          --extension video_samples.tasks.extension
+```
+
+引用层失败（外部包不在 `sys.path`）时会先打一条 ERROR 再抛出：引擎发现器会跳过该模块，
+但启动日志里能看到「为什么少了这组任务」。测试见 `tests/test_video_reference.py`
+（只验证引用关系与载体声明，不启动硬件）。
+
+### 多个子项目跑在同一个引擎里（统一控制面）
+
+`workspace/` 是统一宿主：一个引擎进程加载多个任务包，`/status`、pause/resume、历史库只有一份。
+
+```bash
+# /opt/plugins/workspace/workspace.cfg
+#   [workspace]
+#   packages = task_engine.tasks, video_task.tasks, video_samples.tasks
+#   extensions = video_task.tasks.extension
+cd workspace && make list && make up
+```
+
+引擎侧支持：`--tasks-package` 可重复或用逗号分隔（`discover_packages` 合并）。
+跨包服务重名时**启动失败**并打印两个来源模块（返回码 2），不做静默覆盖；
+多包模式下热发现自动禁用并告警（热注册表只按单包建模）。
+子项目自带的 `app.py` 仍可单独启动，用于隔离调试。
 
 > 💡 `run` 成功启动后会写 `/tmp/task_engine_<http_port>.pid`（引擎正常退出时自动清理）。`stop` 优先读 PID 文件停止——即使 HealthServer 没启动也能用。PID 文件丢失时回退到 `fuser` / `ss` 查找端口占用。
 
@@ -832,6 +1063,8 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
 
 ### 依赖方向
 
+> 九类目录的完整框图与关联矩阵见上文《🧭 模块框图》；这里只强调「业务 / 核心」两层边界。
+
 ```
 业务层 business/*
       │  只通过 core 暴露的契约挂载（Extension / EventBus / RouteRegistry）
@@ -851,7 +1084,7 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
 |---|---|---|
 | 任务生命周期 | `core/base.py` / `process_service.py` / `worker*.py` | 线程、子进程、Worker 池三种执行形态 |
 | 调度与可靠性 | `core/job_queue.py` | 持久队列、优先级、租约续期、重试、死信、崩溃恢复 |
-| 任务状态机 | `core/task_manager.py` / `transport.py` | 一次性任务状态迁移与统一请求/响应 |
+| 任务状态机 | `core/task_manager.py` / `network/transport.py` | 一次性任务状态迁移与统一请求/响应 |
 | 事件定义与分发 | `core/events.py` | 主题注册、单调序号、有界重放、按 key 合并、显式 Gap |
 | 实时输出 | `network/http/sse.py` | 通用 SSE 帧输出，不含业务字段 |
 | 扩展机制 | `core/extensions.py` | `Extension` 契约、`RouteRegistry`、`load_extensions` |

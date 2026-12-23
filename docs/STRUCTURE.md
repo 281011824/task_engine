@@ -20,16 +20,17 @@ task_engine/
 ├── tasks/            ⑥ 任务实例模块
 ├── adapters/         ⑦ 适配器模块
 ├── business/         ⑧ 特殊功能模块
+├── scaffold/         ⑨ 子项目脚手架（new-project）
 ├── examples/         可运行示例（demo / usecases / remote 客户端）
 └── task_io_logs/     运行期产物（events.jsonl、jobs.db、日志）
 ```
 
 `run.py` 与 `cli.py` 刻意留在仓库根：对外启动命令
 `python cli.py run --http-port 8765 ...` 与 `python run.py` 不能随重构改变。
-`examples/` 不属于八类模块，它是**可运行入口**（教程与端到端自测），
+`examples/` 不属于九类模块，它是**可运行入口**（教程与端到端自测），
 因此不放进 `tests/`，避免被 pytest 误收集。
 
-## 2. 八个模块目录的职责
+## 2. 九个模块目录的职责
 
 ### ① `core/` — 核心模块
 
@@ -38,6 +39,8 @@ task_engine/
 | 内容 | 示例 |
 |------|------|
 | 核心基类 | `base.py`（ThreadService） |
+| 执行载体 | `execution.py`（`execution` 声明解析：thread / async / process / auto） |
+| 外部任务监控 | `external.py`（租约表：注册 / 心跳判活 / pause-resume-stop 指令队列） |
 | 核心配置 / 契约 | `params.py`、`task_levels.py`、`extensions.py` |
 | 任务与进程管理 | `task_manager.py`、`process_service.py`、`worker*.py`、`job_queue.py` |
 | 发现与历史 | `registry.py`、`hot_registry.py`、`history.py` |
@@ -112,6 +115,11 @@ task_engine/
 任务发现根固定为 `task_engine.tasks`，因此该目录保持扁平（不建子包），
 新增任务直接丢 `.py` 即可被 `discover_services()` 发现。
 
+**外部定义、内部引用**：`tasks/video_samples.py` 是引用层示例——业务定义在
+`video_samples` 子项目，本目录只放一层**继承**（不能原样 `import`，否则
+`__module__` 仍在外部包，`discover_services` 不会发现）。引用缺失时模块导入
+失败并留下 ERROR 日志，引擎跳过该组任务继续启动。
+
 **不存放**：基类、注册表、协议实现、业务规则。
 
 ### ⑦ `adapters/` — 适配器模块
@@ -135,6 +143,23 @@ logger 名为 `task_engine.adapters`。
 
 挂载方式：`--extension task_engine.business.trading`。
 业务可以依赖 `core/`、`network/`，但方向不可逆。
+
+### ⑨ `scaffold/` — 子项目脚手架
+
+`cli.py new-project` 的实现：把「参数契约 → project.cfg → 项目骨架」收敛在一处，
+模板只渲染、不执行生成结果。
+
+| 内容 | 示例 |
+|------|------|
+| 参数契约与校验 | `spec.py`（字段默认值、取值范围、跨字段约束） |
+| 配置文件读写 | `config_file.py`（`project.cfg` 模板含全部参数注释） |
+| 模板渲染与落位 | `generator.py`（只补缺失文件，`--with-overwrite` 才强刷） |
+| 命令行入口 | `scaffold/cli.py`（`--init-config` / `--config` / `--execution`） |
+| 骨架模板 | `templates/project/`（inline：`app.py`；external：`run.py` + `client.py`） |
+
+**边界**：脚手架不 import 引擎运行时对象，只依赖 stdlib；模板不是测试
+（`templates/` 已在 ruff 的 `extend-exclude` 中），生成物的正确性由
+`tests/test_scaffold.py` 覆盖（含 `compile()` 与模板默认值一致性）。
 
 ## 3. 依赖方向
 
@@ -165,12 +190,17 @@ logger 名为 `task_engine.adapters`。
 3. 顶层 `__init__.py` 的 import 顺序是依赖顺序（`core.base` 先于
    `network.*`），不要按字母重排；该文件已有 `# noqa: I001` 说明。
 4. 任务（`tasks/`）只依赖 `core/` 与 `network/`，不依赖 `business/`。
+5. `tasks/` 引用引擎之外的任务定义时，只能"继承一层"再暴露（见 `tasks/video_samples.py`），
+   且外部包不可用时必须能明确报错并跳过，不能让引擎启动失败。
 
 ## 4. 落位决策表
 
 | 你要新增的内容 | 放到哪里 | 关键约束 |
 |----------------|----------|----------|
 | 新的任务类型 | `tasks/<name>.py` | 继承 `ThreadService`，类名唯一，目录保持扁平 |
+| 声明任务用哪种执行载体 | 任务类属性 `execution = "auto" / "thread" / "async" / "process"` | 只声明，不自己开线程/进程；非法声明启动失败 |
+| 引用引擎外部的任务定义 | `tasks/<ref>.py` 继承一层后暴露 | 原样 import 不会被发现；外部包缺失要可跳过 |
+| 新的子项目骨架 / 模板 | `scaffold/templates/project/` + `generator.py` 落位 | 参数默认值只改 `spec.py`，模板由测试保证一致 |
 | 新的协议入口（Kafka / gRPC / ZMQ） | `network/` 新增 consumer 适配 + 复用 `transport.dispatch()` | 不要复制执行逻辑 |
 | 新的 HTTP 端点 | 业务用 `Extension` + `RouteRegistry`；通用探针放 `network/http/` | 鉴权在统一入口完成 |
 | 新的核心调度能力 | `core/` | 禁止业务字段；补 `test_core_purity` 覆盖 |
@@ -191,6 +221,8 @@ from task_engine import ThreadService, APIServer, HealthServer, dispatch
 # 需要细粒度时用分层路径
 from task_engine.core.base import ThreadService
 from task_engine.core.events import EventBus
+from task_engine.core.execution import resolve_execution
+from task_engine.core.external import ExternalTaskRegistry
 from task_engine.network.transport import RunRequest, RunResult
 from task_engine.network.http.api_server import APIServer
 from task_engine.network.http.health import HealthServer

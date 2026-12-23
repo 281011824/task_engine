@@ -1,0 +1,96 @@
+"""健康判定：把运行时指标翻译成一行结论。
+
+口径（阈值来自 ``config.Settings``，这里不另写默认值）：
+
+* ``starting`` — 任务还没跑过，且启动时间未超过「3 × tick_interval」
+* ``stalled``  — 有任务超过「3 × tick_interval」没执行，或启动后一直没跑
+* ``ok``       — 其余情况
+
+这一层被三处共用：扩展的 ``/{{prefix}}/status``、``scripts/smoke.py``、引擎的 last_result。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from {{name}} import config
+from {{name}}.services import runtime
+
+STARTING = "starting"
+OK = "ok"
+STALLED = "stalled"
+STALE_FACTOR = 3.0
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    """一次健康检查的结果；``summary`` 放第一位，方便 CLI 单行展示。"""
+
+    status: str
+    summary: str
+    reason: str
+    runs: int
+    task_age_seconds: dict[str, float]
+    uptime_seconds: float
+
+    @property
+    def healthy(self) -> bool:
+        return self.status in (STARTING, OK)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "summary": self.summary,
+            "status": self.status,
+            "reason": self.reason,
+            "runs": self.runs,
+            "task_age_seconds": dict(self.task_age_seconds),
+            "uptime_seconds": self.uptime_seconds,
+        }
+
+
+def _total_runs(counters: dict[str, Any]) -> int:
+    return sum(int(value) for key, value in counters.items() if key.endswith(".runs"))
+
+
+def evaluate(
+    settings: config.Settings,
+    *,
+    snapshot: dict[str, Any] | None = None,
+) -> HealthReport:
+    """按当前指标给出结论（纯读取，不修改任何状态）。"""
+    data = runtime.snapshot() if snapshot is None else snapshot
+    ages = {
+        str(name): float(age)
+        for name, age in (data.get("task_age_seconds") or {}).items()
+    }
+    counters = data.get("counters") or {}
+    runs = _total_runs(counters)
+    uptime = float(data.get("uptime_seconds", 0.0))
+    stale_after = max(settings.tick_interval * STALE_FACTOR, 3.0)
+
+    if not ages:
+        if uptime < stale_after:
+            status, reason = STARTING, "等待首次执行"
+        else:
+            status, reason = STALLED, f"启动 {uptime:.0f}s 仍没有任何任务执行"
+    else:
+        slowest_name, slowest_age = max(ages.items(), key=lambda item: item[1])
+        if slowest_age > stale_after:
+            status = STALLED
+            reason = f"任务 {slowest_name} 已 {slowest_age:.1f}s 未执行"
+        else:
+            status, reason = OK, "任务按周期正常执行"
+
+    summary = f"{status} runs={runs} tasks={len(ages)}"
+    return HealthReport(
+        status=status,
+        summary=summary,
+        reason=reason,
+        runs=runs,
+        task_age_seconds=ages,
+        uptime_seconds=uptime,
+    )
+
+
+__all__ = ["HealthReport", "OK", "STALLED", "STARTING", "evaluate"]

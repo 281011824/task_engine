@@ -1,0 +1,37 @@
+# {{name}} — 静态检查与测试配置（不是分发包，无 [project]）
+#
+# 用法：ruff check . && ruff format --check . && mypy && pytest tests -q
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+extend-exclude = ["*.md", ".runtime"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+# 中文注释与长 URL 无法自动折行，行宽交给 formatter
+ignore = ["E501"]
+# 默认正则会放过所有 _ 前缀名，导致 F811/F841 对私有名失效
+dummy-variable-rgx = "^_$"
+
+[tool.ruff.lint.per-file-ignores]
+# 测试/脚本先注入 sys.path 才能 import 本项目，E402 是刻意为之
+"tests/*.py" = ["E402"]
+"scripts/*.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+# 本项目是顶层包，告诉 isort 它属于 first-party（否则会与 pytest 混在同一组）
+known-first-party = ["{{name}}"]
+
+[tool.mypy]
+python_version = "3.10"
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+ignore_missing_imports = true
+files = ["."]
+exclude = ['^\.runtime/']
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

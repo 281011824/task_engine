@@ -1,0 +1,47 @@
+"""{{task}} 任务（周期型）：每 {{tick_interval}}s 执行一次 ``tick()``。
+
+结构说明：
+* ``{{params_class}}`` 只放业务标识，可调阈值/端口一律放 ``config.Settings``；
+* 引擎按 ``name`` 去重并注入依赖，``name`` 必须全局唯一；
+* 异常直接抛给引擎（会记 error 并按指数退避重试），不要 try/except 后静默继续。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from task_engine import TaskParams
+
+from {{name}}.tasks.base import IntervalTask
+
+
+@dataclass(frozen=True)
+class {{params_class}}(TaskParams):
+    """任务参数契约：构造即校验，坏参数尽早炸。"""
+
+    label: str = "{{task}}"
+
+    def __post_init__(self) -> None:
+        if not self.label.strip():
+            raise ValueError("label must not be blank")
+
+
+class {{class_name}}(IntervalTask):
+    """TODO：一句话说明这个任务做什么。"""
+
+    name = "{{service_name}}"
+    params_schema = {{params_class}}
+    execution = "{{task_execution}}"
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        params = self.params
+        if not isinstance(params, {{params_class}}):
+            raise TypeError("params_schema must be {{params_class}}")
+        self._label = params.label
+
+    def tick(self) -> dict[str, Any]:
+        """一轮业务逻辑。把下面的示例换成真正要做的事。"""
+        # TODO: 在这里实现业务；需要观测就 runtime.incr("<指标名>")
+        return {"label": self._label, "ok": True}

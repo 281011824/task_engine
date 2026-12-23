@@ -1,0 +1,35 @@
+"""{{task}} 任务测试：不启动引擎也能验证「跑一轮 → 写 last_result → 计数」。"""
+
+from __future__ import annotations
+
+import pytest
+
+from {{name}}.services import runtime
+from {{name}}.tasks.{{task_module}} import {{params_class}}, {{class_name}}
+
+
+def test_runs_one_tick() -> None:
+    task = {{class_name}}()
+
+    payload = task.run_once()
+
+    assert payload["task"] == "{{service_name}}"
+    assert payload["tick"] == 1
+    assert task.last_result == payload
+    assert runtime.counter("{{service_name}}.runs") == 1
+
+
+def test_tick_counter_grows() -> None:
+    task = {{class_name}}()
+
+    task.run_once()
+    payload = task.run_once()
+
+    assert payload["tick"] == 2
+    assert task.status()["ticks"] == 2
+
+
+def test_params_reject_blank_label() -> None:
+    # 参数契约在构造期校验：坏参数不该等到运行时才暴露
+    with pytest.raises(ValueError, match="label"):
+        {{params_class}}(label="  ")

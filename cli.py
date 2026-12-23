@@ -157,6 +157,14 @@ class EngineClient:
         code, data = self._get(self.api_base, "/api/v1/task-types")
         return data if isinstance(data, dict) else {"error": str(data)}
 
+    def external_tasks(self) -> list[dict]:
+        """外部任务租约（不在本进程跑，但通过心跳被引擎监控）。失败返回空列表。"""
+        code, data = self._get(self.api_base, "/api/v1/external/tasks")
+        if code != 200 or not isinstance(data, dict):
+            return []
+        tasks = data.get("tasks")
+        return tasks if isinstance(tasks, list) else []
+
     def history(self, service: str, limit: int = 20) -> dict:
         from urllib.parse import quote
 
@@ -326,30 +334,61 @@ def cmd_list(client: EngineClient, name: str | None = None) -> int:
         print(f"❌  {data['error']}")
         return 1
     services = data.get("services", data)
+    external = client.external_tasks()
+    if not isinstance(external, list):
+        external = []
     if name:
-        if name not in services:
-            print(f"❌  服务 '{name}' 未找到（共 {len(services)} 个服务）")
+        services = {name: services[name]} if name in services else {}
+        external = [
+            task for task in external if name in (task.get("name"), task.get("task_id"))
+        ]
+        if not services and not external:
+            print(f"❌  服务 '{name}' 未找到")
             return 1
-        services = {name: services[name]}
-    if not services:
+    if not services and not external:
         print("（引擎运行中，但还没有启动任何服务）")
         return 0
-    headers = ["NAME", "ALIVE", "PAUSED", "RUNS", "ERRORS", "LAST_RESULT"]
+    if services:
+        headers = ["NAME", "ALIVE", "PAUSED", "RUNS", "ERRORS", "LAST_RESULT"]
+        rows = []
+        for sname, info in services.items():
+            alive = info.get("alive", False)
+            rows.append(
+                [
+                    sname,
+                    "🟢 运行" if alive else "🔴 停",
+                    "🟡 暂停" if info.get("paused") else "⬜ —",
+                    str(info.get("runs", 0)),
+                    str(info.get("errors", 0)),
+                    _format_last_result(info.get("last_result")),
+                ]
+            )
+        print_table(headers, rows)
+    if external:
+        _print_external(external)
+    return 0
+
+
+def _print_external(tasks: list[dict]) -> None:
+    """外部任务租约表：心跳年龄是判活依据，lost 说明进程已失联。"""
+    if tasks:
+        print("\n外部任务（独立进程，心跳租约）：")
+    headers = ["NAME", "STATUS", "HEARTBEAT", "RUNS", "ERRORS", "LAST_RESULT"]
     rows = []
-    for sname, info in services.items():
-        alive = info.get("alive", False)
+    for task in tasks:
+        status = task.get("status", "?")
+        age = float(task.get("heartbeat_age_seconds") or 0.0)
         rows.append(
             [
-                sname,
-                "🟢 运行" if alive else "🔴 停",
-                "🟡 暂停" if info.get("paused") else "⬜ —",
-                str(info.get("runs", 0)),
-                str(info.get("errors", 0)),
-                _format_last_result(info.get("last_result")),
+                str(task.get("name", "?")),
+                "🟢 运行" if status == "running" else f"🔴 {status}",
+                f"{age:.1f}s 前",
+                str(task.get("runs", 0)),
+                str(task.get("errors", 0)),
+                _format_last_result(task.get("last_result")),
             ]
         )
     print_table(headers, rows)
-    return 0
 
 
 def _format_last_result(val) -> str:
@@ -801,6 +840,9 @@ _GLOBAL_CMDS = frozenset(
     ["run", "list", "status", "types", "discover", "stop", "pause", "resume"]
 )
 
+# 生成器命令：本地文件操作，不需要引擎在跑；参数由子命令自己的 parser 解析
+_SCAFFOLD_CMDS = frozenset(["new-project", "new_project"])
+
 # 这些全局命令不需要 health_ok（stop 靠 PID/端口，pause/resume 需要但在函数内部自己判断）
 _NO_HEALTH_CHECK = frozenset(["stop"])
 
@@ -817,6 +859,8 @@ def main(argv: list[str] | None = None) -> int:
   python cli.py status              引擎就绪检查 + 服务列表
   python cli.py types               列出所有可用任务类
   python cli.py discover            强制热扫描
+  python cli.py new-project --name demo
+                                    生成外部任务子项目（--init-config 可导出配置模板）
 
   python cli.py <任务名> <操作>      单任务控制（自然语言语法）
     操作:  start / stop / pause / resume / terminate / once / restart / watch / status / history
@@ -869,6 +913,16 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args, unknown = parser.parse_known_args(argv)
+
+    # --- new-project：生成外部任务子项目（起引擎前也能用） ---
+    if args.arg1 in _SCAFFOLD_CMDS:
+        from task_engine.scaffold.cli import main as scaffold_main
+
+        extra = list(unknown)
+        if args.arg2:
+            # 支持 `new-project demo` 的简写
+            extra = ["--name", args.arg2, *extra]
+        return scaffold_main(extra)
 
     # --- run 特殊处理：把 run 后面的所有参数透传给 run.py ---
     if args.arg1 == "run":

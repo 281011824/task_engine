@@ -1,0 +1,43 @@
+"""事件总线助手：主题幂等注册 + 订阅失败即报错。
+
+引擎的 ``register_topic`` 对重复注册抛 ``ValueError``，而任务与扩展的启动顺序不固定，
+所以这里提供幂等版本，让「谁先注册」不再影响正确性。
+"""
+
+from __future__ import annotations
+
+import logging
+
+from task_engine.core.events import EventBus, Subscription, Topic
+
+log = logging.getLogger(__name__)
+
+INPUT_TOPIC = "{{prefix}}.input"
+TOPIC_HISTORY = 16
+TOPIC_MAX_SUBSCRIBERS = 8
+
+
+def ensure_topic(bus: EventBus, name: str, *, history: int = TOPIC_HISTORY) -> Topic:
+    """确保主题存在；已存在时复用（容量不同只告警）。"""
+    if not name:
+        raise ValueError("topic name must not be blank")
+    try:
+        return bus.register_topic(
+            name, history=history, max_subscribers=TOPIC_MAX_SUBSCRIBERS
+        )
+    except ValueError:
+        existing = bus.topic(name)
+        if existing.history != history:
+            log.warning("主题 %s 已注册但 history 不同，沿用已注册值", name)
+        return existing
+
+
+def require_subscription(bus: EventBus, name: str) -> Subscription:
+    """订阅主题；达到上限直接抛错，绝不静默降级成「收不到事件」。"""
+    subscription = bus.subscribe(name)
+    if subscription is None:
+        raise RuntimeError(
+            f"订阅主题 {name} 失败：已达到 max_subscribers 上限，"
+            "请调大 bus.TOPIC_MAX_SUBSCRIBERS 或减少订阅方"
+        )
+    return subscription

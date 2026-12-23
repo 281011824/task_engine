@@ -1,0 +1,24 @@
+"""pytest 夹具：注入搜索路径（本项目 + 引擎），每个用例前后重置运行时。"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENGINE_PARENT = (PROJECT_ROOT / "{{engine_path}}").resolve().parent
+for _path in (str(ENGINE_PARENT), str(PROJECT_ROOT.parent)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from {{name}}.services import runtime  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def clean_runtime() -> Iterator[None]:
+    runtime.reset()
+    yield
+    runtime.reset()

@@ -18,9 +18,10 @@ task_engine 目前有三份文档，**各有定位，互不替代**：
 | `README.md` | `task_engine/` | 快速上手 + 基础参考 | 初次接触、想 5 分钟跑起来的人 |
 | **`docs/README.md`（本文档）** | `task_engine/docs/` | 完整教程 + 架构剖析 | 需要深入理解架构、写新任务、调试问题的人 |
 | `docs/architecture.html` | `task_engine/docs/` | 可视化架构全景图 | 想快速建立全局认知（架构图、时序图、状态图）的人 |
+| `docs/developer-guide.html` | `task_engine/docs/` | 第三方接入教程（含执行载体 / 外部任务 / 脚手架） | 不在本仓库日常开发、但要接入引擎的团队 |
 | `docs/STRUCTURE.md` | `task_engine/docs/` | 目录职责、依赖方向与落位规范 | 要新增文件、判断代码归属的人 |
 
-**读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 新增文件前查 `docs/STRUCTURE.md` → 需要快速查 API 时翻 `README.md`。
+**读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 新增文件前查 `docs/STRUCTURE.md` → 需要快速查 API 时翻 `README.md`；接入方直接读 `docs/developer-guide.html`。
 
 ---
 

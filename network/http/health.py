@@ -15,6 +15,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from task_engine.core.base import ThreadService
+from task_engine.core.external import ExternalTaskRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,12 @@ class HealthServer:
         nng_ctrl: ThreadService | None = None,
         redis_client: object | None = None,
         auth_token: str = "",
+        external_registry: ExternalTaskRegistry | None = None,
     ) -> None:
         self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
+        self._external = (
+            external_registry  # 🆕 外部任务租约（None = 未启用，/status 不输出该区块）
+        )
         self._host = host
         self._port = port
         self._deps = deps_probe or {}
@@ -117,7 +122,11 @@ class HealthServer:
                     )
                 elif path == "/status":
                     st = server_ref.status()
-                    self._send_json(200, {"services": st, "count": len(st)})
+                    payload = {"services": st, "count": len(st)}
+                    external = server_ref.external_snapshot()
+                    if external is not None:
+                        payload["external"] = external
+                    self._send_json(200, payload)
                 elif path == "/ready":
                     ready, checks = server_ref._ready_checks()
                     self._send_json(
@@ -260,6 +269,12 @@ class HealthServer:
 
     def deps(self) -> dict[str, bool]:
         return dict(self._deps)
+
+    def external_snapshot(self) -> dict | None:
+        """外部任务租约视图；未注入注册表时返回 None（不输出空区块）。"""
+        if self._external is None:
+            return None
+        return self._external.snapshot()
 
     def start(self) -> None:
         if self._httpd is None:

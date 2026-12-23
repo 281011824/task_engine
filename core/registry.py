@@ -15,6 +15,7 @@ import importlib
 import inspect
 import logging
 import pkgutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,36 @@ def discover_services(
 
     results.sort(key=lambda d: d.name)
     return results
+
+
+def discover_packages(
+    tasks_packages: Sequence[str],
+) -> tuple[list[ServiceDescriptor], list[str]]:
+    """按顺序扫描多个任务包，返回 ``(合并后的描述符, 冲突说明)``。
+
+    同名服务**不合并、不覆盖**：冲突会以「服务名 → 两个来源模块」的形式返回，
+    由调用方决定拒绝启动（引擎默认行为，失败要响）还是改名。
+
+    设计意图：让「引擎内置任务 + 多个外部子项目」在同一进程里统一调控，
+    同时把跨包重名这种会静默覆盖的问题挡在启动阶段。
+    """
+    merged: list[ServiceDescriptor] = []
+    origins: dict[str, str] = {}
+    conflicts: list[str] = []
+    for package in tasks_packages:
+        for descriptor in discover_services(package):
+            previous = origins.get(descriptor.name)
+            if previous is not None:
+                if previous != descriptor.module_path:
+                    conflicts.append(
+                        f"服务名 {descriptor.name!r} 冲突："
+                        f"{previous} 与 {descriptor.module_path}"
+                    )
+                continue
+            origins[descriptor.name] = descriptor.module_path
+            merged.append(descriptor)
+    merged.sort(key=lambda d: d.name)
+    return merged, conflicts
 
 
 def build_service_kwargs(

@@ -5,7 +5,7 @@
 line-length = 88
 target-version = "py310"
 # 文档里的示例代码保留原有排版，不参与自动格式化。
-extend-exclude = ["*.md"]
+extend-exclude = ["*.md", "scaffold/templates"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "C4", "UP"]

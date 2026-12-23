@@ -1,0 +1,30 @@
+"""{{task}} 任务测试：流式语义下验证元信息、空转出 0、订阅可用。"""
+
+from __future__ import annotations
+
+import pytest
+
+from {{name}}.tasks.{{task_module}} import {{params_class}}, {{class_name}}
+
+
+def test_metadata_and_status() -> None:
+    task = {{class_name}}()
+
+    assert task.name == "{{service_name}}"
+    status = task.status()
+    assert status["mode"] == "streaming"
+    assert status["topic"] == "{{prefix}}.input"
+
+
+def test_step_without_events_returns_zero() -> None:
+    task = {{class_name}}()
+    try:
+        # 没有发布者时，一次轮询应当返回 0（基类随后让出 CPU）
+        assert task.step() == 0
+    finally:
+        task.stop()
+
+
+def test_params_reject_blank_label() -> None:
+    with pytest.raises(ValueError, match="label"):
+        {{params_class}}(label="  ")

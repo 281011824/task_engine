@@ -1,0 +1,61 @@
+# {{name}} — 常用命令（在项目目录执行，make 即可看全部）
+#
+#   make up      {{up_help}}
+#   make status  引擎视角看任务：runs / errors / last_result
+#   make smoke   自动验收
+
+PY ?= {{python}}
+PKG := {{name}}
+ENGINE := {{engine_path}}
+PARENT := $(abspath $(CURDIR)/..)
+HTTP_PORT ?= {{http_port}}
+API_PORT ?= {{api_port}}
+HEALTH ?= {{http_host}}:$(HTTP_PORT)
+API ?= {{http_host}}:$(API_PORT)
+PID_FILE := {{pid_file}}
+
+.DEFAULT_GOAL := help
+.PHONY: help up down status smoke test lint fmt type check clean
+
+help:
+	@echo "{{name}} — 命令一览"
+	@echo ""
+	@echo "  make up       {{up_help}}"
+	@echo "  make down     按 $(PID_FILE) 发送 SIGINT"
+	@echo "  make status   引擎视角的任务列表（含外部任务租约）"
+	@echo "  make smoke    自动验收（推荐先跑这个）"
+	@echo "  make test / lint / fmt / type / check"
+	@echo "  make clean    清理运行产物与缓存"
+
+up:
+	{{up_command}}
+
+down:
+	@if [ -f $(PID_FILE) ]; then \
+		kill -INT $$(cat $(PID_FILE)) && echo "已发送 SIGINT（优雅停机中）"; \
+	else \
+		echo "未找到 $(PID_FILE)"; \
+	fi
+
+status:
+	{{status_command}}
+
+{{smoke_target}}
+
+test:
+	{{test_recipe}}
+
+lint:
+	$(PY) -m ruff check . && $(PY) -m ruff format --check .
+
+fmt:
+	$(PY) -m ruff format . && $(PY) -m ruff check . --fix
+
+type:
+	$(PY) -m mypy
+
+check: lint type test
+
+clean:
+	rm -rf .runtime .pytest_cache .mypy_cache .ruff_cache
+	find . -name "__pycache__" -type d -prune -exec rm -rf {} +

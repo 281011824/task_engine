@@ -26,12 +26,20 @@ _PKG_ROOT = Path(__file__).resolve().parent.parent  # /opt/stock_pro
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
-from task_engine import HealthServer, construct_service, discover_services  # noqa: E402
+from task_engine import HealthServer, construct_service, discover_packages  # noqa: E402
 from task_engine.core.coordination import (  # noqa: E402
     InstanceAgent,
     LeaderReconciler,
     make_store,
 )
+from task_engine.core.execution import (  # noqa: E402
+    PROCESS,
+    ExecutionError,
+    resolve_execution,
+    wants_process,
+)
+from task_engine.core.execution import describe as describe_execution  # noqa: E402
+from task_engine.core.external import ExternalTaskRegistry  # noqa: E402
 from task_engine.core.hot_registry import HotTaskRegistry  # noqa: E402
 from task_engine.core.process_service import ProcessService  # noqa: E402
 from task_engine.core.registry import ServiceDescriptor, build_service_kwargs  # noqa: E402
@@ -98,9 +106,26 @@ def _install_excepthooks() -> None:
 
 
 # ------------------------------------------------------------------ 主逻辑
+def normalize_packages(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """把 ``--tasks-package`` 的任意写法归一成去重、保序的包名列表。
+
+    支持三种写法：单值（兼容旧调用）、重复传参、逗号分隔。
+    """
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    packages: list[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            name = part.strip()
+            if name and name not in packages:
+                packages.append(name)
+    return packages
+
+
 def run_engine(
     *,
-    tasks_package: str = "tasks",
+    tasks_package: str | list[str] = "tasks",
     http_host: str = "127.0.0.1",
     http_port: int = 8765,
     only: str | None = None,
@@ -310,10 +335,19 @@ def run_engine(
             replace_handlers=False,
         )
 
-    # ① 自动发现
-    descriptors = discover_services(tasks_package)
+    # ① 自动发现（支持多个任务包：内置任务 + 外部子项目同进程统一调控）
+    packages = normalize_packages(tasks_package)
+    if not packages:
+        log.error("--tasks-package 不能为空")
+        return 1
+    descriptors, conflicts = discover_packages(packages)
+    if conflicts:
+        for item in conflicts:
+            log.error("%s", item)
+        log.error("启动中止：存在跨包服务重名，请给任务改名（%s）", ", ".join(packages))
+        return 2
     if not descriptors and not coordination_mode:
-        log.error("No services found under %s/.", tasks_package)
+        log.error("No services found under %s/.", ", ".join(packages))
         return 1
 
     log.info(
@@ -327,6 +361,23 @@ def run_engine(
         selected = [d for d in descriptors if d.name in want]
         log.info("Filtered to: %s", [d.name for d in selected])
 
+    # ②.1 执行载体：任务只声明期望，最终由引擎解析并决定实际载体。
+    #      auto 只在线程/异步之间决策；声明 process 必须显式，声明非法则拒绝启动。
+    carriers: dict[str, str] = {}
+    if worker_process:
+        log.info(
+            "worker 模式：全部任务在 Worker 子进程内以线程运行，"
+            "逐任务的 execution 声明不在此模式生效"
+        )
+    elif not coordination_mode:
+        try:
+            for d in selected:
+                carriers[d.name] = resolve_execution(d.cls)
+                log.info("执行载体 %s → %s", d.name, describe_execution(d.cls))
+        except ExecutionError as exc:
+            log.error("执行载体声明有误，拒绝启动：%s", exc)
+            return 2
+
     # ③ 准备依赖（实际项目里换成 DB / Redis / Config 等）
     # 支持两种调用方式：`python run.py` (cwd=task_engine/) 或 `python -m task_engine.run`
     deps = {}
@@ -338,7 +389,11 @@ def run_engine(
 
     # ④ 构造实例（自动注入；支持子进程隔离）
     def _make_service(d):
-        if isolation_all or getattr(d.cls, "process_isolated", False):
+        if (
+            carriers.get(d.name) == PROCESS
+            or isolation_all
+            or getattr(d.cls, "process_isolated", False)
+        ):
             return ProcessService.from_descriptor(d, extra_deps=deps)
         return construct_service(d, extra_deps=deps)
 
@@ -457,11 +512,18 @@ def run_engine(
 
     # ⑤ 热发现注册表（可选）：运行期扫描任务目录，新文件自动进入任务池
     registry = None
+    if enable_hot_registry and len(packages) > 1:
+        # 热注册表按「单包 + 版本化别名」建模，多包共用会互相污染，明确关掉而不是假装支持
+        log.warning(
+            "多任务包模式下热发现不可用，已自动禁用（packages=%s）；需要热更请单包启动",
+            packages,
+        )
+        enable_hot_registry = False
     if enable_hot_registry:
-        pkg = importlib.import_module(tasks_package)
+        pkg = importlib.import_module(packages[0])
         pkg_root = Path(pkg.__file__).resolve().parent  # type: ignore[arg-type]
         roots = [pkg_root] + [Path(p).resolve() for p in (watch_dirs or [])]
-        registry = HotTaskRegistry(roots, package=tasks_package)
+        registry = HotTaskRegistry(roots, package=packages[0])
         initial = registry.refresh()
         log.info(
             "Hot registry ready: roots=%s active=%d (generation=%d)",
@@ -488,7 +550,7 @@ def run_engine(
                             file=rec.file,
                             class_name=rec.class_name,
                         )
-                    elif isolation_all or getattr(rec.cls, "process_isolated", False):
+                    elif isolation_all or wants_process(rec.cls):
                         svc = ProcessService.from_record(
                             rec,
                             kwargs=build_service_kwargs(rec.cls, extra_deps=deps),
@@ -571,7 +633,11 @@ def run_engine(
             services.append(coord_agent)
 
     # ⑥ 启动 HealthServer（监控端点）
-    health = HealthServer(services, host=http_host, port=http_port)
+    #    外部任务租约表与 APIServer 共用：/status 只读聚合，/api/v1/external/* 管理
+    external_registry = ExternalTaskRegistry()
+    health = HealthServer(
+        services, host=http_host, port=http_port, external_registry=external_registry
+    )
     health.start()
 
     # ⑦ 可选控制 API（动态注册 / 任务类型 / 服务管理 / 一次性执行）
@@ -600,6 +666,7 @@ def run_engine(
             "job_lease_seconds": job_lease_seconds,
             "job_max_attempts": job_max_attempts,
             "extension_routes": extension_routes,
+            "external_registry": external_registry,
         }
         if coordination_mode:
             api_kwargs.update(
@@ -738,7 +805,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     parser = argparse.ArgumentParser(description="Task Engine")
-    parser.add_argument("--tasks-package", default="task_engine.tasks")
+    parser.add_argument(
+        "--tasks-package",
+        action="append",
+        default=None,
+        help="扫描的任务包；可重复或用逗号分隔（默认 task_engine.tasks）",
+    )
     parser.add_argument("--http-host", default="127.0.0.1")
     parser.add_argument("--http-port", type=int, default=8765)
     parser.add_argument("--only", help="逗号分隔，只启动指定服务")
@@ -943,17 +1015,23 @@ def main(argv: list[str] | None = None) -> int:
             Path(history_db).expanduser().resolve()
         )
 
+    packages = normalize_packages(args.tasks_package) or ["task_engine.tasks"]
+
     if args.list_services:
-        for d in discover_services(args.tasks_package):
+        descriptors, conflicts = discover_packages(packages)
+        for d in descriptors:
             print(
                 json.dumps(
                     {"name": d.name, "module": d.module_path}, ensure_ascii=False
                 )
             )
+        for item in conflicts:
+            print(json.dumps({"error": item}, ensure_ascii=False))
+        return 2 if conflicts else 0
         return 0
 
     return run_engine(
-        tasks_package=args.tasks_package,
+        tasks_package=packages,
         http_host=args.http_host,
         http_port=args.http_port,
         only=args.only,

@@ -1,0 +1,130 @@
+"""组合根：把 task_engine 与本项目接起来。
+
+只做四件事——解析参数、预检环境、调引擎 ``run.main()``、维护 PID 文件；
+业务逻辑一律不写在这里。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+# 引擎目录可在 config/project.cfg 的 [engine] path 里改（默认同级 ../task_engine）
+ENGINE_ROOT = (PROJECT_ROOT / "{{engine_path}}").resolve()
+
+# 先注入 sys.path，再 import 本项目与引擎（顺序不能反）
+for _path in (str(ENGINE_ROOT.parent), str(PROJECT_ROOT.parent)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from {{name}}.config import Settings, from_env  # noqa: E402
+
+TASKS_PACKAGE = "{{name}}.tasks"
+EXTENSION = "{{name}}.tasks.extension"
+WITH_EXTENSION = {{with_extension}}
+
+
+def _arg_value(args: list[str], flag: str, default: str) -> str:
+    """从待透传参数里取 ``--flag value`` / ``--flag=value``，取不到就用默认值。"""
+    for index, item in enumerate(args):
+        if item == flag and index + 1 < len(args):
+            return args[index + 1]
+        if item.startswith(flag + "="):
+            return item.split("=", 1)[1]
+    return default
+
+
+def _resolve_runtime_dir(settings: Settings) -> Path:
+    path = Path(settings.runtime_dir).expanduser()
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def _engine_args(
+    runtime_dir: Path,
+    settings: Settings,
+    *,
+    http_port: str,
+    api_port: str,
+) -> list[str]:
+    """固定参数在前；用户参数随后追加，argparse 取最后一次出现的值。"""
+    args = [
+        "--tasks-package",
+        TASKS_PACKAGE,
+        "--no-hot-registry",
+        "--history-db",
+        str(runtime_dir / "run_history.db"),
+        "--job-db",
+        str(runtime_dir / "jobs.db"),
+        "--http-host",
+        settings.http_host,
+        "--http-port",
+        http_port,
+        "--api-port",
+        api_port,
+    ]
+    if WITH_EXTENSION:
+        args.extend(["--extension", EXTENSION])
+    return args
+
+
+def _preflight() -> None:
+    if not (PROJECT_ROOT / "tasks" / "base.py").exists():
+        print(
+            "❌ 缺少 tasks/base.py：目录被裁剪过？请用 new-project 重新生成骨架",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+
+def _banner(settings: Settings, *, http_port: str, api_port: str) -> str:
+    return "\n".join(
+        [
+            "=" * 74,
+            "{{name}} — {{description}}",
+            f"  任务包/扩展 : {TASKS_PACKAGE} / {EXTENSION if WITH_EXTENSION else '（未启用）'}",
+            f"  引擎健康    : http://{settings.http_host}:{http_port}/status",
+            f"  业务路由    : http://{settings.http_host}:{api_port}/{{prefix}}/status",
+            f"  执行周期    : {settings.tick_interval:g}s（{{mode}} 模式）",
+            "  另开终端    : make status / make smoke",
+            "  Ctrl+C 优雅停机",
+            "=" * 74,
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    settings = from_env()
+
+    runtime_dir = _resolve_runtime_dir(settings)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    _preflight()
+
+    pid_file = runtime_dir / "engine.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    http_port = _arg_value(args, "--http-port", str(settings.http_port))
+    api_port = _arg_value(args, "--api-port", str(settings.api_port))
+    print(_banner(settings, http_port=http_port, api_port=api_port), flush=True)
+
+    from task_engine.run import main as engine_main
+
+    engine_args = _engine_args(
+        runtime_dir, settings, http_port=http_port, api_port=api_port
+    )
+    try:
+        # int(...) 既固定返回类型（引擎可能被视为无类型），也便于 main() 作为退出码
+        return int(engine_main(engine_args + args))
+    finally:
+        # 只删自己写的 PID，避免误删别的实例
+        try:
+            if pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":  # pragma: no cover - 便于直接调试
+    raise SystemExit(main())

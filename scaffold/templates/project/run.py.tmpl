@@ -1,0 +1,223 @@
+"""外部执行入口：本进程只跑任务，不启动引擎。
+
+状态通过「租约 + 心跳」回报给引擎（协议实现见 ``client.py``）：
+
+* 启动时注册，拿到 ``task_id``；
+* 每轮结束发心跳（runs / errors / last_result）；
+* 每轮拉取引擎下发的 pause / resume / stop 指令并执行。
+
+进程崩溃时引擎**无法自动重启**（进程不归引擎托管），只会把租约标成 ``lost``。
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+ENGINE_ROOT = (PROJECT_ROOT / "{{engine_path}}").resolve()
+
+# 先注入 sys.path，再 import 本项目与引擎（顺序不能反）
+for _path in (str(ENGINE_ROOT.parent), str(PROJECT_ROOT.parent)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from {{name}}.client import EngineClient, EngineError  # noqa: E402
+from {{name}}.config import Settings, from_env  # noqa: E402
+from {{name}}.services import runtime  # noqa: E402
+{{task_imports}}
+
+log = logging.getLogger("{{name}}.run")
+
+TASK_CLASSES = {{task_classes_literal}}
+PID_FILE_NAME = "external.pid"
+
+
+class _Control:
+    """主循环与信号处理共享的控制状态。"""
+
+    def __init__(self) -> None:
+        self.paused = False
+        self.stop = threading.Event()
+        # 外部形态不经过引擎的调度循环，run_count/error_count 不会自动累加，
+        # 这里按任务名自增，心跳时原样上报。
+        self.runs: dict[str, int] = {}
+        self.errors: dict[str, int] = {}
+
+
+def _build_tasks() -> list[Any]:
+    return [cls() for cls in TASK_CLASSES]
+
+
+def _runtime_dir(settings: Settings) -> Path:
+    path = Path(settings.runtime_dir).expanduser()
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def _remove_pid(path: Path) -> None:
+    try:
+        if path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _register(settings: Settings, tasks: list[Any]) -> dict[str, EngineClient]:
+    """逐个任务注册；任一失败就回滚已注册的租约，避免留下幽灵条目。"""
+    clients: dict[str, EngineClient] = {}
+    try:
+        for task in tasks:
+            client = EngineClient(settings.engine_url, token=settings.engine_token)
+            client.register(
+                task.name,
+                pid=os.getpid(),
+                endpoint=settings.engine_url,
+                meta={"project": "{{name}}"},
+            )
+            clients[task.name] = client
+    except EngineError:
+        for client in clients.values():
+            client.unregister()
+        raise
+    return clients
+
+
+def _poll(
+    clients: dict[str, EngineClient], tasks: list[Any], control: _Control
+) -> None:
+    """拉取引擎下发的指令；引擎暂时不可达时只告警，不打断任务。"""
+    for task in tasks:
+        client = clients.get(task.name)
+        if client is None:
+            continue
+        try:
+            commands = client.commands()
+        except EngineError as exc:
+            log.warning("拉取指令失败（引擎可能已停）：%s", exc)
+            continue
+        for command in commands:
+            log.info("收到引擎指令：%s → %s", task.name, command)
+            if command == "pause":
+                control.paused = True
+            elif command == "resume":
+                control.paused = False
+            elif command == "stop":
+                control.stop.set()
+
+
+def _report(
+    clients: dict[str, EngineClient],
+    tasks: list[Any],
+    control: _Control,
+    *,
+    paused: bool,
+) -> None:
+    for task in tasks:
+        client = clients.get(task.name)
+        if client is None:
+            continue
+        try:
+            client.heartbeat(
+                status="paused" if paused else "running",
+                runs=control.runs.get(task.name, 0),
+                errors=control.errors.get(task.name, 0),
+                last_result=task.last_result,
+            )
+        except EngineError as exc:
+            log.warning("心跳失败（任务继续运行）：%s", exc)
+
+
+def _run_once(task: Any, control: _Control) -> None:
+    """跑一轮；异常只记录并计入 errors，不拖垮整个进程。"""
+    try:
+        task.execute_once()
+    except Exception:
+        control.errors[task.name] = control.errors.get(task.name, 0) + 1
+        log.exception("任务 %s 执行失败", task.name)
+    else:
+        control.runs[task.name] = control.runs.get(task.name, 0) + 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    description = "{{description}}（外部执行模式）"
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--once", action="store_true", help="每个任务跑一轮后退出")
+    parser.add_argument(
+        "--interval", type=float, default=None, help="覆盖执行周期（秒）"
+    )
+    parser.add_argument(
+        "--no-report", action="store_true", help="不连接引擎（脱机调试，状态不外露）"
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    settings = from_env()
+    runtime.configure(settings)
+    interval = settings.tick_interval if args.interval is None else args.interval
+    tasks = _build_tasks()
+
+    runtime_dir = _runtime_dir(settings)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = runtime_dir / PID_FILE_NAME
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    clients: dict[str, EngineClient] = {}
+    if not args.no_report:
+        try:
+            clients = _register(settings, tasks)
+        except EngineError as exc:
+            log.error("注册外部任务失败（引擎 %s）：%s", settings.engine_url, exc)
+            log.error("请先启动引擎，或加 --no-report 脱机运行")
+            _remove_pid(pid_file)
+            return 3
+
+    control = _Control()
+
+    def _handle(signum: int, _frame: Any) -> None:
+        log.info("收到信号 %s，准备退出", signum)
+        control.stop.set()
+
+    signal.signal(signal.SIGINT, _handle)
+    signal.signal(signal.SIGTERM, _handle)
+
+    log.info(
+        "外部任务启动：tasks=%s engine=%s interval=%gs",
+        [task.name for task in tasks],
+        settings.engine_url,
+        interval,
+    )
+    try:
+        while not control.stop.is_set():
+            _poll(clients, tasks, control)
+            if control.paused:
+                _report(clients, tasks, control, paused=True)
+                control.stop.wait(interval)
+                continue
+            for task in tasks:
+                if control.stop.is_set():
+                    break
+                _run_once(task, control)
+            _report(clients, tasks, control, paused=False)
+            if args.once:
+                break
+            control.stop.wait(interval)
+    finally:
+        for client in clients.values():
+            client.unregister()
+        _remove_pid(pid_file)
+        log.info("外部任务退出")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - 便于直接调试
+    raise SystemExit(main())

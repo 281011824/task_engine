@@ -2,9 +2,8 @@
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 定位：开发者上手教程 + 功能使用示例
-运行：
-  cd /opt/stock_pro && PYTHONPATH=. python task_engine/examples/usecases.py       # 跑全部 case
-  cd /opt/stock_pro && PYTHONPATH=. python -m pytest task_engine/examples/usecases.py -v  # 当 pytest 收集（仅函数名以 case_/demo_ 开头的会被收集）
+运行（PYTHONPATH 指向 task_engine 的上一级目录）：
+  PYTHONPATH=.. python3 examples/usecases.py            # 在 task_engine/ 下跑全部 case
 
 素材来源：
   - tests/examples.py（7 case，docs/README §9.5 官方教程）

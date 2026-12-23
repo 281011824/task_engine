@@ -1,0 +1,126 @@
+"""引擎客户端：外部任务的注册 / 心跳 / 指令拉取（纯 stdlib，无第三方依赖）。
+
+对应引擎端点（语义见 task_engine/network/http/api_server.py 顶部说明）：
+
+    POST   /api/v1/external/tasks                    注册 → task_id
+    POST   /api/v1/external/tasks/{id}/heartbeat     心跳 + runs/errors/last_result
+    GET    /api/v1/external/tasks/{id}/commands      拉取并清空指令
+    DELETE /api/v1/external/tasks/{id}               注销
+
+所有失败都抛 ``EngineError``，调用方必须显式处理 —— 不静默吞掉。
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+
+class EngineError(RuntimeError):
+    """引擎不可达、鉴权失败或返回非 2xx。"""
+
+
+class EngineClient:
+    """一个任务对应一个客户端实例（每个实例持有自己的 task_id）。"""
+
+    def __init__(self, base_url: str, *, token: str = "", timeout: float = 5.0) -> None:
+        if not base_url.strip():
+            raise ValueError("base_url must not be blank")
+        self._base = base_url.rstrip("/")
+        self._token = token
+        self._timeout = timeout
+        self._task_id: str | None = None
+
+    @property
+    def task_id(self) -> str | None:
+        return self._task_id
+
+    # ------------------------------------------------------------------ 内部
+    def _request(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(self._base + path, data=data, method=method)
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        if self._token:
+            request.add_header("X-API-Token", self._token)
+            request.add_header("Authorization", f"Bearer {self._token}")
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                body = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise EngineError(f"{method} {path} → HTTP {exc.code}: {detail}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise EngineError(f"{method} {path} 失败：{exc}") from None
+        try:
+            parsed = json.loads(body or "{}")
+        except json.JSONDecodeError as exc:
+            raise EngineError(f"{method} {path} 返回非 JSON：{exc}") from None
+        if not isinstance(parsed, dict):
+            raise EngineError(f"{method} {path} 返回结构异常：{type(parsed).__name__}")
+        return parsed
+
+    # ------------------------------------------------------------------ 公开
+    def register(
+        self,
+        name: str,
+        *,
+        pid: int | None = None,
+        endpoint: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> str:
+        """注册并记住 task_id；重复调用会换成新租约（先注销再注册）。"""
+        if self._task_id is not None:
+            self.unregister()
+        record = self._request(
+            "POST",
+            "/api/v1/external/tasks",
+            {"name": name, "pid": pid, "endpoint": endpoint, "meta": meta or {}},
+        )
+        task_id = record.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            raise EngineError(f"注册响应缺少 task_id：{record}")
+        self._task_id = task_id
+        return task_id
+
+    def heartbeat(
+        self,
+        *,
+        status: str = "running",
+        runs: int | None = None,
+        errors: int | None = None,
+        last_result: Any = None,
+    ) -> dict[str, Any]:
+        if self._task_id is None:
+            raise EngineError("尚未注册：先调用 register()")
+        payload: dict[str, Any] = {"status": status}
+        if runs is not None:
+            payload["runs"] = runs
+        if errors is not None:
+            payload["errors"] = errors
+        if last_result is not None:
+            payload["last_result"] = last_result
+        return self._request(
+            "POST", f"/api/v1/external/tasks/{self._task_id}/heartbeat", payload
+        )
+
+    def commands(self) -> list[str]:
+        """取走待执行指令（引擎侧取走即清空）。"""
+        if self._task_id is None:
+            raise EngineError("尚未注册：先调用 register()")
+        payload = self._request(
+            "GET", f"/api/v1/external/tasks/{self._task_id}/commands"
+        )
+        commands = payload.get("commands") or []
+        return [str(item) for item in commands]
+
+    def unregister(self) -> None:
+        """注销租约；未注册时是空操作，失败抛 EngineError。"""
+        task_id, self._task_id = self._task_id, None
+        if task_id is None:
+            return
+        self._request("DELETE", f"/api/v1/external/tasks/{task_id}")

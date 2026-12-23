@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""自动验收：起引擎 → 等任务注册 → 断言在跑 → 优雅停机。
+
+用法::
+
+    python scripts/smoke.py                      # 默认端口 {{smoke_http_port}}/{{smoke_api_port}}
+    python scripts/smoke.py --seconds 10 --keep  # 保留引擎，便于继续看
+    python scripts/smoke.py --http-port 9100 --api-port 9101
+
+退出码：0 通过；1 断言失败；2 环境问题（端口占用/引擎起不来）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.error import URLError
+from urllib.request import urlopen
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PARENT = PROJECT_ROOT.parent
+PACKAGE = "{{name}}"
+MODE = "{{mode}}"
+SERVICE_NAMES = {{service_names_literal}}
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
+
+
+def _get(url: str, timeout: float = 3.0) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        with urlopen(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8")), None
+    except (URLError, OSError, json.JSONDecodeError) as exc:
+        return None, str(exc)
+
+
+def _wait_until(
+    predicate: Callable[[], bool], timeout: float, interval: float = 0.3
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def _start_engine(http_port: int, api_port: int) -> subprocess.Popen[bytes]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join([str(PARENT), env.get("PYTHONPATH", "")]).strip(
+        os.pathsep
+    )
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            PACKAGE,
+            "--http-port",
+            str(http_port),
+            "--api-port",
+            str(api_port),
+        ],
+        cwd=str(PARENT),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _stop_engine(process: subprocess.Popen[bytes]) -> int | None:
+    if process.poll() is not None:
+        return process.returncode
+    process.send_signal(signal.SIGINT)
+    try:
+        return process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="{{name}} 自动验收")
+    parser.add_argument("--http-port", type=int, default={{smoke_http_port}})
+    parser.add_argument("--api-port", type=int, default={{smoke_api_port}})
+    parser.add_argument("--seconds", type=float, default=6.0, help="观察时长")
+    parser.add_argument("--keep", action="store_true", help="验收后保留引擎")
+    args = parser.parse_args(argv)
+
+    print("=" * 70)
+    print(f"{{name}} 自动验收（{MODE} 模式，{len(SERVICE_NAMES)} 个任务）")
+    print("=" * 70)
+    for port in (args.http_port, args.api_port):
+        if not _port_free(port):
+            print(f"❌ 端口 {port} 被占用，换 --http-port/--api-port", file=sys.stderr)
+            return 2
+
+    health_base = f"http://127.0.0.1:{args.http_port}"
+
+    def services_now() -> dict[str, Any]:
+        status, _ = _get(f"{health_base}/status")
+        return (status or {}).get("services") or {}
+
+    def all_registered() -> bool:
+        return len(services_now()) == len(SERVICE_NAMES)
+
+    def all_ran_once() -> bool:
+        current = services_now()
+        return all(
+            int((current.get(name) or {}).get("runs", 0)) >= 1 for name in SERVICE_NAMES
+        )
+
+    process = _start_engine(args.http_port, args.api_port)
+    failures: list[str] = []
+    try:
+        if not _wait_until(all_registered, timeout=25.0):
+            print(f"❌ 引擎未在 25s 内注册全部任务：{sorted(services_now())}")
+            return 2
+
+        missing = sorted(set(SERVICE_NAMES) - set(services_now()))
+        if missing:
+            failures.append(f"未发现任务：{missing}")
+        elif MODE == "tick" and not _wait_until(
+            all_ran_once, timeout=args.seconds + 10.0
+        ):
+            failures.append("有任务在等待时间内没有跑过一轮（runs 仍为 0）")
+        elif MODE != "tick":
+            time.sleep(min(args.seconds, 5.0))
+
+        services = services_now()
+        for name in SERVICE_NAMES:
+            entry = services.get(name) or {}
+            alive = bool(entry.get("alive"))
+            runs = int(entry.get("runs", 0))
+            errors = int(entry.get("errors", 0))
+            print(f"  {name:<24} alive={alive} runs={runs} errors={errors}")
+            if not alive:
+                failures.append(f"{name} 未存活")
+            if errors:
+                failures.append(f"{name} 有 {errors} 次异常")
+    finally:
+        if args.keep:
+            print(f"  --keep：引擎保留运行中 → {health_base}/status")
+        else:
+            print(f"  停机：退出码 {_stop_engine(process)}")
+
+    if failures:
+        print("\n❌ FAIL")
+        for item in failures:
+            print(f"   - {item}")
+        return 1
+    print("\n✅ PASS — 任务已注册、存活并按要求执行")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

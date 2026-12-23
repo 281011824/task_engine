@@ -121,6 +121,11 @@ class ThreadService(ABC):
     # 未知参数 / 类型错误 / 缺参统一抛 ParamContractError（ValueError 子类）。
     params_schema: type[TaskParams] | None = None
 
+    # 🆕 执行载体声明：thread / async / process / auto（默认）。
+    # auto 仅在 thread 与 async 之间自动决策（协程 run_once → async）；
+    # process 必须显式声明。解析与校验见 core/execution.py。
+    execution: str = "auto"
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """自动包装子类的 run_once，使循环执行与 HTTP 一次性执行都写入历史。"""
         super().__init_subclass__(**kwargs)

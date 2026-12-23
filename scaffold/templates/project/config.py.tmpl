@@ -1,0 +1,102 @@
+"""唯一配置源：环境变量可覆盖默认值，任务里不要再写第二份默认值。
+
+优先级：命令行 ``--{{prefix}}-*``（扩展注册） > 环境变量 ``{{env_prefix}}*`` > 本文件默认值。
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Any
+
+DEFAULT_HTTP_HOST = "{{http_host}}"
+DEFAULT_HTTP_PORT = {{http_port}}
+DEFAULT_API_PORT = {{api_port}}
+DEFAULT_RUNTIME_DIR = ".runtime"
+DEFAULT_TICK_INTERVAL = {{tick_interval}}
+{{engine_constants}}
+
+_ENV_STR = {
+    "HTTP_HOST": "http_host",
+    "RUNTIME_DIR": "runtime_dir",
+{{engine_env_str}}}
+_ENV_INT = {"HTTP_PORT": "http_port", "API_PORT": "api_port"}
+_ENV_FLOAT = {
+    "TICK_INTERVAL": "tick_interval",
+{{engine_env_float}}}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """全部可调项；构造即校验，坏值尽早炸掉。"""
+
+    http_host: str = DEFAULT_HTTP_HOST
+    http_port: int = DEFAULT_HTTP_PORT
+    api_port: int = DEFAULT_API_PORT
+    runtime_dir: str = DEFAULT_RUNTIME_DIR
+    tick_interval: float = DEFAULT_TICK_INTERVAL
+
+{{engine_fields}}    def __post_init__(self) -> None:
+        if not self.http_host.strip():
+            raise ValueError("http_host must not be blank")
+        if not self.runtime_dir.strip():
+            raise ValueError("runtime_dir must not be blank")
+        for name in ("http_port", "api_port"):
+            port = getattr(self, name)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"{name} must be in [1, 65535], got {port}")
+        if self.http_port == self.api_port:
+            raise ValueError(f"http_port 与 api_port 不能相同（都是 {self.http_port}）")
+        if not 0.1 <= self.tick_interval <= 3600:
+            raise ValueError(
+                f"tick_interval must be in [0.1, 3600], got {self.tick_interval}"
+            )
+
+{{engine_validation}}
+def from_env(environ: Mapping[str, str] | None = None) -> Settings:
+    """读环境变量；值非法时报出具体变量名，不做静默回退。"""
+    env = os.environ if environ is None else environ
+    prefix = "{{env_prefix}}"
+    values: dict[str, Any] = {}
+    for suffix, field_name in _ENV_STR.items():
+        raw = env.get(prefix + suffix)
+        if raw is None or not raw.strip():
+            continue
+        values[field_name] = raw.strip()
+    for suffix, field_name in _ENV_INT.items():
+        raw = env.get(prefix + suffix)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            values[field_name] = int(raw)
+        except ValueError:
+            raise ValueError(f"{prefix}{suffix} 需要整数，实际为 {raw!r}") from None
+    for suffix, field_name in _ENV_FLOAT.items():
+        raw = env.get(prefix + suffix)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            values[field_name] = float(raw)
+        except ValueError:
+            raise ValueError(f"{prefix}{suffix} 需要数字，实际为 {raw!r}") from None
+    return replace(Settings(), **values)
+
+
+def with_overrides(
+    settings: Settings,
+    *,
+    http_host: str | None = None,
+    http_port: int | None = None,
+    api_port: int | None = None,
+    tick_interval: float | None = None,
+) -> Settings:
+    """命令行覆盖：只有显式传入（非 None）的字段才生效。"""
+    interval = settings.tick_interval if tick_interval is None else tick_interval
+    return Settings(
+        http_host=settings.http_host if http_host is None else http_host,
+        http_port=settings.http_port if http_port is None else http_port,
+        api_port=settings.api_port if api_port is None else api_port,
+        runtime_dir=settings.runtime_dir,
+        tick_interval=interval,
+    )

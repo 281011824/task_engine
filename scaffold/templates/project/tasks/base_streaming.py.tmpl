@@ -1,0 +1,69 @@
+"""流式任务基类：``run_once`` 常驻循环，``stop()`` 触发退出。
+
+为什么不用周期调度：引擎两次 ``run_once`` 之间至少休眠 0.1s（``core/base.py`` 的
+``delay = max(raw_delay, 0.1)``），逐帧任务按周期跑会被压到 ~10fps 且延迟飙升。
+代价是这三个任务的 ``runs`` 恒为 0，因此每轮都必须刷新 ``last_result`` 供观测。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from abc import ABC, abstractmethod
+from typing import Any
+
+from task_engine import ThreadService
+
+from {{name}}.services import runtime
+
+
+class StreamingTask(ThreadService, ABC):
+    """持续消费型任务：只实现 ``step()``。"""
+
+    # 单次阻塞等待上限，决定 stop() 的最坏响应时间
+    poll_timeout = 0.05
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._stop_signal = threading.Event()
+        self._batches = 0
+        self._processed = 0
+
+    @property
+    def stopping(self) -> bool:
+        return self._stop_signal.is_set()
+
+    def start(self) -> None:
+        self._stop_signal.clear()
+        super().start()
+
+    def stop(self) -> None:
+        # 先置信号让循环尽快返回，再交给引擎做带超时的 join
+        self._stop_signal.set()
+        super().stop()
+
+    def run_once(self) -> dict[str, Any]:
+        while not self._stop_signal.is_set():
+            if self.is_paused:
+                time.sleep(self.poll_timeout)
+                continue
+            processed = self.step()
+            self._batches += 1
+            self._processed += processed
+            runtime.mark_run(self.name)
+            runtime.incr(f"{self.name}.batches")
+            self.last_result = self.status()
+            if processed == 0:
+                time.sleep(self.poll_timeout)
+        return self.status()
+
+    @abstractmethod
+    def step(self) -> int:
+        """处理一批事件，返回处理数量；异常直接抛给引擎。"""
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "mode": "streaming",
+            "batches": self._batches,
+            "processed": self._processed,
+        }

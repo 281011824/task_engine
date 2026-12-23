@@ -1,0 +1,58 @@
+# {{name}}
+
+{{description}}
+
+本目录由 `task_engine.cli new-project` 生成（execution = `{{execution}}`）。
+
+{{execution_note}}
+
+## 快速开始
+
+{{quickstart}}
+
+## 目录结构
+
+| 路径 | 职责 |
+|---|---|
+| `config.py` | 唯一配置源（`Settings`），环境变量前缀 `{{env_prefix}}` |
+{{app_row}}
+| `__main__.py` | `python -m {{name}}` 入口 |
+| `tasks/` | 任务层：`ThreadService` 子类 + 基类 |
+| `services/` | 运行时层：配置单例、计数、健康判定 |
+| `tests/` | 不需要引擎即可运行的用例 |
+| `scripts/` | `smoke.py` 自动验收 |
+| `project.cfg` | 生成时的生效参数（可复制改后重新生成） |
+
+任务清单（{{mode}} 模式）：
+
+{{task_bullets}}
+
+## 新增一个任务
+
+1. 在 `tasks/` 下复制一个已有任务文件，改类名与 `name`（**必须全局唯一**）；
+2. 类名/module 名保持 `xxx_task.py` + `XxxTask` 风格；
+3. 跑 `make check`，再 `make up`。
+
+> ⚠️ `tasks/__init__.py` 不要 import 任务类：引擎用 `obj.__module__ == mod.__name__`
+> 判断归属，import 进来会导致漏发现。
+
+## 配置
+
+优先级：环境变量（`{{env_prefix}}*`）> `config.py` 默认值。
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `{{env_prefix}}TICK_INTERVAL` | `{{tick_interval}}` | 执行周期（秒，≥0.1） |
+{{config_extra_rows}}
+
+## 观测
+
+{{observe_block}}
+
+## 排错
+
+| 现象 | 处理 |
+|---|---|
+| `Address already in use` | 端口被旧实例占用：`make down`，或 `ss -ltnp \| grep {{http_port}}` 后 kill |
+| `No module named {{name}}` | `-m` 必须在**上一级目录**执行，或用 `make up` |
+| `runs` 一直是 0 | 检查是否走了 streaming 模式（该模式 `runs` 恒为 0，看 `last_result`） |

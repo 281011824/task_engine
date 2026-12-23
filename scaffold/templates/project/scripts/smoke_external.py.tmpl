@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""自动验收（外部形态）：起 run.py → 等引擎看到心跳 → 下发 stop → 断言退出。
+
+前置：引擎必须已在运行（地址取 ``config.Settings.engine_url``）。
+这同时验证了「外部进程受引擎监控、且引擎指令能生效」这条链路。
+
+用法::
+
+    python scripts/smoke.py                 # 默认观察 8s
+    python scripts/smoke.py --keep          # 验收后保留任务进程
+    python scripts/smoke.py --seconds 15
+
+退出码：0 通过；1 断言失败；2 环境问题（引擎不可达 / 进程起不来）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PARENT = PROJECT_ROOT.parent
+SERVICE_NAMES = {{service_names_literal}}
+
+if str(PARENT) not in sys.path:
+    sys.path.insert(0, str(PARENT))
+
+from {{name}}.config import from_env  # noqa: E402
+
+
+def _http(
+    method: str,
+    url: str,
+    payload: dict | None = None,
+    *,
+    token: str = "",
+    timeout: float = 3.0,
+) -> tuple[int, dict[str, Any] | None]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    if token:
+        request.add_header("X-API-Token", token)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        except json.JSONDecodeError:
+            return exc.code, None
+    except (urllib.error.URLError, OSError):
+        return 0, None
+
+
+def _wait(predicate: Callable[[], bool], timeout: float, interval: float = 0.3) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def _start_runner() -> subprocess.Popen[bytes]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join([str(PARENT), env.get("PYTHONPATH", "")]).strip(
+        os.pathsep
+    )
+    return subprocess.Popen(
+        [sys.executable, "run.py"],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _stop_runner(process: subprocess.Popen[bytes]) -> int | None:
+    if process.poll() is not None:
+        return process.returncode
+    process.send_signal(signal.SIGINT)
+    try:
+        return process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="{{name}} 外部形态自动验收")
+    parser.add_argument("--seconds", type=float, default=8.0, help="观察时长")
+    parser.add_argument("--keep", action="store_true", help="验收后保留任务进程")
+    args = parser.parse_args(argv)
+
+    settings = from_env()
+    base = settings.engine_url
+    token = settings.engine_token
+    print("=" * 70)
+    print(f"{{name}} 外部形态验收（引擎 {base}，{len(SERVICE_NAMES)} 个任务）")
+    print("=" * 70)
+
+    def leases() -> dict[str, dict[str, Any]]:
+        _status, body = _http("GET", f"{base}/api/v1/external/tasks", token=token)
+        # 同一任务名可能同时存在失联旧租约与在跑新租约：优先取 alive 的那条
+        result: dict[str, dict[str, Any]] = {}
+        for item in (body or {}).get("tasks", []):
+            name = str(item.get("name"))
+            current = result.get(name)
+            if current is None or (not current.get("alive") and item.get("alive")):
+                result[name] = item
+        return result
+
+    status, _body = _http("GET", f"{base}/api/v1/external/tasks", token=token)
+    if status == 0:
+        print(f"❌ 引擎不可达：{base}", file=sys.stderr)
+        print("   先启动引擎（例如 ../task_engine 里 make up / python cli.py run）")
+        return 2
+
+    process = _start_runner()
+    failures: list[str] = []
+    try:
+        if not _wait(
+            lambda: all(name in leases() for name in SERVICE_NAMES), timeout=20.0
+        ):
+            print(f"❌ 20s 内引擎没看到全部任务：{sorted(leases())}", file=sys.stderr)
+            return 2
+
+        if not _wait(
+            lambda: all(
+                int(leases().get(name, {}).get("runs", 0)) >= 1
+                for name in SERVICE_NAMES
+            ),
+            timeout=args.seconds + 10.0,
+        ):
+            failures.append("有任务在等待时间内没有跑过一轮（runs 仍为 0）")
+
+        current = leases()
+        for name in SERVICE_NAMES:
+            entry = current.get(name) or {}
+            print(
+                f"  {name:<24} status={entry.get('status')} "
+                f"runs={entry.get('runs', 0)} errors={entry.get('errors', 0)} "
+                f"hb={entry.get('heartbeat_age_seconds', 0):.1f}s"
+            )
+            if not entry.get("alive"):
+                failures.append(f"{name} 心跳未保持（status={entry.get('status')}）")
+            if int(entry.get("errors", 0)):
+                failures.append(f"{name} 有 {entry.get('errors')} 次异常")
+
+        # 引擎 → 外部进程的控制链路：下发 stop，进程应当自行退出
+        for name in SERVICE_NAMES:
+            task_id = (current.get(name) or {}).get("task_id")
+            if task_id:
+                _http(
+                    "POST",
+                    f"{base}/api/v1/external/tasks/{task_id}/stop",
+                    token=token,
+                )
+        if not _wait(lambda: process.poll() is not None, timeout=15.0):
+            failures.append("下发 stop 后进程 15s 内没有退出（控制链路不通）")
+    finally:
+        if args.keep:
+            print(f"  --keep：任务进程保留（pid={process.pid}）")
+        else:
+            print(f"  停机：退出码 {_stop_runner(process)}")
+
+    if failures:
+        print("\n❌ FAIL")
+        for item in failures:
+            print(f"   - {item}")
+        return 1
+    print("\n✅ PASS — 外部任务已被引擎监控，且引擎指令可控制其退出")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
