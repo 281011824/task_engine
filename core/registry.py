@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import ThreadService
+from .params import ParamContractError
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +126,14 @@ def build_service_kwargs(
     max_backoff_seconds: float = 30.0,
     recovery_on_success: bool = True,
     extra_deps: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """按构造器签名筛选可注入参数（供线程内/子进程构造共用）。"""
+    """按构造器签名筛选可注入参数（供线程内/子进程构造共用）。
+
+    ``params`` 来自 ``config/tasks/<name>.json``：命中签名参数的直接注入，
+    其余交给 ``params_schema`` 校验；既不在签名、又没有 schema 的键直接报错，
+    避免配置写错却静默不生效。
+    """
     sig = inspect.signature(cls.__init__)
     bound = dict(extra_deps or {})
     bound.setdefault("stop_timeout", stop_timeout)
@@ -141,6 +148,26 @@ def build_service_kwargs(
             continue
         if param_name in bound:
             kwargs[param_name] = bound[param_name]
+
+    if params:
+        has_schema = getattr(cls, "params_schema", None) is not None
+        has_var_kw = any(
+            item.kind is inspect.Parameter.VAR_KEYWORD
+            for item in sig.parameters.values()
+        )
+        unknown: list[str] = []
+        for key, value in params.items():
+            if key in ("self", "name"):
+                continue
+            if key in kwargs or key in sig.parameters or has_schema or has_var_kw:
+                kwargs[key] = value
+            else:
+                unknown.append(key)
+        if unknown:
+            raise ParamContractError(
+                f"{cls.__name__} 不接受配置参数 {sorted(unknown)}；"
+                "请改 config/tasks/<task>.json 或给任务补 params_schema"
+            )
     return kwargs
 
 
@@ -151,6 +178,7 @@ def construct_service(
     max_backoff_seconds: float = 30.0,
     recovery_on_success: bool = True,
     extra_deps: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
 ) -> ThreadService:
     """按构造器签名反射注入依赖，创建服务实例。"""
     kwargs = build_service_kwargs(
@@ -159,5 +187,6 @@ def construct_service(
         max_backoff_seconds=max_backoff_seconds,
         recovery_on_success=recovery_on_success,
         extra_deps=extra_deps,
+        params=params,
     )
     return descriptor.cls(**kwargs)

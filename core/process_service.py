@@ -241,10 +241,13 @@ class ProcessService:
         descriptor: ServiceDescriptor,
         *,
         extra_deps: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
         name: str | None = None,
         **options,
     ) -> ProcessService:
-        kwargs = build_service_kwargs(descriptor.cls, extra_deps=extra_deps)
+        kwargs = build_service_kwargs(
+            descriptor.cls, extra_deps=extra_deps, params=params
+        )
         class_path = f"{descriptor.module_path}.{descriptor.cls.__name__}"
         return cls(
             name=name or descriptor.name,

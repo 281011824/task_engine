@@ -1077,6 +1077,27 @@ make audit-gate-strict     <span style="color:#6f7e74"># 合并门禁</span></co
   <h4>能不能只跑一个任务、不启其它？</h4>
   <p>可以：<code>python3 run.py --only heartbeat</code>（逗号分隔多个）。注意协调模式下 <code>--only</code> 不生效。</p>
 
+  <h3>F. 统一配置目录与监控面板</h3>
+  <p>所有引擎参数收口到 <code>config/</code>：<code>engine.json</code> 放引擎级参数，<code>tasks/&lt;name&gt;.json</code> 放每个任务的 <code>enabled</code> / <code>params</code> / <code>note</code>，<code>registry.json</code> 是运行期注册快照。优先级为「命令行 &gt; engine.json &gt; 代码默认值」，未知键与类型错误会在启动时直接拒绝（返回码 2）。</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>操作</th><th>做法</th></tr></thead>
+    <tbody>
+      <tr><td>改引擎端口 / 轮询</td><td>编辑 <code>config/engine.json</code> 的 <code>server</code> / <code>runtime</code> 分组，重启引擎</td></tr>
+      <tr><td>改任务参数</td><td>编辑 <code>config/tasks/&lt;任务&gt;.json</code>，或面板「参数」→ 保存并重启</td></tr>
+      <tr><td>临时停用任务</td><td>把该任务 <code>enabled</code> 设为 <code>false</code>，然后重启引擎</td></tr>
+      <tr><td>整体外置配置</td><td><code>python3 cli.py run --config-dir /etc/task_engine</code>（或 <code>TASK_ENGINE_CONFIG_DIR</code>）</td></tr>
+      <tr><td>浏览器控制台</td><td>打开 <code>http://127.0.0.1:8766/panel</code>：状态、暂停/恢复、参数、重启、启停引擎</td></tr>
+      <tr><td>程序化读取</td><td><code>GET /api/v1/panel/state</code> / <code>GET /api/v1/config</code></td></tr>
+    </tbody>
+  </table></div>
+<pre><code><span class="code-label">terminal · 配置与面板</span>python3 cli.py run --daemon
+curl -s localhost:8766/api/v1/panel/state | python3 -m json.tool | head
+curl -s -X POST localhost:8766/api/v1/config/tasks/counter \
+  -H 'Content-Type: application/json' -d '{"params":{"counter_name":"panel"}}'
+curl -s -X POST localhost:8766/api/v1/services/counter/restart
+curl -s -X POST localhost:8766/api/v1/engine/restart</code></pre>
+  <div class="callout"><b>注意：</b><code>config/tasks/*.json</code> 与 <code>registry.json</code> 是运行期产物（已加入 <code>.gitignore</code>），引擎会保留你手改的 <code>enabled</code> / <code>params</code> / <code>note</code>，只更新 <code>module</code> / <code>class</code> / <code>execution</code> 等元数据；运行期动态注册的任务会自动出现在 <code>tasks/</code> 并标 <code>source=dynamic</code>。</div>
+
   <div class="callout"><b>版本说明：</b>本教程对应重构后的目录结构（<code>f7ace31</code> 及之后）。文中命令、响应与通过数均在本页编写时实测；若与你本地不一致，差异通常来自 Python 版本、端口占用或是否安装 Redis —— 先按第 03 章排查表定位，再判断是否为代码问题。</div>
 
   <footer>

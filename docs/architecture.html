@@ -330,6 +330,11 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
       <tr><td><code>POST .../external/tasks/{id}/heartbeat</code></td><td colspan="2">心跳 + 回传 runs / errors / last_result；3 个周期无心跳标记 lost</td></tr>
       <tr><td><code>GET .../external/tasks[/{id}[/commands]]</code></td><td colspan="2">租约列表 / 单条详情 / 拉取并清空控制指令</td></tr>
       <tr><td><code>POST .../external/tasks/{id}/pause|resume|terminate</code></td><td colspan="2">排队指令，由外部进程自行执行（引擎不直接杀进程）</td></tr>
+      <tr><td><code>GET /panel</code></td><td colspan="2">单文件控制与监控面板（任务 / 外部任务 / 配置三个视图）</td></tr>
+      <tr><td><code>GET /api/v1/panel/state</code></td><td colspan="2">引擎 + 服务 + 外部任务 + 配置目录的聚合快照（面板轮询用）</td></tr>
+      <tr><td><code>GET|POST /api/v1/config[/tasks/{name}]</code></td><td colspan="2">读取 / 修改任务 enabled / params / note</td></tr>
+      <tr><td><code>POST .../services/{name}/restart</code></td><td colspan="2">按最新配置重建并启动该任务</td></tr>
+      <tr><td><code>POST /api/v1/engine/stop|restart</code></td><td colspan="2">引擎停机 / 同参数拉起替代进程（202）</td></tr>
     </tbody>
   </table></div>
   <div class="table-wrap"><table>
@@ -393,7 +398,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
 </section>
 
 <section id="modules">
-  <div class="sec-head"><span class="sec-no">11</span><div><h2>模块地图：九类目录，一条单向依赖</h2><p>方框是目录职责，箭头是唯一允许的依赖方向；逐文件清单在下一节。</p></div></div>
+  <div class="sec-head"><span class="sec-no">11</span><div><h2>模块地图：十类目录，一条单向依赖</h2><p>方框是目录职责，箭头是唯一允许的依赖方向；逐文件清单在下一节。</p></div></div>
   <div class="arch">
     <div class="arch-row">
       <div class="arch-label">入口层</div>
@@ -401,6 +406,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
         <div class="node core"><b>run.py</b><span>组合根：参数 → 依赖池 → 扩展加载 → 协调 → 信号与停机</span></div>
         <div class="node core"><b>cli.py</b><span>本地控制面：run / stop / status / 单任务操作，零 curl</span></div>
         <div class="node core"><b>scaffold/</b><span>子项目脚手架：new-project 生成 inline / external 两种骨架</span></div>
+        <div class="node core"><b>config/</b><span>统一配置目录：engine.json + tasks/*.json + registry.json（严格校验 / 原子写 / 动态同步）</span></div>
         <div class="node core"><b>__init__.py</b><span>顶层 re-export，导入顺序即依赖顺序</span></div>
       </div>
     </div>
@@ -420,6 +426,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
         <div class="node control"><b>network/transport.py</b><span>RunRequest / RunResult / dispatch：HTTP、Redis、NNG 共用一份执行逻辑</span></div>
         <div class="node control"><b>network/http/api_server</b><span>REST 管理、扩展路由兜底、统一鉴权</span></div>
         <div class="node control"><b>network/http/health · sse</b><span>/health /ready /status /metrics + 通用 SSE 帧</span></div>
+        <div class="node control"><b>network/http/panel.html</b><span>单文件控制与监控面板：状态可视化 + 启停 / 参数 / 重启</span></div>
       </div>
     </div>
     <div class="arrow">实例化任务 · 驱动生命周期（核心不感知协议）</div>
@@ -515,11 +522,13 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
 │   ├── <span class="file">transport.py</span>    <span class="comment"># RunRequest / RunResult / dispatch</span>
 │   └── <span class="dir">http/</span>    <span class="comment"># stdlib HTTP 服务端</span>
 │       ├── <span class="file">api_server.py</span>    <span class="comment"># 控制 API、扩展路由兜底</span>
+│       ├── <span class="file">panel.html</span>    <span class="comment"># 单文件控制与监控面板（/panel）</span>
 │       ├── <span class="file">health.py</span>    <span class="comment"># 健康、就绪、状态与指标</span>
 │       └── <span class="file">sse.py</span>    <span class="comment"># 通用 SSE 输出</span>
 ├── <span class="dir">tasks/</span>    <span class="comment"># 任务实例：业务任务、消费端与示例</span>
 │   └── <span class="file">video_samples.py</span>    <span class="comment"># 外部定义、内部引用：引用 video_samples 的 4 个任务</span>
 ├── <span class="dir">scaffold/</span>    <span class="comment"># 子项目脚手架：spec / config_file / generator / templates</span>
+├── <span class="dir">config/</span>    <span class="comment"># 统一配置目录：engine.json / tasks/*.json / registry.json（store + loop）</span>
 ├── <span class="dir">business/</span>    <span class="comment"># 业务层：通过 Extension 挂载</span>
 │   └── <span class="dir">trading/</span>    <span class="comment"># 止盈止损 / 移动止损 + tick/订单事件流</span>
 │       ├── <span class="file">extension.py</span>    <span class="comment"># CLI / 路由 / 生命周期</span>

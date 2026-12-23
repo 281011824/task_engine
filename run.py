@@ -15,6 +15,7 @@ import logging
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
 from task_engine import HealthServer, construct_service, discover_packages  # noqa: E402
+from task_engine.config import ConfigError, ConfigStore, ConfigSyncLoop  # noqa: E402
 from task_engine.core.coordination import (  # noqa: E402
     InstanceAgent,
     LeaderReconciler,
@@ -159,6 +161,8 @@ def run_engine(
     # 🆕 业务扩展（核心不感知任何具体业务）
     extensions: list | None = None,
     extension_args: object | None = None,
+    # 🆕 统一配置目录（None = task_engine/config/）
+    config_store: ConfigStore | None = None,
     # 🆕 远程 Transport Consumer（与协调模式的 --redis-url 互相独立）
     redis_stream_url: str | None = None,
     redis_stream: str | None = None,
@@ -178,6 +182,23 @@ def run_engine(
     """
 
     coordination_mode = bool(coordination)
+
+    # ⓞ 统一配置：engine.json 校验失败就拒绝启动（配置写错不能带病运行）
+    config_store = config_store or ConfigStore()
+    try:
+        config_store.ensure_dirs()
+        config_store.load_engine()
+        panel_cfg = config_store.panel_settings()
+        external_cfg = config_store.external_settings()
+    except ConfigError as exc:
+        log.error("配置校验失败，拒绝启动：%s", exc)
+        return 2
+    log.info(
+        "配置目录：%s（任务配置 %d 个）",
+        config_store.root,
+        len(config_store.task_names()),
+    )
+    _engine_started_at = time.time()
     if coordination_mode:
         # 协调模式：期望状态是唯一真源，--only/--isolation/--auto-start-new 不作用于本地启动
         if only:
@@ -361,6 +382,21 @@ def run_engine(
         selected = [d for d in descriptors if d.name in want]
         log.info("Filtered to: %s", [d.name for d in selected])
 
+    # ②.0 任务级配置：先把当前任务集落盘，再按 enabled 过滤
+    if not coordination_mode:
+        try:
+            config_store.sync([], descriptors=descriptors, force=True)
+            kept = []
+            for d in selected:
+                if not config_store.get_task(d.name).enabled:
+                    log.info("配置 enabled=false，跳过任务：%s", d.name)
+                    continue
+                kept.append(d)
+            selected = kept
+        except ConfigError as exc:
+            log.error("任务配置校验失败：%s", exc)
+            return 2
+
     # ②.1 执行载体：任务只声明期望，最终由引擎解析并决定实际载体。
     #      auto 只在线程/异步之间决策；声明 process 必须显式，声明非法则拒绝启动。
     carriers: dict[str, str] = {}
@@ -389,13 +425,19 @@ def run_engine(
 
     # ④ 构造实例（自动注入；支持子进程隔离）
     def _make_service(d):
+        try:
+            task_params = config_store.get_task(d.name).params
+        except ConfigError as exc:
+            raise ConfigError(f"{d.name}: {exc}") from exc
         if (
             carriers.get(d.name) == PROCESS
             or isolation_all
             or getattr(d.cls, "process_isolated", False)
         ):
-            return ProcessService.from_descriptor(d, extra_deps=deps)
-        return construct_service(d, extra_deps=deps)
+            return ProcessService.from_descriptor(
+                d, extra_deps=deps, params=task_params
+            )
+        return construct_service(d, extra_deps=deps, params=task_params)
 
     # ④ 构造实例（协调模式下不预构造本地任务 —— Agent 按期望状态驱动启停）
     worker = None
@@ -487,6 +529,23 @@ def run_engine(
     from task_engine.core.extensions import ExtensionContext, RouteRegistry
 
     stop_event = threading.Event()
+    # 面板控制：停止/重启都收敛到同一条优雅停机路径
+    restart_requested = threading.Event()
+    engine_control = None
+    if panel_cfg["allow_engine_control"]:
+
+        def _panel_stop() -> None:
+            log.warning("面板请求停止引擎")
+            stop_flag["v"] = True
+            stop_event.set()
+
+        def _panel_restart() -> None:
+            log.warning("面板请求重启引擎")
+            restart_requested.set()
+            stop_flag["v"] = True
+            stop_event.set()
+
+        engine_control = {"stop": _panel_stop, "restart": _panel_restart}
     extension_routes = RouteRegistry()
     extension_ctx = ExtensionContext(
         args=extension_args if extension_args is not None else argparse.Namespace(),
@@ -634,7 +693,10 @@ def run_engine(
 
     # ⑥ 启动 HealthServer（监控端点）
     #    外部任务租约表与 APIServer 共用：/status 只读聚合，/api/v1/external/* 管理
-    external_registry = ExternalTaskRegistry()
+    external_registry = ExternalTaskRegistry(
+        heartbeat_interval=external_cfg["heartbeat_interval"],
+        lost_factor=external_cfg["lost_factor"],
+    )
     health = HealthServer(
         services, host=http_host, port=http_port, external_registry=external_registry
     )
@@ -654,6 +716,33 @@ def run_engine(
             job_path = Path(job_db).expanduser().resolve()
             job_store = JobQueueStore(job_path)
             log.info("Durable job queue: %s", job_path)
+
+        # 面板「参数调整」：按最新 config/tasks/<name>.json 重建任务实例
+        def _restart_task(name: str) -> tuple[bool, str]:
+            descriptor = next((d for d in descriptors if d.name == name), None)
+            if descriptor is None:
+                return False, (
+                    "该任务不在发现列表中（可能是运行期动态注册）；"
+                    "请先 DELETE 再用 POST /api/v1/services 重新创建"
+                )
+            with services_lock:
+                old = next((s for s in services if s.name == name), None)
+                if old is not None:
+                    old.stop()
+                    services.remove(old)
+            try:
+                service = _make_service(descriptor)
+                if not service.start():
+                    return False, "新实例启动失败（详见引擎日志）"
+            except Exception as exc:
+                log.exception("重启任务 %s 失败", name)
+                return False, f"{type(exc).__name__}: {exc}"
+            with services_lock:
+                services.append(service)
+            config_store.sync(list(services), descriptors=descriptors)
+            log.info("任务已按最新配置重启：%s", name)
+            return True, "已按最新配置重启"
+
         api_kwargs = {
             "services": services,
             "host": http_host,
@@ -667,6 +756,25 @@ def run_engine(
             "job_max_attempts": job_max_attempts,
             "extension_routes": extension_routes,
             "external_registry": external_registry,
+            "config_store": config_store,
+            "panel_settings": panel_cfg,
+            "engine_info": {
+                "pid": os.getpid(),
+                "host": http_host,
+                "health_port": http_port,
+                "api_port": api_port,
+                "started_at": _engine_started_at,
+                "mode": (
+                    "coordination"
+                    if coordination_mode
+                    else "worker"
+                    if worker_process
+                    else "single"
+                ),
+                "config_root": str(config_store.root),
+            },
+            "engine_control": engine_control,
+            "service_control": {"restart": _restart_task},
         }
         if coordination_mode:
             api_kwargs.update(
@@ -693,6 +801,24 @@ def run_engine(
     if api is not None:
         log.info("Control API: http://%s:%d/api/v1", http_host, api_port)
     log.info("Press Ctrl+C to stop gracefully.")
+
+    # ⑧.1 配置同步：把运行中的任务持续写回 config/tasks 与 registry.json
+    def _services_snapshot() -> list:
+        with services_lock:
+            return list(services)
+
+    config_store.sync(_services_snapshot(), descriptors=descriptors, force=True)
+    config_sync_interval = max(1.0, min(scan_interval, 5.0))
+    config_sync = ConfigSyncLoop(
+        config_store,
+        _services_snapshot,
+        descriptors_provider=lambda: descriptors,
+        interval=config_sync_interval,
+    )
+    config_sync.start()
+    log.info(
+        "配置同步已启动：%s（每 %.1fs）", config_store.tasks_dir, config_sync_interval
+    )
 
     # 🆕 写 PID 文件（与 cli.py 约定一致）
     _pid_file = Path(f"/tmp/task_engine_{http_port}.pid")
@@ -765,6 +891,7 @@ def run_engine(
     health.stop()
     if api is not None:
         api.stop()
+    config_sync.stop()
     if job_store is not None:
         try:
             job_store.close()
@@ -781,7 +908,51 @@ def run_engine(
     log.info(
         "Final status:\n%s", json.dumps(final_status, indent=2, ensure_ascii=False)
     )
+
+    # ⑫ 面板重启请求：端口已释放，用同一 argv 起一个脱离会话的新进程
+    if restart_requested.is_set():
+        time.sleep(0.5)
+        _spawn_replacement()
     return 0
+
+
+def _spawn_replacement() -> None:
+    """重启引擎：用当前 argv 起一个脱离会话的新进程。
+
+    只在旧进程完成优雅停机、端口释放之后调用；失败只记录，不再抛。
+    """
+    cmd = [sys.executable, *sys.argv]
+    log_dir = Path("task_io_logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "engine_restart.log"
+    try:
+        with open(log_path, "ab") as handle:
+            process = subprocess.Popen(
+                cmd,
+                stdout=handle,
+                stderr=handle,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                cwd=os.getcwd(),
+            )
+    except OSError:
+        log.exception("重启失败：无法启动替代进程（cmd=%s）", cmd)
+        return
+    log.info("已启动替代进程 pid=%s（日志 %s）", process.pid, log_path)
+
+
+def _prescan_config_dir(argv: list[str] | None) -> str:
+    """在完整 parser 之前确定配置目录（--config-dir > 环境变量 > 包内默认）。"""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument(
+        "--config-dir", default=os.environ.get("TASK_ENGINE_CONFIG_DIR", "")
+    )
+    known, _ = pre.parse_known_args(argv)
+    return known.config_dir
+
+
+def _flag_given(argv: list[str], flag: str) -> bool:
+    return any(item == flag or item.startswith(f"{flag}=") for item in argv)
 
 
 def _bootstrap_extension_specs(argv: list[str] | None) -> list[str]:
@@ -804,7 +975,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"extension load failed: {exc}", file=sys.stderr)
         return 2
 
+    # 🆕 统一配置目录：先校验并转换成 argparse 默认值（命令行显式传参仍优先）
+    config_store = ConfigStore(_prescan_config_dir(argv))
+    try:
+        config_defaults = config_store.parser_defaults()
+    except ConfigError as exc:
+        print(f"config load failed: {exc}", file=sys.stderr)
+        return 2
+
     parser = argparse.ArgumentParser(description="Task Engine")
+    parser.add_argument(
+        "--config-dir",
+        default=str(config_store.root),
+        help="统一配置目录（默认 task_engine/config 或 $TASK_ENGINE_CONFIG_DIR）",
+    )
     parser.add_argument(
         "--tasks-package",
         action="append",
@@ -1004,7 +1188,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     for extension in extensions:
         extension.register_cli(parser)
+    # append 类参数不能走 set_defaults（会把配置值与命令行值叠加），单独处理
+    parser.set_defaults(
+        **{
+            key: value
+            for key, value in config_defaults.items()
+            if key not in ("tasks_package", "watch_dir")
+        }
+    )
     args = parser.parse_args(argv)
+    cli_argv = list(sys.argv[1:] if argv is None else argv)
+    if "tasks_package" in config_defaults and not _flag_given(
+        cli_argv, "--tasks-package"
+    ):
+        args.tasks_package = config_defaults["tasks_package"]
+    if "watch_dir" in config_defaults and not _flag_given(cli_argv, "--watch-dir"):
+        args.watch_dir = config_defaults["watch_dir"]
 
     # 🆕 运行历史：写入环境变量，供所有任务实例与子进程共享
     history_db = args.history_db.strip()
@@ -1077,6 +1276,7 @@ def main(argv: list[str] | None = None) -> int:
         nng_bind_url=args.nng_bind,
         nng_result_pub_url=args.nng_result_pub,
         nng_socket_type=args.nng_socket_type,
+        config_store=config_store,
     )
 
 

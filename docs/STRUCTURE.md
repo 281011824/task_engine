@@ -21,6 +21,7 @@ task_engine/
 ├── adapters/         ⑦ 适配器模块
 ├── business/         ⑧ 特殊功能模块
 ├── scaffold/         ⑨ 子项目脚手架（new-project）
+├── config/           ⑩ 统一配置目录（engine.json / tasks/*.json / registry.json）
 ├── examples/         可运行示例（demo / usecases / remote 客户端）
 └── task_io_logs/     运行期产物（events.jsonl、jobs.db、日志）
 ```
@@ -57,6 +58,7 @@ task_engine/
 |------|------|
 | 协议无关执行入口 | `transport.py`：`RunRequest` / `RunResult` / `dispatch()` |
 | HTTP 服务端 | `http/api_server.py`、`http/health.py`、`http/sse.py` |
+| 控制与监控面板 | `http/panel.html`（由 `GET /panel` 直接返回，无构建链） |
 
 **边界**：
 - `transport.py` 只做「消息 → 类路径 → 实例化 → 执行」的收敛，三种入口
@@ -160,6 +162,22 @@ logger 名为 `task_engine.adapters`。
 **边界**：脚手架不 import 引擎运行时对象，只依赖 stdlib；模板不是测试
 （`templates/` 已在 ruff 的 `extend-exclude` 中），生成物的正确性由
 `tests/test_scaffold.py` 覆盖（含 `compile()` 与模板默认值一致性）。
+
+### ⑩ `config/` — 统一配置目录
+
+「引擎参数 + 每个任务的参数 + 运行期注册快照」的唯一落点，JSON 格式（stdlib 可写）。
+
+| 内容 | 示例 |
+|------|------|
+| 引擎参数 | `engine.json`（`server` / `runtime` / `execution` / `jobs` / `coordination` / `logging` / `panel` / `external`） |
+| 单任务参数 | `tasks/<name>.json`（`enabled` / `params` / `note` 归用户，元数据由引擎维护） |
+| 运行期快照 | `registry.json`（所有已注册任务 + status / paused / runs / errors） |
+| 读写与校验 | `store.py`（`ConfigStore`：严格校验、原子写、`sync()` 同步动态注册） |
+| 周期同步 | `loop.py`（`ConfigSyncLoop`：1–5s 一次，异常只记录不致命） |
+
+**边界**：`config/` 只被 `run.py`（读参数 / 启动同步）与 `network/http/api_server.py`
+（面板读写配置）依赖，不反向 import 业务或核心运行对象；`tasks/*.json` 与
+`registry.json` 属运行期产物，已在 `.gitignore` 中忽略。
 
 ## 3. 依赖方向
 

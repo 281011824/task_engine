@@ -53,6 +53,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from task_engine import ThreadService
@@ -143,8 +144,21 @@ class APIServer:
         job_max_attempts: int = 3,
         extension_routes: Any = None,
         external_registry: ExternalTaskRegistry | None = None,
+        config_store: Any = None,
+        panel_settings: dict[str, Any] | None = None,
+        engine_info: dict[str, Any] | None = None,
+        engine_control: dict[str, Any] | None = None,
+        service_control: dict[str, Any] | None = None,
     ) -> None:
         self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
+        # 🆕 统一配置目录（None = 未启用面板/配置端点）
+        self._config_store = config_store
+        settings = dict(panel_settings or {})
+        self._panel_enabled = bool(settings.get("enabled", config_store is not None))
+        self._panel_refresh = float(settings.get("refresh_interval", 1.0))
+        self._engine_info = dict(engine_info or {})
+        self._engine_control = dict(engine_control or {})
+        self._service_control = dict(service_control or {})
         # 🆕 外部任务租约表：未注入时自建一份，保证端点始终可用（单机/测试场景）
         self._external = (
             external_registry
@@ -241,6 +255,14 @@ class APIServer:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_text(self, status: int, text: str, content_type: str) -> None:
+                body = text.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -444,6 +466,21 @@ class APIServer:
                         else:
                             self._send_json(200, t)
 
+                # 🆕 统一面板与配置目录
+                elif path in ("/panel", "/panel/"):
+                    server_ref._handle_panel(self)
+
+                elif path == "/api/v1/panel/state":
+                    server_ref._handle_panel_state(self)
+
+                elif path == "/api/v1/config":
+                    server_ref._handle_config(self)
+
+                elif path.startswith("/api/v1/config/tasks/"):
+                    server_ref._handle_config_task(
+                        self, path[len("/api/v1/config/tasks/") :]
+                    )
+
                 # 🆕 /api/v1/external/tasks[/{id}[/commands]] → 外部任务租约
                 elif path == "/api/v1/external/tasks":
                     server_ref._handle_external_list(self)
@@ -518,6 +555,24 @@ class APIServer:
 
                 # 业务扩展路由（自行读取 body）；未命中再走内置路由
                 if server_ref._dispatch_extension(self, path):
+                    return
+
+                # 🆕 配置写入与引擎控制（面板 / 运维脚本共用）
+                if path.startswith("/api/v1/config/tasks/"):
+                    ok, payload = self._read_json()
+                    if not ok:
+                        self._send_json(400, payload)
+                        return
+                    server_ref._handle_config_task_save(
+                        self, path[len("/api/v1/config/tasks/") :], payload
+                    )
+                    return
+                if path in ("/api/v1/engine/stop", "/api/v1/engine/restart"):
+                    server_ref._handle_engine_control(self, path.rsplit("/", 1)[-1])
+                    return
+                if path.startswith("/api/v1/services/") and path.endswith("/restart"):
+                    name = path[len("/api/v1/services/") : -len("/restart")]
+                    server_ref._handle_restart_service(self, name)
                     return
 
                 # 🆕 外部任务租约：注册 / 心跳 / 控制指令（body 均可选，自行读取）
@@ -1058,6 +1113,140 @@ class APIServer:
             return False
         return bool(self._extension_routes.dispatch(handler.command, path, handler))
 
+    # ================================================================== 面板与配置
+    PANEL_FILE = Path(__file__).with_name("panel.html")
+
+    def _handle_panel(self, handler) -> None:
+        """单文件面板：HTML/CSS/JS 全部内嵌，不引入前端构建链。"""
+        if not self._panel_enabled:
+            handler._send_json(404, {"error": "panel disabled"})
+            return
+        try:
+            html = self.PANEL_FILE.read_text(encoding="utf-8")
+        except OSError as exc:
+            handler._send_json(500, {"error": f"panel.html 读取失败：{exc}"})
+            return
+        handler._send_text(200, html, "text/html; charset=utf-8")
+
+    def _panel_state(self) -> dict[str, Any]:
+        with self._list_lock:
+            services = list(self._services)
+        items: list[dict[str, Any]] = []
+        for service in services:
+            try:
+                snapshot = service.snapshot()
+            except Exception as exc:  # 单个任务快照失败不能拖垮整个面板
+                snapshot = {"error": f"{type(exc).__name__}: {exc}"}
+            cls = type(service)
+            items.append(
+                {
+                    "name": service.name,
+                    "class": f"{cls.__module__}.{cls.__name__}",
+                    "execution": getattr(cls, "execution", "auto"),
+                    "alive": service.alive,
+                    **snapshot,
+                }
+            )
+        worker_snapshot = None
+        if self._worker is not None and hasattr(self._worker, "snapshot"):
+            try:
+                worker_snapshot = self._worker.snapshot()
+            except Exception as exc:
+                worker_snapshot = {"error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "engine": {
+                **self._engine_info,
+                "panel": {
+                    "refresh_interval": self._panel_refresh,
+                    "allow_engine_control": bool(self._engine_control),
+                },
+            },
+            "services": items,
+            "external": self._external.snapshot(),
+            "workers": worker_snapshot,
+            "config": self._config_store.snapshot() if self._config_store else None,
+        }
+
+    def _handle_panel_state(self, handler) -> None:
+        if not self._panel_enabled:
+            handler._send_json(404, {"error": "panel disabled"})
+            return
+        handler._send_json(200, self._panel_state())
+
+    def _handle_config(self, handler) -> None:
+        if self._config_store is None:
+            handler._send_json(404, {"error": "config store not configured"})
+            return
+        handler._send_json(200, self._config_store.snapshot())
+
+    def _handle_config_task(self, handler, name: str) -> None:
+        if self._config_store is None:
+            handler._send_json(404, {"error": "config store not configured"})
+            return
+        raw = self._config_store.load_task_raw(name)
+        if raw is None:
+            handler._send_json(404, {"error": "task config not found", "name": name})
+            return
+        handler._send_json(200, raw)
+
+    def _handle_config_task_save(self, handler, name: str, payload: Any) -> None:
+        if self._config_store is None:
+            handler._send_json(404, {"error": "config store not configured"})
+            return
+        if not isinstance(payload, dict):
+            handler._send_json(400, {"error": "payload must be a JSON object"})
+            return
+        try:
+            saved = self._config_store.save_task(name, payload)
+        except Exception as exc:
+            handler._send_json(400, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        logger.info("config updated: %s", name)
+        handler._send_json(200, saved)
+
+    def _handle_engine_control(self, handler, action: str) -> None:
+        if not self._engine_control:
+            handler._send_json(
+                403,
+                {
+                    "error": "engine control disabled（panel.allow_engine_control=false）"
+                },
+            )
+            return
+        callback = self._engine_control.get(action)
+        if callback is None:
+            handler._send_json(400, {"error": f"unsupported action: {action}"})
+            return
+        # 异步执行：先回 202，再走同一套优雅停机/重启路径
+        threading.Thread(target=callback, name=f"engine-{action}", daemon=True).start()
+        handler._send_json(202, {"status": "accepted", "action": action})
+
+    def _handle_restart_service(self, handler, name: str) -> None:
+        """按最新 config/tasks/<name>.json 重建任务（参数调整后生效）。"""
+        callback = self._service_control.get("restart")
+        if callback is None:
+            handler._send_json(403, {"error": "service restart not available"})
+            return
+        try:
+            ok, message = callback(name)
+        except Exception as exc:
+            handler._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        handler._send_json(
+            200 if ok else 400, {"name": name, "ok": ok, "message": message}
+        )
+
+    def _sync_config(self) -> None:
+        """服务增删后立即刷新配置目录（周期同步兜底）。"""
+        if self._config_store is None:
+            return
+        try:
+            with self._list_lock:
+                services = list(self._services)
+            self._config_store.sync(services)
+        except Exception as exc:
+            logger.error("配置同步失败：%s: %s", type(exc).__name__, exc)
+
     # ================================================================== 外部任务租约
     # 外部进程（非本引擎托管）通过心跳租约登记自己；引擎只排队控制指令，
     # 由外部进程拉取执行。判活逻辑在 core/external.py，HTTP 层只做参数校验。
@@ -1492,6 +1681,7 @@ class APIServer:
             return
         with self._list_lock:  # AF-01 fix
             self._services.append(svc)
+        self._sync_config()  # 动态注册立即写入 config/tasks
         handler._send_json(
             201,
             {
@@ -1520,6 +1710,7 @@ class APIServer:
         svc.stop()
         with self._list_lock:  # AF-01 fix
             self._services.remove(svc)
+        self._sync_config()
         handler._send_json(
             200,
             {

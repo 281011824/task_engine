@@ -9,6 +9,7 @@ htmlcov/
 
 # 运行时产物（体积大、含本机环境信息）
 task_io_logs/
+demo_io_logs/
 *.log
 *.pid
 
@@ -25,3 +26,8 @@ Thumbs.db
 .venv/
 venv/
 env/
+
+# 运行期生成的配置快照（任务参数仍可手改，不纳入版本管理）
+config/tasks/*.json
+!config/tasks/README.md
+config/registry.json

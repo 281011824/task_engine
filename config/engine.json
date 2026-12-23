@@ -1,0 +1,51 @@
+{
+  "server": {
+    "http_host": "127.0.0.1",
+    "http_port": 8765,
+    "api_port": 8766,
+    "auth_token": ""
+  },
+  "runtime": {
+    "tasks_package": [
+      "task_engine.tasks"
+    ],
+    "only": "",
+    "watch_dirs": [],
+    "scan_interval": 2.0,
+    "hot_registry": true,
+    "auto_start_new": false
+  },
+  "execution": {
+    "isolation": false,
+    "worker_process": false
+  },
+  "jobs": {
+    "db": "task_io_logs/jobs.db",
+    "concurrency": 8,
+    "lease_seconds": 300.0,
+    "max_attempts": 3
+  },
+  "coordination": {
+    "enabled": false,
+    "redis_url": "",
+    "instance_id": "",
+    "zone": "default",
+    "capacity": 10,
+    "key_prefix": "te"
+  },
+  "logging": {
+    "daemon": false,
+    "log_file": "",
+    "log_max_bytes": 10485760,
+    "log_backups": 5
+  },
+  "panel": {
+    "enabled": true,
+    "refresh_interval": 1.0,
+    "allow_engine_control": true
+  },
+  "external": {
+    "heartbeat_interval": 5.0,
+    "lost_factor": 3.0
+  }
+}

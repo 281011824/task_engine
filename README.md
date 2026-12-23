@@ -47,8 +47,14 @@ task_engine/
 │   ├── transport.py             │   RunRequest / RunResult / dispatch — 协议无关的执行入口
 │   └── http/                    │   stdlib HTTP 服务端
 │       ├── api_server.py        │   APIServer REST 管理 + 业务扩展路由兜底
+│       ├── panel.html           │   单文件控制与监控面板（/panel，零构建）
 │       ├── health.py            │   HealthServer（/health /status /ready /metrics）
 │       └── sse.py               │   通用 SSE 输出工具（不绑定业务字段）
+├── config/                      ← 统一配置目录（引擎参数 + 每任务参数 + 运行期快照）
+│   ├── engine.json              │   引擎参数（server/runtime/execution/jobs/panel...）
+│   ├── tasks/<name>.json        │   每任务 enabled/params/note（运行期自动生成，可手改）
+│   ├── registry.json            │   所有已注册任务 + 实时状态（自动刷新）
+│   └── README.md                │   字段说明与优先级
 ├── tasks/                       ← ③ 任务实例模块（全部继承 ThreadService）
 │   ├── counter_task.py          │   示例：简单计数器（run_count 自增）
 │   ├── weather_task.py          │   示例：需外部依赖 + 异常退避
@@ -109,6 +115,8 @@ task_engine/
 │   ├── test_scaffold.py         ← 脚手架（模板默认值 / 参数优先级 / 两步流程 / 生成物）
 │   ├── test_execution.py        ← 执行载体声明与解析（auto 决策 / 非法声明）
 │   ├── test_external.py         ← 外部任务租约（判活 / 指令队列 / HTTP 端点 / 监控聚合）
+│   ├── test_config.py           ← 配置目录（默认值 / 严格校验 / 参数注入 / 动态同步）
+│   ├── test_panel.py            ← 监控面板（静态页 / 状态聚合 / 配置写入 / 引擎控制）
 │   ├── test_video_reference.py  ← 外部定义、内部引用（只验关系，不启动硬件）
 │   ├── bench_task_engine.py     ← 单进程性能基准（吞吐 / p50 / p95，JSON 输出）
 │   ├── local_task.py            ← 本地 HTTP 客户端演示（4 例）
@@ -152,8 +160,9 @@ flowchart TD
     end
     subgraph PROTO["协议层"]
         TR["network/transport.py<br/>RunRequest · RunResult · dispatch"]
-        HT["network/http/<br/>api_server · health · sse"]
+        HT["network/http/<br/>api_server · health · sse<br/>panel.html 控制台"]
     end
+    CFG["config/<br/>engine.json · tasks/*.json · registry.json"]
     subgraph CORE["核心层 · 零业务 / 零协议"]
         BA["core/base · registry · hot_registry"]
         JQ["core/job_queue · worker · worker_pool"]
@@ -181,6 +190,8 @@ flowchart TD
     HT -->|统一执行入口| TR
     TR -->|实例化并运行| BA
     CO -->|构造 / 收敛本地任务| BA
+    R -->|读取参数 / 同步任务配置| CFG
+    HT -->|面板读写配置| CFG
     T -->|继承| BA
     T -->|消费消息| TR
     S -->|轮询 /status| HT
@@ -247,6 +258,77 @@ make test           # 含 tests/test_pytest_core.py 与 tests/test_coordination.
 > - `python run.py --once` — 跑一轮后退出（迁移验收用）
 > - `python run.py --list-services` — 只列出能发现的任务类型，不启动
 > - `python scripts/monitor.py` — 2s 刷新的简易 TUI 面板（CLI `watch` 更方便）
+
+---
+
+## 🎛️ 统一配置目录与监控面板
+
+### `config/`：所有参数的唯一落点
+
+```
+task_engine/config/
+├── engine.json       # 引擎参数（server / runtime / execution / jobs / ...）
+├── tasks/<name>.json # 每个任务的参数（运行期自动生成，可手改）
+├── registry.json     # 运行期快照：所有已注册任务 + 状态（自动刷新）
+└── README.md         # 字段说明
+```
+
+**优先级：命令行 > `config/engine.json` > 代码内置默认值。** 也支持整体外置：
+
+```bash
+python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFIG_DIR=...
+```
+
+`engine.json` 按分组维护，未知分组/未知键/类型不符会在启动时直接报错（返回码 2），避免拼写错误被静默忽略：
+
+| 分组 | 关键项 |
+|------|--------|
+| `server` | `http_host` / `http_port` / `api_port` / `auth_token` |
+| `runtime` | `tasks_package` / `only` / `watch_dirs` / `scan_interval` / `hot_registry` / `auto_start_new` |
+| `execution` | `isolation`（进程隔离默认值）/ `worker_process` |
+| `jobs` | `db` / `concurrency` / `lease_seconds` / `max_attempts` |
+| `coordination` | `enabled` / `redis_url` / `instance_id` / `zone` / `capacity` / `key_prefix` |
+| `logging` | `daemon` / `log_file` / `log_max_bytes` / `log_backups` |
+| `panel` | `enabled` / `refresh_interval` / `allow_engine_control` |
+| `external` | `heartbeat_interval` / `lost_factor`（外部任务租约） |
+
+`tasks/<name>.json` 中 **`enabled` / `params` / `note` 归你**，其余字段（`module` / `class` / `execution` / 时间戳）由引擎维护：
+
+```jsonc
+{
+  "name": "counter",
+  "enabled": true,              // false = 启动时跳过该任务
+  "params": {"counter_name": "panel"},  // 按构造器签名 / params_schema 注入
+  "note": "本机调试",
+  "source": "discovered"        // discovered=启动时发现，dynamic=运行期注册
+}
+```
+
+- 动态注册（`POST /api/v1/services` 或热发现新增文件）的任务会自动出现在 `config/tasks/`，并标 `source=dynamic`。
+- 引擎每 1–5s 同步一次；参数改动需重启对应任务才生效（面板「重启」或 `POST /api/v1/services/{name}/restart`）。
+- `registry.json` 含每个任务的 `status / paused / runs / errors / interval_seconds`，供面板与外部工具消费。
+
+### `/panel`：浏览器控制台
+
+引擎启动后直接打开 **http://127.0.0.1:8766/panel**（端口随 `api_port`）：
+
+- 顶栏：引擎状态 / 模式 / PID / 端口 / uptime / 配置目录，以及「重启引擎」「停止引擎」。
+- KPI：任务总数、运行中、暂停、累计异常、外部任务、外部失联。
+- 任务页：逐个任务的载体（thread/async/process）、状态、runs / errors / 周期 / 最近结果，支持 **暂停 / 恢复 / 参数编辑（可保存并重启）/ 重启 / 停止**。
+- 外部任务页：租约状态、心跳年龄、runs / errors / 最近结果、注销。
+- 配置页：`engine.json` 只读展示 + `tasks/*.json` 列表 + `registry.json` 快照。
+- 默认 1s 轮询（`panel.refresh_interval` 可调），页面隐藏时自动停轮询；设置 `panel.enabled=false` 可整体关闭。
+
+面板背后的端点（都需要 `X-API-Token`，若配置了 token）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /panel` | 单文件 HTML 控制台 |
+| `GET /api/v1/panel/state` | 引擎 + 服务 + 外部任务 + 配置目录的聚合快照 |
+| `GET /api/v1/config` | `engine.json` + 任务配置 + `registry.json` |
+| `GET/POST /api/v1/config/tasks/{name}` | 读取 / 修改单个任务配置（`enabled` / `params` / `note`） |
+| `POST /api/v1/services/{name}/restart` | 按最新配置重建并启动该任务 |
+| `POST /api/v1/engine/stop` / `.../restart` | 停止 / 重启引擎（`allow_engine_control=false` 时返回 403） |
 
 ---
 

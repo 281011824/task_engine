@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Task Engine · 控制与监控面板</title>
+<style>
+  :root{
+    --bg:#0d1117; --bg-soft:#151b23; --bg-elev:#1a2230; --line:#27303d;
+    --text:#e6edf3; --muted:#8b98a9; --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+    --accent:#58a6ff; --accent-soft:rgba(88,166,255,.14);
+    --radius:10px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}
+  header{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;gap:12px;align-items:center;
+    padding:14px 20px;background:rgba(13,17,23,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+  .brand{font-weight:700;letter-spacing:.04em}
+  .brand .sub{color:var(--muted);font-weight:400;font-size:12px;margin-left:8px}
+  .engine-meta{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px}
+  .engine-meta b{color:var(--text);font-weight:600}
+  .toolbar{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  input,select,textarea,button{font:inherit;color:var(--text)}
+  input,select,textarea{background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:6px 9px}
+  input:focus,select:focus,textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+  button{cursor:pointer;background:var(--bg-elev);border:1px solid var(--line);border-radius:8px;padding:6px 11px}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  button.primary{background:var(--accent-soft);border-color:rgba(88,166,255,.45);color:#cfe4ff}
+  button.danger:hover{border-color:var(--bad);color:var(--bad)}
+  main{padding:18px 20px 48px;max-width:1400px;margin:0 auto}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+  .kpi{background:var(--bg-soft);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
+  .kpi .v{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}
+  .kpi .k{color:var(--muted);font-size:12px}
+  .kpi.bad .v{color:var(--bad)} .kpi.warn .v{color:var(--warn)} .kpi.ok .v{color:var(--ok)}
+  .tabs{display:flex;gap:8px;margin:6px 0 14px}
+  .tabs button{border-radius:999px;padding:6px 14px;color:var(--muted)}
+  .tabs button.active{color:var(--text);border-color:var(--accent);background:var(--accent-soft)}
+  .panel{background:var(--bg-soft);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+  .panel-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line)}
+  .panel-head h2{margin:0;font-size:14px}
+  .panel-head .hint{color:var(--muted);font-size:12px}
+  .panel-head .spacer{margin-left:auto}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--muted);font-size:12px;font-weight:600;background:rgba(255,255,255,.02);position:sticky;top:0}
+  tr:last-child td{border-bottom:none}
+  tbody tr:hover{background:rgba(88,166,255,.05)}
+  .name{font-family:var(--mono);font-weight:600}
+  .muted{color:var(--muted)}
+  .mono{font-family:var(--mono);font-size:12px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--muted)}
+  .dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)} .dot.bad{background:var(--bad)}
+  .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
+  .pill.ok{color:var(--ok);border-color:rgba(63,185,80,.4)}
+  .pill.warn{color:var(--warn);border-color:rgba(210,153,34,.4)}
+  .pill.bad{color:var(--bad);border-color:rgba(248,81,73,.4)}
+  .actions{display:flex;gap:6px;flex-wrap:wrap}
+  .actions button{padding:4px 9px;font-size:12px}
+  .result{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);font-size:12px;color:var(--muted);cursor:pointer}
+  .result.expanded{white-space:pre-wrap;max-height:260px;overflow:auto;color:var(--text)}
+  .empty{padding:28px;text-align:center;color:var(--muted)}
+  .banner{margin-bottom:12px;padding:10px 14px;border-radius:var(--radius);border:1px solid rgba(248,81,73,.45);
+    background:rgba(248,81,73,.08);color:#ffb3ad;font-size:13px}
+  .grid2{display:grid;grid-template-columns:1.15fr .85fr;gap:14px}
+  @media (max-width:980px){.grid2{grid-template-columns:1fr}}
+  pre{margin:0;padding:12px 14px;overflow:auto;max-height:420px;font-family:var(--mono);font-size:12px;color:#c9d5e3}
+  .cfg-row{display:flex;justify-content:space-between;gap:12px;padding:8px 14px;border-bottom:1px solid var(--line)}
+  .cfg-row:last-child{border-bottom:none}
+  .cfg-row .k{font-family:var(--mono);font-size:12px;color:var(--muted)}
+  dialog{background:var(--bg-elev);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:0;width:min(640px,92vw)}
+  dialog::backdrop{background:rgba(0,0,0,.6)}
+  .dlg-head{display:flex;align-items:center;padding:14px 16px;border-bottom:1px solid var(--line)}
+  .dlg-head h3{margin:0;font-size:15px}
+  .dlg-head button{margin-left:auto}
+  .dlg-body{padding:16px;display:grid;gap:12px}
+  .field{display:grid;gap:6px}
+  .field label{font-size:12px;color:var(--muted)}
+  .field textarea{min-height:130px;resize:vertical;font-family:var(--mono);font-size:12px}
+  .dlg-foot{display:flex;gap:8px;justify-content:flex-end;padding:12px 16px;border-top:1px solid var(--line)}
+  .toast{position:fixed;right:18px;bottom:18px;display:grid;gap:8px;z-index:50}
+  .toast div{background:var(--bg-elev);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px;
+    padding:9px 13px;font-size:13px;max-width:420px}
+  .toast div.err{border-left-color:var(--bad)}
+  footer{margin-top:18px;color:var(--muted);font-size:12px;text-align:center}
+  a{color:var(--accent)}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">TASK ENGINE<span class="sub">控制与监控面板</span></div>
+  <div class="engine-meta" id="engine-meta"></div>
+  <div class="toolbar">
+    <input id="token" placeholder="API Token（可选）" autocomplete="off" style="width:170px" />
+    <button id="btn-refresh" title="立即刷新">刷新</button>
+    <button id="btn-restart-engine">重启引擎</button>
+    <button id="btn-stop-engine" class="danger">停止引擎</button>
+  </div>
+</header>
+
+<main>
+  <div id="banner" class="banner" hidden></div>
+  <section class="kpis" id="kpis"></section>
+
+  <nav class="tabs" role="tablist">
+    <button data-tab="tasks" class="active" role="tab">任务</button>
+    <button data-tab="external" role="tab">外部任务</button>
+    <button data-tab="config" role="tab">配置目录</button>
+  </nav>
+
+  <section id="tab-tasks">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>运行中的服务</h2>
+        <span class="hint" id="task-hint"></span>
+        <span class="spacer"></span>
+        <button id="btn-add-task" class="primary">启动新任务</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>任务</th><th>载体</th><th>状态</th><th>runs</th><th>errors</th>
+            <th>周期</th><th>最近结果</th><th style="width:250px">操作</th>
+          </tr>
+        </thead>
+        <tbody id="task-rows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-external" hidden>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>外部任务租约</h2>
+        <span class="hint">心跳超过 3 个周期未刷新即标记 lost；引擎不会自动重启外部进程</span>
+      </div>
+      <table>
+        <thead><tr><th>任务</th><th>状态</th><th>心跳年龄</th><th>runs</th><th>errors</th><th>最近结果</th><th></th></tr></thead>
+        <tbody id="external-rows"><tr><td colspan="7" class="empty">暂无外部任务</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-config" hidden>
+    <div class="grid2">
+      <div class="panel">
+        <div class="panel-head"><h2>config/engine.json</h2><span class="hint" id="cfg-path"></span></div>
+        <pre id="engine-json">加载中…</pre>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>任务配置</h2><span class="hint">tasks/*.json（可点「参数」修改）</span></div>
+        <div id="task-config-list"><div class="empty">加载中…</div></div>
+      </div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <div class="panel-head"><h2>动态注册快照 registry.json</h2><span class="hint" id="registry-meta"></span></div>
+      <pre id="registry-json">加载中…</pre>
+    </div>
+  </section>
+
+  <footer>数据每 <span id="refresh-interval">1</span> 秒刷新 · 控制操作即时生效 · 配置写入 config/tasks/</footer>
+</main>
+
+<dialog id="dlg-params">
+  <div class="dlg-head"><h3 id="params-title">任务参数</h3><button data-close>关闭</button></div>
+  <div class="dlg-body">
+    <div class="field">
+      <label>params（JSON 对象，按任务签名或 params_schema 校验）</label>
+      <textarea id="params-json">{}</textarea>
+    </div>
+    <div class="field">
+      <label>备注 note（可选）</label>
+      <input id="params-note" />
+    </div>
+    <label class="muted"><input type="checkbox" id="params-restart" checked /> 保存后立即重启该任务</label>
+  </div>
+  <div class="dlg-foot">
+    <button data-close>取消</button>
+    <button class="primary" id="params-save">保存</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-add">
+  <div class="dlg-head"><h3>启动新任务</h3><button data-close>关闭</button></div>
+  <div class="dlg-body">
+    <div class="field">
+      <label>任务类</label>
+      <select id="add-class"><option value="">加载中…</option></select>
+    </div>
+    <div class="field">
+      <label>实例名（留空用类默认 name）</label>
+      <input id="add-name" placeholder="例如 video_camera" />
+    </div>
+    <div class="field">
+      <label>kwargs（JSON 对象，可留空）</label>
+      <textarea id="add-kwargs">{}</textarea>
+    </div>
+  </div>
+  <div class="dlg-foot">
+    <button data-close>取消</button>
+    <button class="primary" id="add-submit">启动</button>
+  </div>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (sel) => document.querySelector(sel);
+  const state = { data: null, timer: null, editing: null, taskTypes: [] };
+  const tokenInput = $("#token");
+  tokenInput.value = localStorage.getItem("task_engine_token") || "";
+  tokenInput.addEventListener("change", () => {
+    localStorage.setItem("task_engine_token", tokenInput.value.trim());
+    refresh();
+  });
+
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+  ));
+
+  function toast(message, isError) {
+    const node = document.createElement("div");
+    if (isError) node.className = "err";
+    node.textContent = message;
+    $("#toast").appendChild(node);
+    setTimeout(() => node.remove(), 4200);
+  }
+
+  async function api(path, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    const token = tokenInput.value.trim();
+    if (token) headers["X-API-Token"] = token;
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    const response = await fetch(path, { ...options, headers });
+    const text = await response.text();
+    let payload = null;
+    try { payload = text ? JSON.parse(text) : null; } catch (_) { payload = { raw: text }; }
+    if (!response.ok) {
+      const message = (payload && (payload.error || payload.hint)) || `HTTP ${response.status}`;
+      throw new Error(message);
+    }
+    return payload;
+  }
+
+  function setBanner(message) {
+    const banner = $("#banner");
+    banner.hidden = !message;
+    banner.textContent = message || "";
+  }
+
+  const fmtDuration = (seconds) => {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+    return h ? `${h}h${m}m` : m ? `${m}m${s}s` : `${s}s`;
+  };
+
+  function engineMeta() {
+    const info = (state.data && state.data.engine) || {};
+    const uptime = info.started_at ? fmtDuration(Date.now() / 1000 - info.started_at) : "—";
+    const apiPort = info.api_port || location.port;
+    $("#engine-meta").innerHTML = [
+      `<span>状态 <b style="color:var(--ok)">运行中</b></span>`,
+      `<span>模式 <b>${esc(info.mode || "single")}</b></span>`,
+      `<span>PID <b>${esc(info.pid || "—")}</b></span>`,
+      `<span>API <b>${esc(location.hostname)}:${esc(apiPort)}</b></span>`,
+      `<span>已运行 <b>${uptime}</b></span>`,
+      `<span>配置 <b class="mono">${esc(info.config_root || "—")}</b></span>`,
+    ].join("");
+  }
+
+  function renderKpis() {
+    const data = state.data;
+    const services = data.services || [];
+    const alive = services.filter((s) => s.alive).length;
+    const paused = services.filter((s) => s.paused).length;
+    const errors = services.reduce((sum, s) => sum + (s.errors || 0), 0);
+    const external = data.external || { count: 0, lost: 0, alive: 0 };
+    const cards = [
+      ["任务总数", services.length, ""],
+      ["运行中", alive, alive ? "ok" : "bad"],
+      ["已暂停", paused, paused ? "warn" : ""],
+      ["累计异常", errors, errors ? "bad" : ""],
+      ["外部任务", `${external.alive || 0}/${external.count || 0}`, external.lost ? "warn" : ""],
+      ["外部失联", external.lost || 0, external.lost ? "bad" : ""],
+    ];
+    $("#kpis").innerHTML = cards.map(([label, value, tone]) => `
+      <div class="kpi ${tone}"><div class="v">${esc(value)}</div><div class="k">${esc(label)}</div></div>
+    `).join("");
+  }
+
+  const stateLabel = (svc) => {
+    if (!svc.alive) return ["已停止", "bad"];
+    if (svc.paused) return ["已暂停", "warn"];
+    if (svc.error) return ["快照异常", "bad"];
+    return ["运行中", "ok"];
+  };
+
+  function renderTasks() {
+    const services = (state.data && state.data.services) || [];
+    $("#task-hint").textContent = `${services.length} 个服务 · 数据每秒刷新`;
+    if (!services.length) {
+      $("#task-rows").innerHTML = '<tr><td colspan="8" class="empty">引擎里还没有任务</td></tr>';
+      return;
+    }
+    $("#task-rows").innerHTML = services.map((svc) => {
+      const [label, tone] = stateLabel(svc);
+      const result = svc.last_result === undefined ? "" : JSON.stringify(svc.last_result);
+      const paused = Boolean(svc.paused);
+      return `<tr>
+        <td><div class="name">${esc(svc.name)}</div><div class="muted mono">${esc(svc.class || "")}</div></td>
+        <td><span class="pill">${esc(svc.execution || "auto")}</span></td>
+        <td><span class="dot ${tone}"></span>${label}</td>
+        <td class="mono">${esc(svc.runs ?? 0)}</td>
+        <td class="mono" style="color:${svc.errors ? "var(--bad)" : "inherit"}">${esc(svc.errors ?? 0)}</td>
+        <td class="mono">${svc.interval_seconds ? esc(svc.interval_seconds) + "s" : "—"}</td>
+        <td><div class="result" data-result title="${esc(result)}">${esc(result || "—")}</div></td>
+        <td><div class="actions">
+          <button data-act="pause" data-name="${esc(svc.name)}">${paused ? "恢复" : "暂停"}</button>
+          <button data-act="params" data-name="${esc(svc.name)}">参数</button>
+          <button data-act="restart" data-name="${esc(svc.name)}">重启</button>
+          <button data-act="stop" data-name="${esc(svc.name)}" class="danger">停止</button>
+        </div></td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderExternal() {
+    const external = (state.data && state.data.external) || { tasks: [] };
+    const tasks = external.tasks || [];
+    if (!tasks.length) {
+      $("#external-rows").innerHTML = '<tr><td colspan="7" class="empty">暂无外部任务（通过 POST /api/v1/external/tasks 注册）</td></tr>';
+      return;
+    }
+    $("#external-rows").innerHTML = tasks.map((task) => {
+      const tone = task.status === "lost" ? "bad" : task.status === "paused" ? "warn" : "ok";
+      return `<tr>
+        <td><div class="name">${esc(task.name)}</div><div class="muted mono">${esc((task.task_id || "").slice(0, 8))}</div></td>
+        <td><span class="pill ${tone}">${esc(task.status)}</span></td>
+        <td class="mono">${esc(task.heartbeat_age_seconds)}s</td>
+        <td class="mono">${esc(task.runs ?? 0)}</td>
+        <td class="mono" style="color:${task.errors ? "var(--bad)" : "inherit"}">${esc(task.errors ?? 0)}</td>
+        <td><div class="result" title="${esc(JSON.stringify(task.last_result || null))}">${esc(JSON.stringify(task.last_result || null))}</div></td>
+        <td><button data-ext="delete" data-id="${esc(task.task_id)}" class="danger">注销</button></td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderConfig() {
+    const config = (state.data && state.data.config) || null;
+    if (!config) {
+      $("#engine-json").textContent = "未启用配置目录";
+      $("#task-config-list").innerHTML = '<div class="empty">未启用配置目录</div>';
+      $("#registry-json").textContent = "";
+      return;
+    }
+    $("#cfg-path").textContent = config.root || "";
+    $("#engine-json").textContent = JSON.stringify(config.engine || {}, null, 2);
+    const tasks = config.tasks || [];
+    $("#task-config-list").innerHTML = tasks.length ? tasks.map((task) => `
+      <div class="cfg-row">
+        <div>
+          <div class="name">${esc(task.name)}</div>
+          <div class="muted mono">${esc(task.module || "")}.${esc(task.class || "")} · ${esc(task.execution || "")}</div>
+        </div>
+        <div class="actions">
+          <span class="pill ${task.enabled === false ? "bad" : "ok"}">${task.enabled === false ? "disabled" : "enabled"}</span>
+          <button data-edit="${esc(task.name)}">参数</button>
+        </div>
+      </div>
+    `).join("") : '<div class="empty">config/tasks/ 还是空的</div>';
+    const registry = config.registry || { tasks: [] };
+    $("#registry-meta").textContent = `generated_at ${registry.generated_at || "—"} · ${registry.count || 0} 条`;
+    $("#registry-json").textContent = JSON.stringify(registry, null, 2);
+  }
+
+  function render() {
+    engineMeta();
+    renderKpis();
+    renderTasks();
+    renderExternal();
+    renderConfig();
+    const interval = (state.data && state.data.engine && state.data.engine.panel && state.data.engine.panel.refresh_interval) || 1;
+    $("#refresh-interval").textContent = interval;
+    const canControl = !state.data || !state.data.engine.panel || state.data.engine.panel.allow_engine_control;
+    $("#btn-stop-engine").disabled = !canControl;
+    $("#btn-restart-engine").disabled = !canControl;
+  }
+
+  async function refresh() {
+    try {
+      state.data = await api("/api/v1/panel/state");
+      setBanner("");
+      render();
+    } catch (error) {
+      setBanner(`无法获取引擎状态：${error.message}（引擎可能已停止，或 token 不正确）`);
+    }
+    schedule();
+  }
+
+  function schedule() {
+    clearTimeout(state.timer);
+    const seconds = (state.data && state.data.engine && state.data.engine.panel && state.data.engine.panel.refresh_interval) || 1;
+    state.timer = setTimeout(refresh, Math.max(0.5, seconds) * 1000);
+  }
+
+  async function act(name, action) {
+    if (action === "pause" || action === "resume") {
+      await api(`/api/v1/services/${encodeURIComponent(name)}/${action}`, { method: "POST" });
+      toast(`${name} 已${action === "pause" ? "暂停" : "恢复"}`);
+    } else if (action === "stop") {
+      if (!confirm(`停止并移除任务「${name}」？`)) return;
+      await api(`/api/v1/services/${encodeURIComponent(name)}`, { method: "DELETE" });
+      toast(`${name} 已停止`);
+    } else if (action === "restart") {
+      const result = await api(`/api/v1/services/${encodeURIComponent(name)}/restart`, { method: "POST" });
+      toast(result.message || `${name} 已重启`);
+    }
+    refresh();
+  }
+
+  function openParams(name, configTask) {
+    state.editing = name;
+    $("#params-title").textContent = `参数 · ${name}`;
+    const params = (configTask && configTask.params) || {};
+    $("#params-json").value = JSON.stringify(params, null, 2);
+    $("#params-note").value = (configTask && configTask.note) || "";
+    $("#dlg-params").showModal();
+  }
+
+  async function editParams(name) {
+    try {
+      const configTask = await api(`/api/v1/config/tasks/${encodeURIComponent(name)}`);
+      openParams(name, configTask);
+    } catch (error) {
+      // 配置文件尚未生成（刚启动的任务）：以空参数打开
+      openParams(name, { params: {} });
+    }
+  }
+
+  async function saveParams() {
+    const name = state.editing;
+    let params;
+    try {
+      params = JSON.parse($("#params-json").value || "{}");
+    } catch (error) {
+      toast(`params 不是合法 JSON：${error.message}`, true);
+      return;
+    }
+    if (typeof params !== "object" || Array.isArray(params) || params === null) {
+      toast("params 必须是 JSON 对象", true);
+      return;
+    }
+    try {
+      await api(`/api/v1/config/tasks/${encodeURIComponent(name)}`, {
+        method: "POST",
+        body: JSON.stringify({ params, note: $("#params-note").value }),
+      });
+      toast(`${name} 参数已保存`);
+      $("#dlg-params").close();
+      if ($("#params-restart").checked) {
+        const result = await api(`/api/v1/services/${encodeURIComponent(name)}/restart`, { method: "POST" });
+        toast(result.message || "任务已重启");
+      }
+      refresh();
+    } catch (error) {
+      toast(`保存失败：${error.message}`, true);
+    }
+  }
+
+  async function loadTaskTypes() {
+    try {
+      const payload = await api("/api/v1/task-types");
+      const types = payload.task_types || [];
+      state.taskTypes = types;
+      const options = types.map((item) => {
+        const classPath = item.module && item.class_name ? `${item.module}.${item.class_name}` : (item.name || "");
+        const label = item.name || classPath;
+        return `<option value="${esc(classPath)}">${esc(label)}${item.version ? " · v" + esc(item.version) : ""}</option>`;
+      });
+      $("#add-class").innerHTML = options.length ? options.join("") : '<option value="">没有可远程启动的任务类</option>';
+    } catch (error) {
+      $("#add-class").innerHTML = '<option value="">请手动填写任务类</option>';
+    }
+  }
+
+  async function submitAdd() {
+    const classPath = $("#add-class").value.trim();
+    if (!classPath) { toast("请选择任务类", true); return; }
+    let kwargs;
+    try { kwargs = JSON.parse($("#add-kwargs").value || "{}"); }
+    catch (error) { toast(`kwargs 不是合法 JSON：${error.message}`, true); return; }
+    const name = $("#add-name").value.trim();
+    try {
+      await api("/api/v1/services", {
+        method: "POST",
+        body: JSON.stringify({ class: classPath, name: name || undefined, kwargs }),
+      });
+      toast(`已启动 ${name || classPath}`);
+      $("#dlg-add").close();
+      refresh();
+    } catch (error) {
+      toast(`启动失败：${error.message}`, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- 事件绑定
+  document.querySelectorAll("[data-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b === button));
+      ["tasks", "external", "config"].forEach((tab) => {
+        document.getElementById(`tab-${tab}`).hidden = tab !== button.dataset.tab;
+      });
+    });
+  });
+
+  $("#task-rows").addEventListener("click", async (event) => {
+    const result = event.target.closest("[data-result]");
+    if (result) { result.classList.toggle("expanded"); return; }
+    const button = event.target.closest("button[data-act]");
+    if (!button) return;
+    const { act: action, name } = button.dataset;
+    if (action === "params") { editParams(name); return; }
+    try {
+      if (action === "pause") {
+        const svc = state.data.services.find((item) => item.name === name);
+        await act(name, svc && svc.paused ? "resume" : "pause");
+      } else {
+        await act(name, action);
+      }
+    } catch (error) { toast(`操作失败：${error.message}`, true); }
+  });
+
+  $("#external-rows").addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-ext]");
+    if (!button) return;
+    if (!confirm("注销该外部任务租约？外部进程仍会继续运行。")) return;
+    try {
+      await api(`/api/v1/external/tasks/${encodeURIComponent(button.dataset.id)}`, { method: "DELETE" });
+      toast("租约已注销");
+      refresh();
+    } catch (error) { toast(`注销失败：${error.message}`, true); }
+  });
+
+  $("#task-config-list").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-edit]");
+    if (button) editParams(button.dataset.edit);
+  });
+
+  $("#params-save").addEventListener("click", saveParams);
+  $("#btn-add-task").addEventListener("click", async () => {
+    $("#dlg-add").showModal();
+    await loadTaskTypes();
+  });
+  $("#add-submit").addEventListener("click", submitAdd);
+  $("#btn-refresh").addEventListener("click", refresh);
+
+  $("#btn-stop-engine").addEventListener("click", async () => {
+    if (!confirm("停止引擎？面板将随之不可用。")) return;
+    try { await api("/api/v1/engine/stop", { method: "POST" }); toast("已请求停止引擎"); }
+    catch (error) { toast(`停止失败：${error.message}`, true); }
+  });
+  $("#btn-restart-engine").addEventListener("click", async () => {
+    if (!confirm("重启引擎？任务会中断并重新拉起。")) return;
+    try { await api("/api/v1/engine/restart", { method: "POST" }); toast("已请求重启，约 3 秒后自动恢复"); }
+    catch (error) { toast(`重启失败：${error.message}`, true); }
+  });
+
+  document.querySelectorAll("[data-close]").forEach((button) => {
+    button.addEventListener("click", () => button.closest("dialog").close());
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearTimeout(state.timer);
+    else schedule();
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>
