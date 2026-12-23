@@ -354,16 +354,31 @@ python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFI
 
 一条命令产出「可被引擎直接加载」的项目骨架：`config.py` + `app.py` + `tasks/` + `services/` + `tests/` + `scripts/smoke.py` + `Makefile`。
 
-**方式 A：两步（推荐）——先出配置，改完再生成代码**
+**方式 A：两步（推荐）——先出配置，改完在项目目录里就地生成**
 
 ```bash
-# 1) 在 task_engine 同级目录创建待配置项目：只有 <项目名>/project.cfg
+# 1) 在 task_engine 同级目录创建待配置项目：project.cfg + scaffold.py
 python cli.py new-project video_task --init-config
 #    输出：/opt/plugins/video_task/project.cfg（含全部参数与注释）
+#          /opt/plugins/video_task/scaffold.py（就地生成入口，已记录引擎绝对路径）
 
 # 2) 按需编辑 project.cfg（tasks / mode / 端口 / [engine] path ...）
 
-# 3) 原地生成完整代码；已存在的 project.cfg 与已生成文件默认不覆盖
+# 3) 直接进项目目录生成，不用回 task_engine、不用设 PYTHONPATH
+cd /opt/plugins/video_task && python3 scaffold.py
+#    已存在的 project.cfg / 手改过的文件默认不覆盖；加 --with-overwrite 强制刷新
+```
+
+`scaffold.py` 只是几十行的自举脚本：先找 `TASK_ENGINE_HOME`，再找生成时记录的引擎目录，最后沿上级目录找同级 `task_engine/`，找到后把 `--config project.cfg --dir <项目父目录>` 透传给 `new-project`。引擎挪过位置时：
+
+```bash
+TASK_ENGINE_HOME=/new/path/task_engine python3 scaffold.py
+```
+
+多余参数原样透传，例如 `python3 scaffold.py --dry-run`、`python3 scaffold.py --with-overwrite`。
+用不到也可以直接删掉它，回到方式 A' 从引擎侧生成：
+
+```bash
 python cli.py new-project --config /opt/plugins/video_task/project.cfg
 ```
 
@@ -383,12 +398,13 @@ python cli.py new-project --name demo --with-overwrite # 强制刷新模板文�
 
 要点：
 - 默认父目录是 **task_engine 的同级目录**，可用 `--dir` 指定；
+- `--init-config` 会同时写出 `project.cfg` 与 `scaffold.py`，后者让生成这一步可以在项目目录里完成；
 - `--config <项目名>/project.cfg` 会识别「配置文件所在目录名 == 项目名」并原地构建；
 - 生成只补齐缺失文件，配置与手改过的代码不会被悄悄覆盖；
 - 生成后在项目里 `make check` / `make up` / `make smoke` 即可验证；
 - `--execution inline`（默认）生成 `app.py`，任务注册进引擎；`--execution external`
   生成 `run.py` + `client.py`，任务跑在独立进程但通过心跳被引擎监控（见下节）；
-- 单测在 `tests/test_scaffold.py`（模板默认值一致性、优先级、两步流程、生成物可被 `discover_services` 发现）。
+- 单测在 `tests/test_scaffold.py`（模板默认值一致性、优先级、两步流程、就地生成入口的子进程执行与幂等）。
 
 ### 任务跑在哪：`execution` 声明与执行载体
 

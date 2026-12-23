@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -388,15 +390,68 @@ def test_init_config_writes_file(tmp_path: Path) -> None:
 
 # --------------------------------------------------- 两步流程：先配置，后生成代码
 def test_init_config_creates_pending_project_only(tmp_path: Path) -> None:
-    """裸 --init-config：只建目录 + project.cfg，不生成任何代码。"""
+    """裸 --init-config：只建目录 + project.cfg + 就地生成入口，不生成业务代码。"""
     name = unique_name("pending")
 
     assert scaffold_main(["--name", name, "--dir", str(tmp_path), "--init-config"]) == 0
 
     root = tmp_path / name
     files = sorted(p.name for p in root.iterdir())
-    assert files == ["project.cfg"]
+    assert files == ["project.cfg", "scaffold.py"]
     assert config_file.load_file(root / "project.cfg")["name"] == name
+
+
+def test_in_place_runner_generates_project_from_its_own_dir(tmp_path: Path) -> None:
+    """改完配置后在项目目录里 `python3 scaffold.py` 就地生成全部代码。"""
+    name = unique_name("inplace")
+    assert scaffold_main(["--name", name, "--dir", str(tmp_path), "--init-config"]) == 0
+    root = tmp_path / name
+
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    first = subprocess.run(
+        [sys.executable, "scaffold.py"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert (root / "__main__.py").is_file()
+    assert (root / "tasks").is_dir()
+    assert config_file.load_file(root / "project.cfg")["name"] == name
+
+    # 二次执行：已存在文件保留而不是报错，配置不被覆盖
+    second = subprocess.run(
+        [sys.executable, "scaffold.py"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "已跳过" in second.stdout
+
+
+def test_in_place_runner_forwards_extra_args(tmp_path: Path) -> None:
+    """`python3 scaffold.py --dry-run` 透传给 new-project，不落盘。"""
+    name = unique_name("inplace_dry")
+    assert scaffold_main(["--name", name, "--dir", str(tmp_path), "--init-config"]) == 0
+    root = tmp_path / name
+
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "scaffold.py", "--dry-run"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "计划生成" in proc.stdout
+    assert not (root / "__main__.py").exists()
 
 
 def test_init_config_defaults_to_engine_parent(

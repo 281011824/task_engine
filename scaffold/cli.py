@@ -5,7 +5,9 @@
     python cli.py new-project --name demo --tasks detect,report
     python cli.py new-project --config project.cfg [--name other] [--http-port 9001]
 
-``--init-config`` 用于写出带注释的完整配置模板。
+``--init-config`` 用于写出带注释的完整配置模板。裸用它（``new-project demo --init-config``）
+还会在项目目录里放一个 ``scaffold.py``：改完配置后 ``cd demo && python3 scaffold.py``
+就地生成全部文件，不必回到 task_engine 目录、也不用设 ``PYTHONPATH``。
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from . import config_file, generator
+from . import bootstrap, config_file, generator
 from .config_file import ConfigError
 from .spec import (
     EXECUTIONS,
@@ -38,6 +40,8 @@ CONFIG_TEMPLATE_NAME = "project.cfg"
 AUTO_PROJECT = "__auto_project__"
 # 默认父目录 = task_engine 的同级目录（scaffold → task_engine → 上一级）
 ENGINE_PARENT = Path(__file__).resolve().parents[2]
+# task_engine 包目录本身（--init-config 写出的 scaffold.py 里记录它）
+ENGINE_DIR = Path(__file__).resolve().parents[1]
 
 
 def _add_toggle(
@@ -74,12 +78,13 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""
 两种用法：
-  A. 两步（推荐）——先生成目录与配置，改完再生成代码
+  A. 两步（推荐）——先生成目录与配置，改完在项目目录里就地生成代码
      python cli.py new-project video_task --init-config
-        → 创建 {ENGINE_PARENT}/video_task/ 并写入其中的 project.cfg（只有配置）
+        → 创建 {ENGINE_PARENT}/video_task/，写入 project.cfg 与 scaffold.py
      编辑 video_task/project.cfg
-     python cli.py new-project --config video_task/project.cfg
+     cd video_task && python3 scaffold.py
         → 原地生成完整代码（已存在的 project.cfg 不会被覆盖）
+     （也可以在 task_engine 里跑 python cli.py new-project --config video_task/project.cfg）
 
   B. 一步——全部用命令行参数
      python cli.py new-project video_task --tasks detect,report --mode tick
@@ -196,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
         const=AUTO_PROJECT,
         default=None,
         metavar="PATH",
-        help="创建待配置项目目录（只含 project.cfg）；传具体路径写单文件，传 - 打印到终端",
+        help="创建待配置项目目录（project.cfg + 就地生成入口 scaffold.py）；传具体路径写单文件，传 - 打印到终端",
     )
     return parser
 
@@ -407,9 +412,25 @@ def _create_pending_project(args: argparse.Namespace) -> int:
 
     print(f"✅ 已创建待配置项目目录：{spec.root}")
     print(f"   ✓ {config_path}（含全部参数与注释）")
+    runner = spec.root / bootstrap.BOOTSTRAP_NAME
+    try:
+        wrote = bootstrap.write_runner(
+            runner, engine_dir=ENGINE_DIR, overwrite=bool(args.overwrite)
+        )
+    except OSError as exc:
+        _print_errors("就地生成入口未写出", [str(exc)])
+        return EXIT_IO
+    if wrote:
+        print(f"   ✓ {runner}（就地生成入口，已记录引擎路径 {ENGINE_DIR}）")
+    else:
+        print(f"   · {runner} 已存在，保留原文件（--with-overwrite 可重写）")
+
     print("\n下一步：")
     print("  1) 按需修改该文件（tasks / mode / http_port / engine.path ...）")
-    print(f"  2) {PROG} --config {config_path}")
+    print(
+        f"  2) cd {spec.root} && python3 {bootstrap.BOOTSTRAP_NAME}   # 就地生成全部代码"
+    )
+    print(f"     （等价于在 task_engine 里跑 {PROG} --config {config_path}）")
     return EXIT_OK
 
 
