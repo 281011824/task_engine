@@ -439,6 +439,54 @@ class TestJobQueueTerminalPruneAndRecovery:
         finally:
             store.close()
 
+    def test_failure_backoff_blocks_reclaim_then_dead_letters(self, tmp_path):
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            job_id = store.enqueue(class_path="x.Job", max_attempts=2)
+            claimed = store.claim("worker-a", 60)
+            assert claimed is not None and claimed["id"] == job_id
+            assert (
+                store.fail(job_id, claimed["lease_token"], "ValueError", "boom")
+                == "pending"
+            )
+            # 退避窗口内领不到（2**0 * 5s）
+            assert store.claim("worker-a", 60) is None
+
+            store._conn.execute(
+                "UPDATE jobs SET available_at = 0 WHERE id = ?", (job_id,)
+            )
+            store._conn.commit()
+            claimed = store.claim("worker-a", 60)
+            assert claimed is not None and claimed["id"] == job_id
+            assert (
+                store.fail(job_id, claimed["lease_token"], "ValueError", "boom")
+                == "dead"
+            )
+            assert store.get(job_id)["status"] == "error"
+
+            assert store.requeue(job_id) is True  # 人工重放死信
+            assert store.get(job_id)["status"] == "pending"
+            assert store.get(job_id)["attempts"] == 0
+        finally:
+            store.close()
+
+    def test_recover_expired_requeues_stale_lease(self, tmp_path):
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            job_id = store.enqueue(class_path="x.Job", max_attempts=2)
+            claimed = store.claim("worker-a", 0.01)
+            assert claimed is not None and claimed["id"] == job_id
+            time.sleep(0.05)
+            assert store.recover_expired() == [job_id]
+            row = store.get(job_id)
+            assert row["status"] == "pending"
+            error_type = store._conn.execute(
+                "SELECT error_type FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()[0]
+            assert error_type == "LeaseExpired"
+        finally:
+            store.close()
+
     def test_recover_on_start_can_be_disabled_for_shared_db(
         self, tmp_path, monkeypatch
     ):

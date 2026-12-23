@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -85,52 +86,80 @@ def _positive(value: Any, name: str) -> float:
     return number
 
 
-def parse_rule(payload: dict[str, Any]) -> Rule:
-    """校验并构造规则；错误信息直接暴露给调用方（API 400）。"""
-    if not isinstance(payload, dict):
-        raise TypeError("rule payload must be an object")
+def _optional_number(payload: dict[str, Any], key: str) -> float | None:
+    raw = payload.get(key)
+    return None if raw is None else _positive(raw, key)
+
+
+def _symbol(payload: dict[str, Any]) -> str:
     symbol = str(payload.get("symbol") or "").strip()
     if not symbol:
         raise ValueError("symbol is required")
-    account = str(payload.get("account") or "default").strip()
+    return symbol
+
+
+def _side(payload: dict[str, Any]) -> str:
     side = str(payload.get("side") or "").lower()
     if side not in _SIDES:
         raise ValueError(f"side must be one of {list(_SIDES)}")
-    qty = _positive(payload.get("qty"), "qty")
-    entry_price = _positive(payload.get("entry_price"), "entry_price")
+    return side
 
-    stop_loss = payload.get("stop_loss")
-    take_profit = payload.get("take_profit")
-    trailing = payload.get("trailing_distance")
-    stop_loss = _positive(stop_loss, "stop_loss") if stop_loss is not None else None
-    take_profit = (
-        _positive(take_profit, "take_profit") if take_profit is not None else None
-    )
-    trailing = (
-        _positive(trailing, "trailing_distance") if trailing is not None else None
-    )
+
+# 止损/止盈相对入场价的方向：用数据描述四条约束，避免四份 if 分叉。
+# key=(side, kind)，value=(比较函数, 错误信息)。
+_BAND_CHECKS: dict[tuple[str, str], tuple[Callable[[float, float], bool], str]] = {
+    ("long", "stop_loss"): (
+        lambda value, entry: value < entry,
+        "long stop_loss must be below entry_price",
+    ),
+    ("long", "take_profit"): (
+        lambda value, entry: value > entry,
+        "long take_profit must be above entry_price",
+    ),
+    ("short", "stop_loss"): (
+        lambda value, entry: value > entry,
+        "short stop_loss must be above entry_price",
+    ),
+    ("short", "take_profit"): (
+        lambda value, entry: value < entry,
+        "short take_profit must be below entry_price",
+    ),
+}
+
+
+def _check_band(side: str, kind: str, value: float | None, entry_price: float) -> None:
+    if value is None:
+        return
+    ok, message = _BAND_CHECKS[(side, kind)]
+    if not ok(value, entry_price):
+        raise ValueError(message)
+
+
+def parse_rule(payload: dict[str, Any]) -> Rule:
+    """校验并构造规则；错误信息直接暴露给调用方（API 400）。
+
+    规则解析是资金边界：字段与方向约束都集中在这里，单测逐条固化。
+    """
+    if not isinstance(payload, dict):
+        raise TypeError("rule payload must be an object")
+    side = _side(payload)
+    entry_price = _positive(payload.get("entry_price"), "entry_price")
+    stop_loss = _optional_number(payload, "stop_loss")
+    take_profit = _optional_number(payload, "take_profit")
+    trailing = _optional_number(payload, "trailing_distance")
     if stop_loss is None and take_profit is None and trailing is None:
         raise ValueError(
             "need at least one of stop_loss / take_profit / trailing_distance"
         )
-
-    if side == "long":
-        if stop_loss is not None and stop_loss >= entry_price:
-            raise ValueError("long stop_loss must be below entry_price")
-        if take_profit is not None and take_profit <= entry_price:
-            raise ValueError("long take_profit must be above entry_price")
-    else:
-        if stop_loss is not None and stop_loss <= entry_price:
-            raise ValueError("short stop_loss must be above entry_price")
-        if take_profit is not None and take_profit >= entry_price:
-            raise ValueError("short take_profit must be below entry_price")
+    _check_band(side, "stop_loss", stop_loss, entry_price)
+    _check_band(side, "take_profit", take_profit, entry_price)
 
     return Rule(
         rule_id=str(payload.get("rule_id") or uuid.uuid4().hex),
-        account=account,
-        symbol=symbol,
+        account=str(payload.get("account") or "default").strip(),
+        symbol=_symbol(payload),
         side=side,
-        qty=qty,
+        qty=_positive(payload.get("qty"), "qty"),
         entry_price=entry_price,
         stop_loss=stop_loss,
         take_profit=take_profit,

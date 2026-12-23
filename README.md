@@ -1283,6 +1283,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 | `DELETE /api/v1/trading/rules/{id}` | 删除规则 |
 | `GET /api/v1/trading/state` | 运行状态（feed 状态、决策数、队列深度、是否 dry-run） |
 | `POST /api/v1/trading/halt` / `resume` | 刹车 / 恢复 |
+| `POST /api/v1/trading/rearm` | 运维显式复位已触发的规则（body `{"rule_id": "..."}`，未知规则 404） |
 | `GET /api/v1/stream/ticks?symbols=A,B` | tick SSE（按 symbol 合并） |
 | `GET /api/v1/stream/orders?client_id=acc&last_event_id=n` | 订单事件 SSE（可重放） |
 
@@ -1292,6 +1293,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 - 订单发送走有界队列（默认 1000）+ 每秒限速（默认 50）；队列满或 Redis 写失败立即 `halt`，不静默丢单。
 - `client_order_id = intent_id`，且 `intent_id = sha256(rule_id|rule.created_at|触发原因)[:32]`：规则是「触发一次即转 triggered」的状态机，因此同一规则实例同一原因在崩溃重放后得到同一个 ID，网关侧可幂等去重；`created_at` 保证删除后重建的同名规则不会撞旧键。执行器另有一层进程内 intent_id 去重（窗口 4096），重复提交不会二次入队。
 - 规则只有在订单成功入队后才转 `triggered`；入队失败（队列满）时规则保持 `active` 并刹车，resume 后重新触发，不丢单也不重复下单。
+- 发送失败（队列已消费但 Redis 写失败）时规则已是 `triggered`，`resume()` 不会自动重发——是否重发属于资金决策。运维确认未成交后调 `POST /api/v1/trading/rearm {"rule_id": "..."}` 复位规则；失败的单会同时从执行器去重窗口摘掉，因此复位后同一个 `intent_id` 可以重新发出（去重只为挡重放，不为挡真重试）。
 - `resume` 会重新武装失败刹车（`/state` 里 `brake_armed` 可见）；否则一次发送失败后运维恢复，通道再坏也不会二次刹车。
 - 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账；队列打满时停机也不会阻塞（sentinel 用 `put_nowait`，消费线程本身带 0.2s 超时）。
 - 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
@@ -1332,7 +1334,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（31）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN、基线重设、时间戳归一、observer 一致性、满队列停机、静默看门狗与 CLI 接线）。全量套件当前为 `272 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（44）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN、基线重设、时间戳归一、observer 一致性、满队列停机、静默看门狗、CLI 接线、规则 rearm、失败重发、`parse_rule` 逐条边界）。全量套件当前为 `287 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -2000,7 +2002,7 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 | 队列打满后 `stop()` 卡住 | ✅ 已修 | sentinel 改 `put_nowait`，满队列停机立即返回 |
 | 下单失败后规则滞留 `triggered` | ⚠️ 开放 | 发送失败即刹车，但规则已 `triggered`；resume 不重发，需人工补单 |
 | 刹车期间价格穿越 | ⚠️ 开放 | 恢复后在穿越后的价格触发，无缺口保护/补偿单 |
-| 无 re-arm 接口 | ⚠️ 开放 | 无独立 `/rearm` 路由与撤单补偿；`executor.rearm` 只复位失败刹车闩锁 |
+| 无 re-arm 接口 | ✅ 已修 | `POST /api/v1/trading/rearm` 复位规则；失败单释放去重窗口可重发。撤单补偿仍开放 |
 
 这些是**当前实现的行为事实**；门禁把它们原样打印进对比表，**不能**据此判定“通过/失败”。唯一视为失败的情况是用例执行抛异常——那说明基线本身坏了。开放的三条属于 Phase 1+，修掉后用例保持不变、期望值随之更新即可。
 
@@ -2023,7 +2025,13 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 | F11 | `sha1` / 非恒时 token 比较 / 硬编码 `/tmp` | `usedforsecurity=False`、`hmac.compare_digest`、`tempfile.gettempdir()`（cli 与 run 共用） |
 | F12 | `run.py` 不可达 `return 0` | 删除 |
 
-未做、需要单独排期的：`run_engine`（F 级复杂度）等热点拆分、生产代码整体纳入 mypy、`cli.py` 的 `urlopen` scheme 白名单（URL 由固定 `http://` + 主机参数拼成，不存在用户可控 scheme）、以及上表仍开放的 3 条交易语义项。
+同一轮还闭环了两条评审项：
+
+- **P0-2 资金边界三条**：`POST /api/v1/trading/rearm` 提供运维显式复位（未知规则 404、非 triggered 幂等）；失败的单从执行器去重窗口摘除，复位后同一 `intent_id` 可重发；刹车期间的价格穿越不产生任何订单（单测固化）。
+- **§5 `parse_rule` 复杂度 D(27)**：拆成 `_symbol` / `_side` / `_optional_number` + 方向的 `_BAND_CHECKS` 表驱动校验，规则解析的每条资金边界都有参数化单测。
+- **§6 `job_queue.py` 覆盖盲区**：补齐失败退避（`2**n*5` 封顶 60s）、死信 `requeue`、租约过期回收（`LeaseExpired`）三类用例。
+
+未做、需要单独排期的：`run_engine`（radon F 级）等热点拆分、生产代码整体纳入 mypy、`cli.py` 的 `urlopen` scheme 白名单（URL 由固定 `http://` + 主机参数拼成，不存在用户可控 scheme）、以及上表仍开放的 2 条交易语义项（刹车期穿越的补偿单、缺口保护）。
 
 ### 复现与回滚
 

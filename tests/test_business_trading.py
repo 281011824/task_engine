@@ -7,6 +7,7 @@ import json
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -748,6 +749,211 @@ def test_extension_wires_gate_params_from_cli(tmp_path) -> None:
     assert _optional_positive(2.5) == 2.5
 
 
+# ---------------------------------------------------------------- 规则复位 / 失败重发
+def _wait_until(predicate, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition not met in time")
+
+
+def test_triggered_rule_can_be_rearmed(tmp_path) -> None:
+    runtime = _runtime(tmp_path)
+    try:
+        _add_stop_rule(runtime)
+        rule_id = runtime.list_rules()[0]["rule_id"]
+        runtime.on_tick(_tick(94.0))
+        assert runtime.list_rules()[0]["status"] == "triggered"
+        assert runtime.state()["rules_active"] == 0
+
+        snapshot = runtime.rearm_rule(rule_id)
+        assert snapshot is not None and snapshot["status"] == "active"
+        assert runtime.state()["rules_active"] == 1
+        assert runtime.rearm_rule(rule_id)["status"] == "active"  # 幂等
+        assert runtime.rearm_rule("missing") is None
+
+        runtime.on_tick(_tick(94.0))  # 复位后可再次触发
+        assert runtime.state()["decisions"] == 2
+    finally:
+        runtime.stop()
+
+
+def test_failed_dispatch_releases_dedupe_window() -> None:
+    """发送失败的单没到券商，rearm 后同一个 intent_id 必须能重发。"""
+    events: list[dict] = []
+    executor = OrderExecutor(
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=False,
+        publish=lambda account, payload: events.append(payload),
+        max_per_second=1000.0,
+    )
+    intent = OrderIntent(
+        intent_id="dedupe-fail-1",
+        rule_id="r1",
+        account="acc",
+        symbol=SYMBOL,
+        side="sell",
+        qty=100,
+        order_type="market",
+        reason="stop_loss",
+        trigger_price=95.0,
+        ts_engine=utc_ms_now(),
+    )
+
+    def boom(event: dict) -> None:
+        raise RuntimeError("channel down")
+
+    executor._xadd = boom  # type: ignore[method-assign]
+    executor.start()
+    try:
+        assert executor.submit(intent) is True
+        _wait_until(lambda: any(e["status"] == "failed" for e in events))
+
+        executor._xadd = lambda event: None  # type: ignore[method-assign]
+        assert executor.submit(intent) is True  # 去重窗口已释放
+        _wait_until(lambda: any(e["status"] == "submitted" for e in events))
+        assert executor.sent == 1
+        assert executor.deduped == 0
+    finally:
+        executor.stop()
+
+
+def test_halted_runtime_never_orders_through_gap(tmp_path) -> None:
+    events: list[dict] = []
+    runtime = _runtime(tmp_path, publish=lambda a, p: events.append(p))
+    try:
+        _add_stop_rule(runtime)
+        runtime.on_tick(_tick(100.0))
+        runtime.halt("operator")
+        for price in (80.0, 78.0, 76.0):  # 已跌破 95，但刹车期间不得下单
+            runtime.on_tick(_tick(price))
+        assert runtime.state()["decisions"] == 0
+        assert events == []
+        assert runtime.list_rules()[0]["status"] == "active"
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (
+            {
+                "symbol": "",
+                "side": "long",
+                "qty": 1,
+                "entry_price": 100,
+                "stop_loss": 95,
+            },
+            "symbol is required",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "buy",
+                "qty": 1,
+                "entry_price": 100,
+                "stop_loss": 95,
+            },
+            "side must be one of",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "long",
+                "qty": 0,
+                "entry_price": 100,
+                "stop_loss": 95,
+            },
+            "qty must be > 0",
+        ),
+        (
+            {"symbol": "A", "side": "long", "qty": 1, "entry_price": 100},
+            "need at least one of",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "long",
+                "qty": 1,
+                "entry_price": 100,
+                "stop_loss": 100,
+            },
+            "long stop_loss must be below",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "long",
+                "qty": 1,
+                "entry_price": 100,
+                "take_profit": 99,
+            },
+            "long take_profit must be above",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "short",
+                "qty": 1,
+                "entry_price": 100,
+                "stop_loss": 99,
+            },
+            "short stop_loss must be above",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "short",
+                "qty": 1,
+                "entry_price": 100,
+                "take_profit": 101,
+            },
+            "short take_profit must be below",
+        ),
+        (
+            {
+                "symbol": "A",
+                "side": "long",
+                "qty": 1,
+                "entry_price": 100,
+                "stop_loss": "abc",
+            },
+            "stop_loss must be a number",
+        ),
+    ],
+)
+def test_parse_rule_rejects_bad_payload(payload, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        parse_rule(payload)
+
+
+def test_parse_rule_sets_trailing_watermark() -> None:
+    long_rule = parse_rule(
+        {
+            "symbol": "A",
+            "side": "LONG",
+            "qty": 1,
+            "entry_price": 100,
+            "trailing_distance": 5,
+        }
+    )
+    assert long_rule.side == "long" and long_rule.high_watermark == 100.0
+    short_rule = parse_rule(
+        {
+            "symbol": "A",
+            "side": "short",
+            "qty": 1,
+            "entry_price": 100,
+            "trailing_distance": 5,
+        }
+    )
+    assert short_rule.low_watermark == 100.0 and short_rule.high_watermark is None
+
+
 # ---------------------------------------------------------------- API
 def _free_port() -> int:
     with socket.socket() as sock:
@@ -808,6 +1014,19 @@ def test_trading_api_crud_and_halt(tmp_path) -> None:
         halted = _http("POST", f"{base}/halt", {"reason": "test"})[1]
         assert halted["halted"] is True and halted["halt_reason"] == "test"
         assert _http("POST", f"{base}/resume")[1]["halted"] is False
+
+        # 规则触发后由运维显式复位；未知规则 404
+        runtime.on_tick(Tick(symbol=SYMBOL, price=94.0, ts_engine=utc_ms_now()))
+        assert runtime.list_rules()[0]["status"] == "triggered"
+        status, body = _http("POST", f"{base}/rearm", {"rule_id": rule_id})
+        assert status == 200 and body["rearmed"] is True
+        assert body["rule"]["status"] == "active"
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            _http("POST", f"{base}/rearm", {"rule_id": "nope"})
+        assert missing.value.code == 404
+        with pytest.raises(urllib.error.HTTPError) as bad:
+            _http("POST", f"{base}/rearm", {})
+        assert bad.value.code == 400
 
         assert _http("DELETE", f"{base}/rules/{rule_id}")[1]["deleted"] is True
         assert _http("GET", f"{base}/rules")[1]["count"] == 0

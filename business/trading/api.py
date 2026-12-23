@@ -51,6 +51,7 @@ def register_routes(
     routes.add(
         "POST", "/api/v1/trading/resume", lambda h, _p: _resume(h, get_runtime())
     )
+    routes.add("POST", "/api/v1/trading/rearm", lambda h, _p: _rearm(h, get_runtime()))
     routes.add(
         "DELETE",
         "/api/v1/trading/rules",
@@ -128,6 +129,26 @@ def _resume(handler, runtime: TradingRuntime | None) -> None:
         return
     runtime.resume()
     handler._send_json(200, runtime.state())
+
+
+def _rearm(handler, runtime: TradingRuntime | None) -> None:
+    """运维显式复位触发过的规则：body `{"rule_id": "..."}`。"""
+    runtime = _runtime_or_error(handler, runtime)
+    if runtime is None:
+        return
+    ok, payload = handler._read_json()
+    if not ok:
+        handler._send_json(400, payload)
+        return
+    rule_id = str(payload.get("rule_id") or "").strip()
+    if not rule_id:
+        handler._send_json(400, {"error": "rule_id required"})
+        return
+    rule = runtime.rearm_rule(rule_id)
+    if rule is None:
+        handler._send_json(404, {"error": "rule not found", "rule_id": rule_id})
+        return
+    handler._send_json(200, {"rearmed": True, "rule": rule})
 
 
 # ---------------------------------------------------------------- SSE

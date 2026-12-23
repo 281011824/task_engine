@@ -99,6 +99,21 @@ class OrderExecutor:
         with self._fatal_lock:
             self._fatal_reported = False
 
+    def _forget(self, intent_id: str) -> None:
+        """发送失败时把 intent 从去重窗口摘掉。
+
+        去重是为了挡 at-least-once 重放，不是挡真正的重试：一次发送失败说明
+        订单根本没到券商，运维 rearm 之后必须允许同一个 intent_id 再发一次，
+        否则规则复位了也永远发不出单。
+        """
+        with self._seen_lock:
+            if intent_id in self._seen:
+                self._seen.discard(intent_id)
+                try:
+                    self._seen_order.remove(intent_id)
+                except ValueError:
+                    pass
+
     @property
     def brake_armed(self) -> bool:
         """刹车是否处于可触发状态；False 表示已触发过且尚未 rearm。"""
@@ -167,6 +182,8 @@ class OrderExecutor:
             event["error"] = type(err).__name__
             self._publish(intent.account, event)
             self.failed += 1
+            # 失败的单没到券商，放开去重窗口，rearm 后允许同一 intent 重发
+            self._forget(intent.intent_id)
             self._fatal("order channel send failed")
             return
         event["status"] = "submitted"

@@ -208,6 +208,36 @@ class TradingRuntime:
         with self._lock:
             return [rule.to_dict() for rule in self._rules.values()]
 
+    def rearm_rule(self, rule_id: str) -> dict[str, Any] | None:
+        """把 triggered 的规则复位成 active 并交回评估；规则不存在返回 None。
+
+        下单失败后规则已经是 `triggered`（并发数已计入决策），`resume()` 不会
+        重发。是否重发属于资金决策，只能由运维确认（未成交 / 已撤单）后显式
+        调用；对非 triggered 的规则是幂等的，直接返回当前快照。
+        """
+        with self._lock:
+            rule = self._rules.get(rule_id)
+            if rule is None:
+                return None
+            if rule.status == "triggered":
+                rule.status = "active"
+                rule.triggered_at = None
+                rule.trigger_reason = None
+                symbols = self._by_symbol.setdefault(rule.symbol, [])
+                if rule_id not in symbols:
+                    symbols.append(rule_id)
+                try:
+                    self._store.save(list(self._rules.values()))
+                except OSError as exc:
+                    self.state_save_errors += 1
+                    log.error("trading state save failed: %s", exc)
+                snapshot = rule.to_dict()
+            else:
+                return rule.to_dict()
+        self._dirty.set()
+        log.warning("rule re-armed by operator: %s %s", rule_id, rule.symbol)
+        return snapshot
+
     def halt(self, reason: str) -> None:
         with self._lock:
             if self._halted:
