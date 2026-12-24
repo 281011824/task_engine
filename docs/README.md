@@ -37,7 +37,8 @@ task_engine 目前有三份文档，**各有定位，互不替代**：
 
 ```bash
 # 方式 1：最简单（引擎入口，自动发现 tasks/ 下所有任务）
-cd /opt/stock_pro/task_engine && python run.py
+cd /opt/plugins/task_engine && python run.py
+# 等价写法（包模式，推荐脚本/服务里用）：PYTHONPATH=/opt/plugins python -m task_engine.run
 # 默认监听 http://127.0.0.1:8765/status
 
 # 方式 2：显式构造所有 8 种任务（推荐用来学习）
@@ -953,6 +954,11 @@ construct_service(
 
 ### 8.1 runner_new.py — Phase 3 组装版入口
 
+> ⚠️ **历史章节**：`runner_new.py` 已不在本仓库。当前唯一的生产入口是
+> `python -m task_engine.run`（包模式）或 `python run.py`（脚本模式），
+> 依赖注入走 `core/registry.py` 与 `config/engine.json`。本节仅保留当时的
+> 演进背景，不要照此部署。
+
 `runner_new.py` 是 Phase 1-2 演进出来的**临时但完整**的引擎组装入口，用于验证 stock_services 正式版的完整依赖链路。它在 sample `run.py` 的基础上增加了：NngControlTask 控制面、Redis/MySQL 依赖注入、配置加载、bridge.py 路径 B。
 
 **启动流程**：
@@ -1042,12 +1048,12 @@ python -m compileall core/ tasks/
 
 ```bash
 # 一次性跑全部 7 个案例（推荐第一次这样跑）
-cd /opt/stock_pro
+cd /opt/plugins
 PYTHONPATH=. python task_engine/tests/examples.py
 
 # 单独运行某个案例（复制 import 进自己脚本）
 python -c "
-import sys; sys.path.insert(0, '/opt/stock_pro')
+import sys; sys.path.insert(0, '/opt/plugins')
 from task_engine.tests.examples import case_1_basic_thread_service
 case_1_basic_thread_service()
 "

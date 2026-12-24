@@ -934,7 +934,7 @@ journalctl -u task-engine -f</code></pre>
       <tr><td><code>/health</code></td><td>进程存活 + 依赖概览</td><td>容器 liveness probe</td></tr>
       <tr><td><code>/ready</code></td><td>服务是否全部 alive</td><td>readiness probe；503 表示降级，不要直接杀进程</td></tr>
       <tr><td><code>/status</code></td><td>每服务 runs / errors / last_result</td><td>人工排障与看板数据源</td></tr>
-      <tr><td><code>/metrics</code></td><td>Prometheus 文本</td><td>接 Prometheus；重点告警 <code>error_count</code> 增速与 <code>last_elapsed_ms</code></td></tr>
+      <tr><td><code>/metrics</code></td><td>Prometheus 文本</td><td>接 Prometheus；<code>task_ready</code> 可直接告警，另有 <code>task_queue_jobs{status}</code>、<code>task_worker_count</code>、<code>task_worker_restarts_total</code>、<code>task_external_tasks/lost</code>；规则模板见 <code>scripts/deploy/alerts.yml.example</code></td></tr>
     </tbody>
   </table></div>
   <p><code>scripts/monitor.py</code> 提供 2 秒刷新的终端面板，适合登录机器后快速看一眼；脚本本身不依赖引擎内部对象，只轮询 HTTP。</p>

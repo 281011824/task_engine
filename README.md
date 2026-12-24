@@ -286,7 +286,7 @@ python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFI
 | `server` | `http_host` / `http_port` / `api_port` / `auth_token` |
 | `runtime` | `tasks_package` / `only` / `watch_dirs` / `scan_interval` / `hot_registry` / `auto_start_new` |
 | `execution` | `isolation`（进程隔离默认值）/ `worker_process` |
-| `jobs` | `db` / `concurrency` / `lease_seconds` / `max_attempts` / `max_pending`（一次性执行待处理上限） |
+| `jobs` | `db` / `concurrency` / `lease_seconds` / `max_attempts` / `max_pending`（一次性执行待处理上限）/ `max_queue`（队列容量，超限入队报 `QueueFull`） |
 | `coordination` | `enabled` / `redis_url` / `instance_id` / `zone` / `capacity` / `key_prefix` |
 | `logging` | `daemon` / `log_file` / `log_max_bytes` / `log_backups` |
 | `panel` | `enabled` / `refresh_interval` / `allow_engine_control` |
@@ -1544,6 +1544,7 @@ python cli.py run --job-db task_io_logs/jobs.db --job-max-attempts 3 --daemon
 | `--job-concurrency` | 8 | 同时执行的一次性任务数（I/O 型可继续调高） |
 | `--job-lease` | 300 | 任务租约秒数；执行中会自动续租 |
 | `--job-max-attempts` | 3 | 最大尝试次数，超过进入死信 |
+| `--max-queue` | 100000 | 队列容量（pending + running）；超限入队抛 `QueueFull`，`POST /api/v1/run` 返回 429 |
 
 接口：
 
@@ -1557,6 +1558,8 @@ curl http://127.0.0.1:8766/api/v1/jobs?limit=20   # 最近任务（含死信）
 ```
 
 > `{"service": "..."}` 表示执行已注册实例，不接受 `kwargs`（传了会返回 400）；需要覆盖参数请用 `class` 路径。参数契约校验失败同样直接返回 400，不会入队。
+
+> 背压：`max_queue` 是显式拒绝而不是无限堆积——容量检查按 1s 节流（最多超发 1s 的量），超限抛 `QueueFull`，HTTP 侧是 429 而不是 503（503 只表示队列本身不可用）。
 
 进程内脚本直接入队可以用 `submit()`，不必手写类路径字符串：
 
@@ -1668,10 +1671,28 @@ sudo systemctl enable --now task-engine
 关键点：
 
 - `Restart=always`：主进程异常退出后自动拉起
+- `Type=notify` + `WatchdogSec=60`：服务起来后才算启动成功；进程卡死（不退出）时停止喂狗，由 systemd 重启——崩溃与挂死两种故障都覆盖
+- `/etc/task-engine/env` 可选，用来放 `TASK_ENGINE_CONFIG_DIR` 等环境变量，避免 token 进命令行
 - `StateDirectory` / `LogsDirectory`：SQLite 和日志放在持久目录
 - `/ready` 覆盖进程、所有服务、NNG、Redis；监控系统发现非 200 应告警
 - Worker 连续崩溃 3 次会放弃，此时进程仍在但 `/ready` 为 false，需要外部告警介入
 - 单机不需要 `--coordination`；不要用 `--job-db off`，否则失去崩溃恢复
+
+### 监控与告警
+
+抓取与规则模板都在 [`scripts/deploy/`](scripts/deploy/)：
+
+| 文件 | 用途 |
+|---|---|
+| `prometheus.yml.example` | 15s 抓取 `127.0.0.1:8765/metrics`（非回环时配 Bearer token） |
+| `alerts.yml.example` | 6 条规则：引擎不可达 / 未就绪 / 队列积压 / 死信增长 / 外部任务失联 / Worker 反复重启 |
+
+`/metrics` 里 `task_ready` 与 `/ready` 是同一判据，所以"进程在但自检不过"可以直接告警，不必再挂 blackbox exporter。
+
+### 版本与依赖
+
+- `/status` 与 `/api/v1/panel/state` 的 `engine.version` / `engine.commit` 来自 `__version__` + `git describe --dirty`；线上排障先看这两项
+- 内核零第三方依赖；`pynng` / `redis` 按需安装，版本区间见 [`requirements-optional.txt`](requirements-optional.txt)，生产镜像请按它 `pip freeze` 冻结
 
 ### 日志
 
@@ -2016,6 +2037,7 @@ task_engine/tests/audit/
 | `python3 tests/audit/run_gate.py --from DIR` | — | 复用既有测量 JSON，只跑对比逻辑（秒级） | <1s |
 | `python3 tests/audit/run_gate.py --write-baseline GATE_JSON` | — | 用既有门禁产物回填 `baseline`（`threshold` 不动） | <1s |
 | `AUDIT_REDIS_URL=... python3 tests/audit/run_gate.py --with-redis` | full | 附带真实 Redis Pub/Sub 与 XADD 测量 | +15s |
+| `make type-gate` | core 目录 | mypy **增量**门禁：对比 [`scripts/type_baseline.json`](scripts/type_baseline.json)，新增类型错误即退出 1；修完用 `--update` 收紧基线 | ~3s |
 
 门禁**不需要 pytest / 不连业务库**；除 `bench_redis.py` 外也不连 Redis（`redis_url` 指向 `127.0.0.1:1`，只构造不连接）。
 
