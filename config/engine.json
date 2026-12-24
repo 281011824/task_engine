@@ -24,7 +24,8 @@
     "concurrency": 8,
     "lease_seconds": 300.0,
     "max_attempts": 3,
-    "max_pending": 32
+    "max_pending": 32,
+    "max_queue": 100000
   },
   "coordination": {
     "enabled": false,

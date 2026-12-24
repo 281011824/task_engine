@@ -3,11 +3,16 @@ Description=task_engine single-node task runtime
 After=network.target
 
 [Service]
-Type=simple
+# 必须 Type=notify：run.py 在服务全部起来后发 READY=1，并按 WATCHDOG_USEC 喂狗
+Type=notify
+NotifyAccess=main
+# 60s 内没喂狗（进程还在但卡死）→ systemd 重启；崩溃则由 Restart=always 兜底
+WatchdogSec=60
 # 改成实际运行用户（需具备 /opt/plugins 读取权限）
 User=taskengine
 Group=taskengine
 WorkingDirectory=/opt/plugins/task_engine
+EnvironmentFile=-/etc/task-engine/env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/plugins/env/bin/python /opt/plugins/task_engine/run.py \
     --http-port 8765 --api-port 8766 \

@@ -215,6 +215,12 @@ class HealthServer:
                 nng_val = 0
         lines.append(f"nng_control_connected {nng_val}")
 
+        # --- task_ready：/ready 的同一判据，供 Prometheus 直接告警（不必依赖 blackbox）
+        ready, _ = self._ready_checks()
+        lines.append("# HELP task_ready Engine readiness (1=ready, 0=not ready)")
+        lines.append("# TYPE task_ready gauge")
+        lines.append(f"task_ready {1 if ready else 0}")
+
         # --- 扩展指标（队列 / Worker / 外部任务），由 run.py 注入
         if self._metrics_provider is not None:
             try:

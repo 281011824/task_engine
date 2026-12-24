@@ -12,6 +12,9 @@
 ``from task_engine.network.http.api_server import APIServer``。
 """
 
+# 手工递增的发布号；线上真实身份以 /status 的 engine.commit（git describe）为准
+__version__ = "0.9.0"
+
 # 导入顺序即依赖顺序：network / core 内部模块会反向 import 本包，打乱会触发循环导入。
 from .core.base import ThreadService  # noqa: I001
 from .core.history import RunHistoryStore

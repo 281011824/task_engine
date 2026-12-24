@@ -66,6 +66,71 @@ def api_base() -> Iterator[str]:
         server.stop()
 
 
+@pytest.fixture
+def api_with_jobs(tmp_path) -> Iterator[tuple[str, Any]]:
+    """带持久队列的 APIServer：覆盖 /run → /jobs 这条持久化主链路。"""
+    from task_engine.core.job_queue import JobQueueStore
+
+    port = _free_port()
+    store = JobQueueStore(tmp_path / "jobs.db", max_queue=10)
+    server = APIServer(
+        services=[],
+        host="127.0.0.1",
+        port=port,
+        auth_token="",
+        job_store=store,
+    )
+    server.start()
+    try:
+        yield f"http://127.0.0.1:{port}", store
+    finally:
+        server.stop()
+        store.close()
+
+
+def test_run_enqueues_durable_job_and_jobs_lists_it(
+    api_with_jobs: tuple[str, Any],
+) -> None:
+    url, store = api_with_jobs
+    status, body = _call("POST", f"{url}/api/v1/run", {"class": HELLO})
+    assert status == 202, body
+    task_id = body["task_id"]
+    assert body["durable"] is True
+
+    status, listing = _call("GET", f"{url}/api/v1/jobs")
+    assert status == 200
+    assert task_id in [job["task_id"] for job in listing["jobs"]]
+    assert listing["count"] >= 1
+
+    # 队列里确实有一行（pending/running/succeeded 任一终态可见）
+    assert store.get(task_id) is not None
+
+
+def test_run_maps_queue_full_to_429(
+    api_with_jobs: tuple[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from task_engine.core.job_queue import QueueFull
+
+    url, store = api_with_jobs
+
+    def _full(**kwargs: Any) -> str:
+        raise QueueFull(pending=10, limit=10)
+
+    monkeypatch.setattr(store, "enqueue", _full)
+    status, body = _call("POST", f"{url}/api/v1/run", {"class": HELLO})
+
+    assert status == 429, body
+    assert body["error"] == "job queue is full"
+    assert body["limit"] == 10
+
+
+def test_services_list_is_empty_json_list(api_base: str) -> None:
+    status, body = _call("GET", f"{api_base}/api/v1/services")
+    assert status == 200
+    assert body["count"] == 0
+    assert body["services"] == []
+
+
 def test_create_service_rejects_bad_payload(api_base: str) -> None:
     url = f"{api_base}/api/v1/services"
 

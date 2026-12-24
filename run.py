@@ -29,7 +29,12 @@ _PKG_ROOT = Path(__file__).resolve().parent.parent  # /opt/stock_pro
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
-from task_engine import HealthServer, construct_service, discover_packages  # noqa: E402
+from task_engine import (  # noqa: E402
+    HealthServer,
+    __version__,
+    construct_service,
+    discover_packages,
+)
 from task_engine.config import ConfigError, ConfigStore, ConfigSyncLoop  # noqa: E402
 from task_engine.core.coordination import (  # noqa: E402
     InstanceAgent,
@@ -266,6 +271,7 @@ class _EngineState:
     def __init__(self, **options: Any) -> None:
         # 启动参数默认值：由 run_engine 以关键字覆盖，声明在此仅为 mypy 可追踪
         self.job_max_pending: int = 32
+        self.job_max_queue: int = 100_000
         self.__dict__.update(options)
         # ---- 运行期资源（各阶段填充）
         self.coordination_mode: bool = False
@@ -296,6 +302,7 @@ class _EngineState:
         self.config_sync = None
         self.pid_file = None
         self.engine_control = None
+        self.sd_watchdog_stop: threading.Event | None = None
 
 
 def _prepare_config_and_modes(state: _EngineState) -> int:
@@ -773,6 +780,58 @@ def _restart_task(state: _EngineState, name: str) -> tuple[bool, str]:
     return True, "已按最新配置重启"
 
 
+def _git_describe() -> str:
+    """当前检出对应的 git 描述；非 git 目录或 git 不可用时返回 "unknown"。
+
+    线上排障第一问是"跑的是哪个提交"，版本号手工维护不可信，这里取事实。
+    """
+    try:
+        result = subprocess.run(
+            ["git", "describe", "--always", "--dirty"],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return result.stdout.strip() if result.returncode == 0 else "unknown"
+
+
+def _notify_systemd(status: str) -> None:
+    """向 systemd 的 $NOTIFY_SOCKET 发送状态行；不在 systemd 下运行时是空操作。"""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(address)
+            sock.sendall(status.encode("utf-8"))
+    except OSError as exc:
+        log.debug("sd_notify(%s) failed: %s", status, exc)
+
+
+def _start_sd_watchdog() -> threading.Event | None:
+    """按 WATCHDOG_USEC 周期喂狗；未启用 systemd 看门狗时返回 None。
+
+    看门狗的价值在"进程还在但卡死"：崩溃由 Restart=always 兜底，主循环
+    或解释器卡住则靠这里停止喂狗，让 systemd 重启。
+    """
+    usec = os.environ.get("WATCHDOG_USEC", "")
+    if not usec.isdigit() or int(usec) <= 0:
+        return None
+    interval = max(1.0, int(usec) / 1e6 / 3)
+    stop = threading.Event()
+
+    def _loop() -> None:
+        while not stop.wait(interval):
+            _notify_systemd("WATCHDOG=1")
+
+    threading.Thread(target=_loop, name="sd-watchdog", daemon=True).start()
+    log.info("systemd watchdog enabled (ping every %.1fs)", interval)
+    return stop
+
+
 def _engine_metrics(state: _EngineState) -> str:
     """队列 / Worker / 外部任务的指标片段（Prometheus exposition）。
 
@@ -833,8 +892,8 @@ def _start_http(state: _EngineState) -> int:
         from task_engine.core.job_queue import JobQueueStore
 
         job_path = Path(state.job_db).expanduser().resolve()
-        state.job_store = JobQueueStore(job_path)
-        log.info("Durable job queue: %s", job_path)
+        state.job_store = JobQueueStore(job_path, max_queue=state.job_max_queue)
+        log.info("Durable job queue: %s (max_queue=%d)", job_path, state.job_max_queue)
 
     api_kwargs = {
         "services": state.services,
@@ -854,6 +913,8 @@ def _start_http(state: _EngineState) -> int:
         "panel_settings": state.panel_cfg,
         "engine_info": {
             "pid": os.getpid(),
+            "version": __version__,
+            "commit": _git_describe(),
             "host": state.http_host,
             "health_port": state.http_port,
             "api_port": state.api_port,
@@ -898,6 +959,10 @@ def _start_services(state: _EngineState) -> None:
     if state.api is not None:
         log.info("Control API: http://%s:%d/api/v1", state.http_host, state.api_port)
     log.info("Press Ctrl+C to stop gracefully.")
+
+    # systemd：告诉父进程已就绪，并开始按 WATCHDOG_USEC 喂狗（挂死时由 systemd 重启）
+    _notify_systemd("READY=1")
+    state.sd_watchdog_stop = _start_sd_watchdog()
 
     # ⑧.1 配置同步：把运行中的任务持续写回 config/tasks 与 registry.json
     def _services_snapshot() -> list:
@@ -961,6 +1026,9 @@ def _shutdown(state: _EngineState) -> int:
         pass
 
     log.info("Stopping services ...")
+    _notify_systemd("STOPPING=1")
+    if state.sd_watchdog_stop is not None:
+        state.sd_watchdog_stop.set()
     # 业务扩展最先停（可能产生外部副作用），并唤醒其 SSE 循环
     state.stop_event.set()
     for extension in reversed(state.active_extensions):
@@ -1057,6 +1125,8 @@ def run_engine(
     job_max_attempts: int = 3,
     # 🆕 一次性执行待处理上限（有界队列，防提交风暴）
     job_max_pending: int = 32,
+    # 🆕 持久队列容量上限（入队背压，防磁盘被无界写入吃满）
+    job_max_queue: int = 100_000,
     # 🆕 业务扩展（核心不感知任何具体业务）
     extensions: list | None = None,
     extension_args: object | None = None,
@@ -1110,6 +1180,7 @@ def run_engine(
         job_lease_seconds=job_lease_seconds,
         job_max_attempts=job_max_attempts,
         job_max_pending=job_max_pending,
+        job_max_queue=job_max_queue,
         extensions=extensions,
         extension_args=extension_args,
         config_store=config_store,
@@ -1332,6 +1403,12 @@ def main(argv: list[str] | None = None) -> int:
         default=32,
         help="一次性执行/待处理上限（默认 32，超出直接拒绝，防提交风暴）",
     )
+    parser.add_argument(
+        "--max-queue",
+        type=int,
+        default=100_000,
+        help="持久队列容量上限（默认 100000，超出入队报 QueueFull，防磁盘写满）",
+    )
     # 🆕 业务扩展：可重复；spec 为 module[:Class]
     parser.add_argument(
         "--extension",
@@ -1504,6 +1581,7 @@ def main(argv: list[str] | None = None) -> int:
         job_lease_seconds=args.job_lease,
         job_max_attempts=args.job_max_attempts,
         job_max_pending=args.max_pending_runs,
+        job_max_queue=args.max_queue,
         extensions=extensions,
         extension_args=args,
         redis_stream_url=args.redis_stream_url,

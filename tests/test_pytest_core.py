@@ -23,7 +23,7 @@ if str(_PKG) not in sys.path:
 
 import pytest
 from task_engine import ThreadService
-from task_engine.core.job_queue import JobQueueStore, JobRunner
+from task_engine.core.job_queue import JobQueueStore, JobRunner, QueueFull
 
 
 # ================================================================== 1. TaskManager 状态机
@@ -282,6 +282,8 @@ class TestObservability:
         assert "task_paused_gauge" in body
         assert "task_errors_total" in body
         assert "nng_control_connected" in body
+        # 与 /ready 同判据，供 Prometheus 直接告警
+        assert "task_ready" in body
 
 
 # ================================================================== 5. Transport RunRequest/RunResult schema
@@ -659,3 +661,56 @@ class TestQueueMetricsAndPortOwnership:
 
         with pytest.raises(ValueError):
             APIServer([], port=0, max_pending_runs=0)
+
+
+class TestQueueBackpressure:
+    def test_enqueue_rejects_when_capacity_reached(self, tmp_path):
+        store = JobQueueStore(str(tmp_path / "jobs.db"), max_queue=2)
+        try:
+            store.enqueue(class_path="x.A")
+            store.enqueue(class_path="x.B")
+            store._last_capacity_check = 0.0  # 强制本次入队做容量检查
+            with pytest.raises(QueueFull) as exc:
+                store.enqueue(class_path="x.C")
+            assert (exc.value.pending, exc.value.limit) == (2, 2)
+            # 被拒的入队不能留下残行
+            assert store.pending_count() == 2
+        finally:
+            store.close()
+
+    def test_invalid_max_queue_rejected(self, tmp_path):
+        with pytest.raises(ValueError):
+            JobQueueStore(str(tmp_path / "jobs.db"), max_queue=0)
+
+
+class TestSystemdNotify:
+    def test_package_exposes_version_and_commit(self):
+        import task_engine
+        import task_engine.run as run_mod
+
+        assert task_engine.__version__.count(".") >= 1
+        # git 可用时是 describe 结果，不可用时是 unknown——都必须是字符串
+        assert isinstance(run_mod._git_describe(), str)
+
+    def test_noop_without_notify_socket(self, monkeypatch):
+        import task_engine.run as run_mod
+
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        run_mod._notify_systemd("READY=1")  # 不在 systemd 下：静默空操作
+        assert run_mod._start_sd_watchdog() is None
+
+    def test_sends_datagram_to_notify_socket(self, monkeypatch, tmp_path):
+        import socket
+
+        import task_engine.run as run_mod
+
+        path = tmp_path / "notify.sock"
+        receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        receiver.bind(str(path))
+        try:
+            monkeypatch.setenv("NOTIFY_SOCKET", str(path))
+            run_mod._notify_systemd("READY=1")
+            receiver.settimeout(2.0)
+            assert receiver.recv(64) == b"READY=1"
+        finally:
+            receiver.close()

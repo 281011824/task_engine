@@ -71,7 +71,7 @@ from task_engine.core.external import (
     ExternalTaskRegistry,
 )
 from task_engine.core.history import RunHistoryStore
-from task_engine.core.job_queue import JobRunner
+from task_engine.core.job_queue import JobRunner, QueueFull
 from task_engine.core.params import build_params
 from task_engine.core.process_service import ProcessService
 from task_engine.core.task_levels import (
@@ -2061,6 +2061,18 @@ class APIServer:
                     priority=priority,
                     level=level,
                 )
+            except QueueFull as exc:
+                # 容量背压是明确的可重试错误，不能混进 503 "队列不可用"
+                handler._send_json(
+                    429,
+                    {
+                        "error": "job queue is full",
+                        "pending": exc.pending,
+                        "limit": exc.limit,
+                        "retry_after": 1,
+                    },
+                )
+                return
             except Exception:
                 logger.exception("api: enqueue durable job failed")
                 handler._send_json(503, {"error": "job queue unavailable"})

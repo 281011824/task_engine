@@ -35,6 +35,8 @@ _MAX_ERROR_CHARS = 8_000
 # 终态任务保留上限；每 _PRUNE_EVERY 次入队才检查一次，清理只删溢出量。
 _MAX_TERMINAL_JOBS = 2_000
 _PRUNE_EVERY = 64
+# 入队容量默认上限：宽松但有限，避免无界写入吃满磁盘
+_DEFAULT_MAX_QUEUE = 100_000
 # 任务的全部合法状态（与 DB 内取值一致），指标与参数校验共用
 _STATUSES = ("pending", "running", "succeeded", "dead")
 
@@ -108,12 +110,33 @@ def _dumps(value: Any) -> str:
     )
 
 
+class QueueFull(RuntimeError):
+    """入队背压触发：pending + running 已达容量上限。
+
+    显式失败而不是静默写入：无上限的队列会用"磁盘写满"代替"拒绝入队"报错。
+    """
+
+    def __init__(self, pending: int, limit: int) -> None:
+        super().__init__(f"job queue is full: pending={pending}, limit={limit}")
+        self.pending = pending
+        self.limit = limit
+
+
 class JobQueueStore:
     """SQLite 持久队列；所有方法线程安全。"""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, max_queue: int = _DEFAULT_MAX_QUEUE
+    ) -> None:
+        if isinstance(max_queue, bool) or not isinstance(max_queue, int):
+            raise ValueError(f"max_queue must be an int, got {max_queue!r}")
+        if max_queue < 1:
+            raise ValueError(f"max_queue must be >= 1, got {max_queue}")
         self._path = str(Path(path).expanduser().resolve())
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        self._max_queue = max_queue
+        # 容量检查按 1s 节流：COUNT(*) 与入队同量级时不能每次入队都扫一遍
+        self._last_capacity_check = 0.0
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
@@ -232,6 +255,12 @@ class JobQueueStore:
         job_id = uuid.uuid4().hex
         now = time.time()
         with self._lock:
+            # 背压：按 1s 节流统计 pending+running，超限直接拒绝（最多超发 1s 的量）
+            if now - self._last_capacity_check >= 1.0:
+                self._last_capacity_check = now
+                pending = self.pending_count()
+                if pending >= self._max_queue:
+                    raise QueueFull(pending, self._max_queue)
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 seq = self._next_seq_locked()

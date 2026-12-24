@@ -5,7 +5,7 @@
 PYTHONPATH:=..
 
 .PHONY: list run demo once monitor test test-all bench compileall clean \
-        audit-gate audit-gate-full audit-gate-strict
+        audit-gate audit-gate-full audit-gate-strict type-gate
 
 # ------------------------------------------------------------------ 基础运行
 list:
@@ -58,6 +58,10 @@ audit-gate-full:
 audit-gate-strict:
 	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile full \
 		--strict --strict-jitter --repeat 3
+
+# 类型门禁：core 目录只卡新增错误（基线见 scripts/type_baseline.json）
+type-gate:
+	python3 scripts/type_gate.py
 
 # ------------------------------------------------------------------ 其他
 monitor:
