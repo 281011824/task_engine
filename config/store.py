@@ -55,6 +55,7 @@ _ENGINE_DEFAULTS: dict[str, dict[str, Any]] = {
         "concurrency": 8,
         "lease_seconds": 300.0,
         "max_attempts": 3,
+        "max_pending": 32,
     },
     "coordination": {
         "enabled": False,
@@ -99,6 +100,7 @@ ENGINE_SCHEMA: dict[str, dict[str, type]] = {
         "concurrency": int,
         "lease_seconds": float,
         "max_attempts": int,
+        "max_pending": int,
     },
     "coordination": {
         "enabled": bool,
@@ -143,6 +145,7 @@ _PARSER_MAP: dict[tuple[str, str], str] = {
     ("jobs", "concurrency"): "job_concurrency",
     ("jobs", "lease_seconds"): "job_lease_seconds",
     ("jobs", "max_attempts"): "job_max_attempts",
+    ("jobs", "max_pending"): "max_pending_runs",
     ("coordination", "enabled"): "coordination",
     ("coordination", "redis_url"): "redis_url",
     ("coordination", "instance_id"): "instance_id",

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from task_engine.core.base import ThreadService
@@ -46,6 +47,7 @@ class HealthServer:
         redis_client: object | None = None,
         auth_token: str = "",
         external_registry: ExternalTaskRegistry | None = None,
+        metrics_provider: Callable[[], str] | None = None,
     ) -> None:
         self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
         self._external = (
@@ -57,6 +59,8 @@ class HealthServer:
         self._nng_ctrl = nng_ctrl
         self._redis_client = redis_client
         self._auth_token = auth_token  # 🔒 只读鉴权 token（空串 = 开发态）
+        # 🆕 额外指标提供者（队列 / Worker / 外部任务），返回已格式化的 exposition 片段
+        self._metrics_provider = metrics_provider
         self._bind_is_loopback = _is_loopback_host(host)
         self._actual_port = 0
         self._thread: threading.Thread | None = None
@@ -210,6 +214,16 @@ class HealthServer:
             except Exception:
                 nng_val = 0
         lines.append(f"nng_control_connected {nng_val}")
+
+        # --- 扩展指标（队列 / Worker / 外部任务），由 run.py 注入
+        if self._metrics_provider is not None:
+            try:
+                extra = self._metrics_provider()
+            except Exception:
+                logger.warning("metrics_provider failed", exc_info=True)
+            else:
+                if extra:
+                    lines.append(extra.rstrip("\n"))
 
         return "\n".join(lines) + "\n"
 

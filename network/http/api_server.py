@@ -167,6 +167,7 @@ class APIServer:
         job_concurrency: int = 8,
         job_lease_seconds: float = 300.0,
         job_max_attempts: int = 3,
+        max_pending_runs: int = 32,
         extension_routes: Any = None,
         external_registry: ExternalTaskRegistry | None = None,
         config_store: Any = None,
@@ -176,6 +177,13 @@ class APIServer:
         service_control: dict[str, Any] | None = None,
     ) -> None:
         self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
+        # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），写错直接拒绝启动
+        if isinstance(max_pending_runs, bool) or not isinstance(max_pending_runs, int):
+            raise ValueError(
+                f"max_pending_runs must be an int, got {max_pending_runs!r}"
+            )
+        if max_pending_runs < 1:
+            raise ValueError(f"max_pending_runs must be >= 1, got {max_pending_runs}")
         # 🆕 统一配置目录（None = 未启用面板/配置端点）
         self._config_store = config_store
         settings = dict(panel_settings or {})
@@ -236,7 +244,7 @@ class APIServer:
         self._TASK_RESULTS_KEEP = 2000  # AF-02 fix: cleanup 后保留终态条目数
 
         # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），防止提交风暴堆爆内存
-        self._max_pending_runs = 32
+        self._max_pending_runs = int(max_pending_runs)
         self._run_slots = threading.BoundedSemaphore(self._max_pending_runs)
         self._futures: set[Future] = set()  # M-2: 停机时有界等待在跑任务
         self._inflight_lock = threading.Lock()

@@ -127,72 +127,105 @@ def normalize_packages(raw: str | list[str] | tuple[str, ...] | None) -> list[st
     return packages
 
 
-def _kill_port(port: int, desc: str) -> bool:
-    """杀掉占用指定 TCP 端口的进程。返回 True=成功释放 / 已空闲。"""
-    if port <= 0:
-        return True
-    pids: list[int] = []
+def _read_pid_file(port: int) -> int | None:
+    """读取 /tmp/task_engine_<port>.pid；文件缺失或内容非法返回 None。"""
+    path = Path(tempfile.gettempdir()) / f"task_engine_{port}.pid"
     try:
-        r = subprocess.run(
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def _port_owner_pids(port: int) -> list[int] | None:
+    """端口占用者 PID；空列表 = 空闲；None = fuser 不可用，无法判定。"""
+    try:
+        result = subprocess.run(
             ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=5
         )
-        if r.returncode == 0:
-            pids = [int(p) for p in r.stdout.strip().split() if p.isdigit()]
     except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
+        return None
+    if result.returncode != 0:
+        return []
+    return [int(pid) for pid in result.stdout.split() if pid.isdigit()]
+
+
+def _kill_port(port: int, desc: str, *, expected_pid: int | None) -> bool:
+    """只终止 PID 文件记录的旧引擎进程，绝不误杀占用同一端口的无关进程。
+
+    expected_pid 取自 /tmp/task_engine_<http_port>.pid；与实际占用者不一致时说明
+    占用者不是本引擎，直接返回 False 由调用方拒绝启动（fail loud，不静默降级）。
+    """
+    if port <= 0:
+        return True
+    pids = _port_owner_pids(port)
+    if pids is None:
+        log.error("%s 端口 %d 占用者无法判定（fuser 不可用），拒绝清理", desc, port)
+        return False
     if not pids:
         return True  # 已空闲
-    log.warning("%s 端口 %d 被进程 %s 占用，正在终止 ...", desc, port, pids)
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    # 等待释放
-    for _ in range(20):
-        time.sleep(0.1)
-        try:
-            subprocess.run(["fuser", f"{port}/tcp"], capture_output=True, timeout=2)
-        except subprocess.TimeoutExpired:
-            return False  # fuser 超时可能意味着端口已释放
-        # 重查
-        r = subprocess.run(
-            ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=2
+    if expected_pid is None or expected_pid not in pids:
+        # 优雅停机时 PID 文件先删、端口稍后才释放，给一个 3s 观察窗口再判定归属
+        for _ in range(15):
+            time.sleep(0.2)
+            current = _port_owner_pids(port)
+            if current == []:
+                log.info("端口 %d 已空闲（旧进程仍在优雅退出）", port)
+                return True
+            if current is None:
+                break
+        log.error(
+            "%s 端口 %d 被进程 %s 占用，与记录 PID %s 不一致，拒绝误杀",
+            desc,
+            port,
+            pids,
+            expected_pid,
         )
-        if r.returncode != 0 or not r.stdout.strip():
-            break
-    else:
-        # 超时未释放 → SIGKILL
-        log.warning("端口 %d SIGTERM 未释放，发送 SIGKILL", port)
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        time.sleep(1)
-    # 最终验证
+        return False
+    log.warning(
+        "%s 端口 %d 被旧引擎进程 %d 占用，正在终止 ...", desc, port, expected_pid
+    )
     try:
-        r = subprocess.run(
-            ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=3
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            log.error("端口 %d 仍被占用：%s", port, r.stdout.strip())
-            return False
-    except subprocess.TimeoutExpired:
+        os.kill(expected_pid, signal.SIGTERM)
+    except OSError:
         pass
+    for _ in range(25):
+        time.sleep(0.1)
+        remaining = _port_owner_pids(port)
+        if remaining is None:
+            log.error("%s 端口 %d 占用者无法判定（fuser 不可用）", desc, port)
+            return False
+        if not remaining:
+            log.info("端口 %d 已释放", port)
+            return True
+    log.warning("端口 %d SIGTERM 未释放，发送 SIGKILL", port)
+    try:
+        os.kill(expected_pid, signal.SIGKILL)
+    except OSError:
+        pass
+    time.sleep(1)
+    remaining = _port_owner_pids(port)
+    if remaining is None or remaining:
+        log.error("端口 %d 仍被占用：%s", port, remaining)
+        return False
     log.info("端口 %d 已释放", port)
     return True
 
 
 def _prepare_ports(http_port: int, api_port: int, *, daemon: bool, once: bool) -> int:
-    """启动前检查并清理占用 http_port / api_port 的旧进程。
+    """启动前检查并清理占用 http_port / api_port 的旧引擎进程。
 
     daemon 模式强制清理、失败拒绝启动（避免僵尸进程）；前台只报警告。
     返回 0 = 可继续；1 = 端口清理失败。
     """
     if daemon and not once:
-        ok1 = _kill_port(http_port, "HealthServer")
-        ok2 = _kill_port(api_port, "APIServer") if api_port else True
+        recorded = _read_pid_file(http_port)
+        ok1 = _kill_port(http_port, "HealthServer", expected_pid=recorded)
+        ok2 = (
+            _kill_port(api_port, "APIServer", expected_pid=recorded)
+            if api_port
+            else True
+        )
         if not ok1 or not ok2:
             log.error("端口清理失败，daemon 模式拒绝启动（避免形成僵尸进程）")
             return 1
@@ -231,6 +264,8 @@ class _EngineState:
     """
 
     def __init__(self, **options: Any) -> None:
+        # 启动参数默认值：由 run_engine 以关键字覆盖，声明在此仅为 mypy 可追踪
+        self.job_max_pending: int = 32
         self.__dict__.update(options)
         # ---- 运行期资源（各阶段填充）
         self.coordination_mode: bool = False
@@ -310,9 +345,17 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
     return 0
 
 
-def _detach_if_daemon(state: _EngineState) -> None:
-    """daemon 模式：fork + detach + 真正脱离终端；前台可选文件日志。"""
+def _detach_if_daemon(state: _EngineState) -> int:
+    """daemon 模式：fork + detach + 真正脱离终端；前台可选文件日志。
+
+    fork 是 daemon 化的前提：平台不支持时直接报错返回 1，不做"看起来已后台"的降级。
+    """
     if state.daemon and not state.once:
+        if not hasattr(os, "fork"):
+            log.error(
+                "--daemon 需要 POSIX fork，当前平台不支持；请用前台模式或系统服务管理器"
+            )
+            return 1
         if os.fork() != 0:
             # 父进程 → 立即退出（shell 收回提示符）
             sys.exit(0)
@@ -350,6 +393,7 @@ def _detach_if_daemon(state: _EngineState) -> None:
             state.log_backups,
             replace_handlers=False,
         )
+    return 0
 
 
 def _make_service(state: _EngineState, d):
@@ -729,6 +773,38 @@ def _restart_task(state: _EngineState, name: str) -> tuple[bool, str]:
     return True, "已按最新配置重启"
 
 
+def _engine_metrics(state: _EngineState) -> str:
+    """队列 / Worker / 外部任务的指标片段（Prometheus exposition）。
+
+    资源在启动流程后段才创建，这里按调用时读取，避免时序耦合。
+    """
+    lines: list[str] = []
+    if state.job_store is not None:
+        counts = state.job_store.counts()
+        lines.append("# HELP task_queue_jobs Durable job queue count by status")
+        lines.append("# TYPE task_queue_jobs gauge")
+        for status in ("pending", "running", "succeeded", "dead"):
+            lines.append(
+                f'task_queue_jobs{{status="{status}"}} {counts.get(status, 0)}'
+            )
+    if state.worker is not None:
+        lines.append("# HELP task_worker_count Worker processes in the pool")
+        lines.append("# TYPE task_worker_count gauge")
+        lines.append(f"task_worker_count {state.worker.worker_view()['count']}")
+        lines.append("# HELP task_worker_restarts_total Worker process restarts")
+        lines.append("# TYPE task_worker_restarts_total counter")
+        lines.append(f"task_worker_restarts_total {state.worker.restart_total}")
+    if state.external_registry is not None:
+        snap = state.external_registry.snapshot()
+        lines.append("# HELP task_external_tasks Registered external task leases")
+        lines.append("# TYPE task_external_tasks gauge")
+        lines.append(f"task_external_tasks {snap['count']}")
+        lines.append("# HELP task_external_lost Lost external task leases")
+        lines.append("# TYPE task_external_lost gauge")
+        lines.append(f"task_external_lost {snap['lost']}")
+    return "\n".join(lines)
+
+
 def _start_http(state: _EngineState) -> int:
     """⑥⑦ 启动 HealthServer 与可选控制 API；APIServer 失败返回 1。"""
     # ⑥ 启动 HealthServer（监控端点）
@@ -742,6 +818,7 @@ def _start_http(state: _EngineState) -> int:
         host=state.http_host,
         port=state.http_port,
         external_registry=state.external_registry,
+        metrics_provider=lambda: _engine_metrics(state),
     )
     state.health.start()
 
@@ -770,6 +847,7 @@ def _start_http(state: _EngineState) -> int:
         "job_concurrency": state.job_concurrency,
         "job_lease_seconds": state.job_lease_seconds,
         "job_max_attempts": state.job_max_attempts,
+        "max_pending_runs": state.job_max_pending,
         "extension_routes": state.extension_routes,
         "external_registry": state.external_registry,
         "config_store": state.config_store,
@@ -977,6 +1055,8 @@ def run_engine(
     job_concurrency: int = 8,
     job_lease_seconds: float = 300.0,
     job_max_attempts: int = 3,
+    # 🆕 一次性执行待处理上限（有界队列，防提交风暴）
+    job_max_pending: int = 32,
     # 🆕 业务扩展（核心不感知任何具体业务）
     extensions: list | None = None,
     extension_args: object | None = None,
@@ -1029,6 +1109,7 @@ def run_engine(
         job_concurrency=job_concurrency,
         job_lease_seconds=job_lease_seconds,
         job_max_attempts=job_max_attempts,
+        job_max_pending=job_max_pending,
         extensions=extensions,
         extension_args=extension_args,
         config_store=config_store,
@@ -1048,7 +1129,8 @@ def run_engine(
         state.http_port, state.api_port, daemon=state.daemon, once=state.once
     ):
         return 1
-    _detach_if_daemon(state)
+    if _detach_if_daemon(state):
+        return 1
     for step in (_discover_and_build, _attach_remote_consumers):
         rc = step(state)
         if rc:
@@ -1244,6 +1326,12 @@ def main(argv: list[str] | None = None) -> int:
         default=3,
         help="任务最大尝试次数（默认 3，超过进入死信）",
     )
+    parser.add_argument(
+        "--max-pending-runs",
+        type=int,
+        default=32,
+        help="一次性执行/待处理上限（默认 32，超出直接拒绝，防提交风暴）",
+    )
     # 🆕 业务扩展：可重复；spec 为 module[:Class]
     parser.add_argument(
         "--extension",
@@ -1415,6 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
         job_concurrency=args.job_concurrency,
         job_lease_seconds=args.job_lease,
         job_max_attempts=args.job_max_attempts,
+        job_max_pending=args.max_pending_runs,
         extensions=extensions,
         extension_args=args,
         redis_stream_url=args.redis_stream_url,

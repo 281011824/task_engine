@@ -123,6 +123,8 @@ class WorkerProcess:
         self._supervisor: threading.Thread | None = None
         self._last_heartbeat = 0.0
         self._fatal_error: str | None = None
+        # 累计重启次数（只增不减，指标用；与退避逻辑里的局部计数含义不同）
+        self._restarts = 0
         # 服务被删除时通知上层（WorkerPool 用来清理全局放置表）
         self.on_service_removed: Any = None
 
@@ -130,6 +132,11 @@ class WorkerProcess:
     def pid(self) -> int | None:
         proc = self._proc
         return proc.pid if proc is not None else None
+
+    @property
+    def restarts(self) -> int:
+        """累计重启次数（进程崩溃后被监督循环重拉的次数）。"""
+        return self._restarts
 
     def cpu_seconds(self) -> float | None:
         """读取 /proc/<pid>/stat 的累计 CPU 秒数，用于负载采样。"""
@@ -316,6 +323,7 @@ class WorkerProcess:
             if self._stop_event.is_set():
                 break
             restarts += 1
+            self._restarts += 1
             if restarts > _MAX_RESTARTS:
                 logger.critical("worker crashed %d times, giving up", _MAX_RESTARTS)
                 break

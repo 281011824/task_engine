@@ -23,7 +23,8 @@
     "db": "task_io_logs/jobs.db",
     "concurrency": 8,
     "lease_seconds": 300.0,
-    "max_attempts": 3
+    "max_attempts": 3,
+    "max_pending": 32
   },
   "coordination": {
     "enabled": false,

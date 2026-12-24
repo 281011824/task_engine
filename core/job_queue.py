@@ -35,6 +35,8 @@ _MAX_ERROR_CHARS = 8_000
 # 终态任务保留上限；每 _PRUNE_EVERY 次入队才检查一次，清理只删溢出量。
 _MAX_TERMINAL_JOBS = 2_000
 _PRUNE_EVERY = 64
+# 任务的全部合法状态（与 DB 内取值一致），指标与参数校验共用
+_STATUSES = ("pending", "running", "succeeded", "dead")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -499,7 +501,7 @@ class JobQueueStore:
     def list(self, limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise ValueError(f"limit must be in [1, 500], got {limit}")
-        allowed = {"pending", "running", "succeeded", "dead"}
+        allowed = set(_STATUSES)
         if status is not None and status not in allowed:
             raise ValueError(f"status must be one of {sorted(allowed)}, got {status!r}")
         with self._lock:
@@ -559,6 +561,17 @@ class JobQueueStore:
                 "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('pending', 'running')"
             ).fetchone()
         return int(row["n"])
+
+    def counts(self) -> dict[str, int]:
+        """按状态统计任务数（指标用）；未出现的状态补 0，便于导出固定族。"""
+        result = dict.fromkeys(_STATUSES, 0)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+            ).fetchall()
+        for row in rows:
+            result[str(row["status"])] = int(row["n"])
+        return result
 
     def close(self) -> None:
         with self._lock:

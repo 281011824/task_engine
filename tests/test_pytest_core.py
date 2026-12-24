@@ -610,3 +610,52 @@ def test_async_run_once_via_execute_once():
     svc = _AsyncOnceService()
     assert svc.execute_once() == {"async": True}
     assert svc.last_elapsed_ms >= 10
+
+
+# ================================================================== 9. 新增指标与端口归属
+# ==================================================================
+class TestQueueMetricsAndPortOwnership:
+    def test_counts_include_zero_statuses(self, tmp_path):
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            store.enqueue(class_path="x.Job")
+            assert store.counts() == {
+                "pending": 1,
+                "running": 0,
+                "succeeded": 0,
+                "dead": 0,
+            }
+        finally:
+            store.close()
+
+    def test_health_metrics_provider_is_appended(self):
+        from task_engine.network.http.health import HealthServer
+
+        server = HealthServer(
+            [], metrics_provider=lambda: 'task_queue_jobs{status="pending"} 3'
+        )
+        assert 'task_queue_jobs{status="pending"} 3' in server._metrics()
+
+    def test_kill_port_never_kills_unrecorded_process(self, monkeypatch):
+        import task_engine.run as run_mod
+
+        killed: list[int] = []
+        monkeypatch.setattr(run_mod, "_port_owner_pids", lambda port: [4242])
+        monkeypatch.setattr(run_mod.os, "kill", lambda pid, sig: killed.append(pid))
+        monkeypatch.setattr(run_mod.time, "sleep", lambda seconds: None)
+        # 无 PID 文件 / PID 不一致 → 观察窗口后仍占用，拒绝误杀
+        assert run_mod._kill_port(8765, "HealthServer", expected_pid=None) is False
+        assert run_mod._kill_port(8765, "HealthServer", expected_pid=999999) is False
+        assert killed == []
+
+    def test_kill_port_returns_true_when_free(self, monkeypatch):
+        import task_engine.run as run_mod
+
+        monkeypatch.setattr(run_mod, "_port_owner_pids", lambda port: [])
+        assert run_mod._kill_port(8765, "HealthServer", expected_pid=None) is True
+
+    def test_api_server_rejects_invalid_max_pending(self):
+        from task_engine.network.http.api_server import APIServer
+
+        with pytest.raises(ValueError):
+            APIServer([], port=0, max_pending_runs=0)

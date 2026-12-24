@@ -286,7 +286,7 @@ python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFI
 | `server` | `http_host` / `http_port` / `api_port` / `auth_token` |
 | `runtime` | `tasks_package` / `only` / `watch_dirs` / `scan_interval` / `hot_registry` / `auto_start_new` |
 | `execution` | `isolation`（进程隔离默认值）/ `worker_process` |
-| `jobs` | `db` / `concurrency` / `lease_seconds` / `max_attempts` |
+| `jobs` | `db` / `concurrency` / `lease_seconds` / `max_attempts` / `max_pending`（一次性执行待处理上限） |
 | `coordination` | `enabled` / `redis_url` / `instance_id` / `zone` / `capacity` / `key_prefix` |
 | `logging` | `daemon` / `log_file` / `log_max_bytes` / `log_backups` |
 | `panel` | `enabled` / `refresh_interval` / `allow_engine_control` |
@@ -483,6 +483,8 @@ class DetectTask(ThreadService):
 - 超过 **3 × 心跳周期**（引擎侧默认 5s，即 15s）没有心跳 → 状态变 `lost`；下一次心跳自动恢复；
 - 引擎**只排队指令，不直接杀进程**：`pause/resume/stop` 由外部进程拉取后自己执行；
 - 外部进程崩溃**不会被引擎自动重启**（进程不归引擎托管），引擎只如实报告 `lost`；
+- 指令队列是 **at-most-once**：指令被拉取即从队列移除，外部进程若在"拉取后、执行前"
+  崩溃，该条指令直接丢失（不会重放）；执行类的强一致语义请走持久任务队列 `jobs`；
 - 同名旧租约处于 `lost` 时，新进程注册会自动清掉旧行，避免面板上留幽灵条目。
 
 监控入口：`GET /status` 的 `external` 区块、`GET /api/v1/tasks` 的 `external` 字段，
@@ -896,6 +898,19 @@ curl http://127.0.0.1:8765/metrics   ← Prometheus exposition 格式（可接 G
 ```
 
 > 🔒 `auth_token` 为空且绑定非回环地址（`0.0.0.0` / `::` 等）时，`/status` 与 `/metrics` 将返回 401。建议部署时设置 `--auth-token`。
+
+`/metrics` 指标族（全部零依赖手写）：
+
+| 指标 | 类型 | 含义 |
+| --- | --- | --- |
+| `task_run_total{name}` | counter | 每个任务的累计运行次数 |
+| `task_errors_total{name}` | counter | 每个任务的累计异常次数 |
+| `task_paused_gauge{name}` | gauge | 暂停状态（0=运行，1=暂停） |
+| `nng_control_connected` | gauge | NNG 控制面连通性（1=通） |
+| `task_queue_jobs{status}` | gauge | 持久队列按状态计数（pending/running/succeeded/dead） |
+| `task_worker_count` | gauge | Worker 进程池当前进程数（仅 worker 模式） |
+| `task_worker_restarts_total` | counter | Worker 进程累计重启次数 |
+| `task_external_tasks` / `task_external_lost` | gauge | 外部任务租约总数 / 失联数 |
 
 `/status` 返回（真实字段已补全）：
 ```json

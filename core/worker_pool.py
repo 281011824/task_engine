@@ -173,11 +173,19 @@ class WorkerPool:
                 {
                     "index": index,
                     "pid": worker.pid,
+                    "restarts": worker.restarts,
                     "cpu_percent": round(self._last_usage.get(worker.pid or 0, 0.0), 1),
                     "services": sorted(worker.alive_names()),
                 }
             )
         return {"count": len(workers), "max": self._max_workers, "workers": items}
+
+    @property
+    def restart_total(self) -> int:
+        """所有 Worker 进程的累计重启次数（指标用）。"""
+        with self._lock:
+            workers = list(self._workers)
+        return sum(worker.restarts for worker in workers)
 
     # ------------------------------------------------------------ 内部：选点与迁移
     def _new_worker(self, specs: list[dict[str, Any]]) -> WorkerProcess:
