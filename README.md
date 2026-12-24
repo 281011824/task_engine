@@ -1192,6 +1192,41 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
 - 生产环境务必设置 `--auth-token`；`--auto-start-new` 默认关闭（新任务仅注册，不自动启动）。
 - 热加载代码与引擎同进程运行，`--watch-dir` 必须是可信目录。
 
+#### 生产不停机上线 SOP（已实机验证）
+
+长期后台运行时，新增/更新/下线任务都**不需要重启引擎**。前提：启动时开了热注册并指向发布专用目录，例如
+`python cli.py run --daemon --watch-dir /data/tasks --scan-interval 2 --auth-token ***`（**不要**加 `--no-hot-registry`）。
+
+```bash
+# ① 新增：把 my_task.py 放进 /data/tasks（发布流程写，非手工）
+#    引擎在 scan-interval 内注册为新类型（只注册，不启动，auto_start=false）
+curl -H "Authorization: Bearer ***" localhost:8766/api/v1/task-types | grep my_task
+#    人工确认后显式启动（这道人工闸门是生产与开发的区别）
+curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" \
+     -d '{"class":"my_task"}' localhost:8766/api/v1/services
+python cli.py list   # my_task 🟢运行，进入统一管控
+
+# ② 更新：直接覆盖 my_task.py → 新版本 active、旧版本 superseded，
+#    运行中实例仍跑旧代码（不中断）；滚动切换到新代码：
+curl -X DELETE -H "Authorization: Bearer ***" localhost:8766/api/v1/services/my_task
+curl -X POST  -H "Authorization: Bearer ***" -H "Content-Type: application/json" \
+     -d '{"class":"my_task"}' localhost:8766/api/v1/services
+
+# ③ 下线：先停实例，再删文件
+curl -X DELETE -H "Authorization: Bearer ***" localhost:8766/api/v1/services/my_task
+rm /data/tasks/my_task.py   # 文件消失仅标记 missing，不影响其他任务
+```
+
+新增任务有三条进入管控的通道，按生产适用度排序：
+
+| 通道 | 做法 | 生产建议 |
+|---|---|---|
+| 热注册 + API 显式启动（上面的 SOP） | 文件进可信目录 → 注册 → 人工 POST 启动 | ✅ 推荐：代码经发布流程落地，启动有人工闸门 |
+| 纯 API 反射 | `POST /api/v1/services {"class":"pkg.mod.Cls"}`，类须 `remote_invocable=True` 且已在 `sys.path` | 仅适合已随发布装进包的类，新文件不适用 |
+| `--auto-start-new` | 新文件一注册就自动启动 | ⚠️ 生产慎用：任何落入 watch-dir 的文件都会被直接执行，少一道闸门 |
+
+安全边界：`--watch-dir` 就是代码执行信任边界（目录写权限 = 在引擎进程内执行代码的权限），必须只授权给发布流程；`--auto-start-new` 保持关闭；API 务必带 `--auth-token`。不需要不停机新增的场景，直接 `--no-hot-registry` 最稳。
+
 ---
 
 ## 🏛 分层架构：通用核心 + 业务扩展
@@ -1648,9 +1683,9 @@ python run.py --http-port 8765 --api-port 8766 \
   --worker-process --worker-max 4
 ```
 
+- **生产环境默认加 `--no-hot-registry`**：热注册是唯一一个"引擎运行中行为会被文件系统事件改变"的通道——任务文件被修改/新增会在运行中加载或卸载服务。生产环境任务文件应当只随发布变更，因此默认关闭；只有确实需要热插拔的开发/调试场景才保留默认开启
 - 纯 I/O、轻量周期任务：可以去掉 `--worker-process`
 - 图像处理/CPU 重任务：保留 Worker 池，或改用 `--isolation`
-- 任务文件稳定后加 `--no-hot-registry`，减少运行期扫描；需要热插拔时保留默认
 - 一次性任务默认 `at-least-once`，业务侧需保证幂等
 
 ---
