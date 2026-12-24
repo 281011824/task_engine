@@ -108,9 +108,7 @@ def demo_http_submit() -> None:
                     print(f"     duration_ms = {result.get('duration_ms')}")
                     break
                 elif status == "error":
-                    print(
-                        f"  ❌ 任务失败: {result.get('error_type')} {result.get('error', '')}"
-                    )
+                    print(f"  ❌ 任务失败: {result.get('error_type')} {result.get('error', '')}")
                     break
             except urllib.error.HTTPError as e:
                 print(f"  [{attempt + 1}] HTTP {e.code} (可能还在跑)")
@@ -229,9 +227,7 @@ def demo_error_task() -> None:
 
     print("  📦 RunResult")
     print(f"     status     = {result.status}")
-    print(
-        f"     error_type = {result.error_type}"
-    )  # 应该是 ImportError / BAD_CLASS 之类
+    print(f"     error_type = {result.error_type}")  # 应该是 ImportError / BAD_CLASS 之类
     print(f"     error      = {result.error}")
 
     assert result.status == "error", f"预期 error 但拿到 {result.status}"
