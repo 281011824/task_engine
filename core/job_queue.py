@@ -263,6 +263,45 @@ class JobQueueStore:
                 raise
         return job_id
 
+    def submit(
+        self,
+        fn: type,
+        *,
+        label: str = "",
+        max_attempts: int = 3,
+        priority: int = 0,
+        level: str | None = None,
+        **kwargs: Any,
+    ) -> str:
+        """按任务类入队，内部仍落 ``class_path``，保持跨进程可重建。
+
+        持久化队列不能存类引用（Worker 在别的进程里恢复任务），落盘格式仍是
+        ``module.qualname``；这里只是把「手写字符串」换成可补全、可改名检查的
+        写法。执行侧只认 ``ThreadService`` 子类，所以这里提前拒绝其他对象，
+        避免入队成功、执行时才报错。函数内定义的类（``<locals>``）无法跨进程
+        导入，同样直接拒绝。
+        """
+        from task_engine.core.base import ThreadService
+
+        if not (isinstance(fn, type) and issubclass(fn, ThreadService)):
+            raise TypeError(f"submit() needs a ThreadService subclass, got {fn!r}")
+        module = getattr(fn, "__module__", "")
+        qualname = getattr(fn, "__qualname__", "")
+        if not module or not qualname:
+            raise TypeError(f"submit() needs an importable task class, got {fn!r}")
+        if "<locals>" in qualname:
+            raise ValueError(
+                f"submit() cannot persist local classes: {module}.{qualname}"
+            )
+        return self.enqueue(
+            class_path=f"{module}.{qualname}",
+            kwargs=kwargs,
+            label=label,
+            max_attempts=max_attempts,
+            priority=priority,
+            level=level,
+        )
+
     def claim(self, owner: str, lease_seconds: float) -> dict[str, Any] | None:
         """原子领取一个到期任务；返回带 lease_token 的任务行。"""
         now = time.time()

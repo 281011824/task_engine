@@ -27,6 +27,11 @@ _REBASELINE_SPREAD_PCT = 2.0
 # 闸门计数（/state 的 ticks_* ）才是可靠信号；日志只用于「看一眼发生了什么」。
 _DIRTY_LOG_INTERVAL = 5.0
 
+# 限流表的键上限（category:symbol）。全市场盯盘时 symbol 会持续轮换，
+# 只增不减的字典是典型的长期运行缓慢膨胀；超过上限就整体重置，
+# 代价只是各 symbol 多打一行日志，不影响计数与丢弃行为。
+_DIRTY_LOG_KEYS_MAX = 4096
+
 
 def _parse_ts(value: Any) -> float | None:
     """把交易所时间戳归一成 epoch 秒；无法解析返回 None。
@@ -239,6 +244,7 @@ class TradingRuntime:
             self._by_symbol[rule.symbol] = [
                 item for item in self._by_symbol.get(rule.symbol, []) if item != rule_id
             ]
+            self._prune_dirty_logs_locked(rule.symbol)
             try:
                 self._store.save(list(self._rules.values()))
             except OSError as exc:
@@ -342,7 +348,9 @@ class TradingRuntime:
                 "price_rebaseline_ticks": self._price_rebaseline_ticks,
                 "price_rebaseline_min_seconds": self._price_rebaseline_min_seconds,
                 "price_rebaseline_max_move_pct": self._price_rebaseline_max_move_pct,
+                "rebaseline": self._rebaseline_state(),
                 "feed_silence_halt_seconds": self._feed_silence_halt_seconds,
+                "dirty_log_keys": len(self._dirty_logs),
                 "decisions": self.decisions,
                 "orders_sent": self._executor.sent,
                 "orders_failed": self._executor.failed,
@@ -352,6 +360,25 @@ class TradingRuntime:
                 "feed_status": self._feed_status,
                 "state_save_errors": self.state_save_errors,
             }
+
+    def _rebaseline_state(self) -> dict[str, Any]:
+        """换档路径是否真的可达：配置写错时面板要能直接看见，而不是只翻启动日志。
+
+        `price_rebaseline_ticks=0` 是主动关闭（enabled=False），与「配置互斥导致
+        永久不可达」（enabled=True/reachable=False）必须能区分开，否则面板会把
+        一个刻意的配置报成故障。
+        """
+        if self._price_rebaseline_ticks <= 0:
+            return {"enabled": False, "reachable": False, "blocked_reason": "disabled"}
+        deviation = self._price_deviation_pct
+        max_move = self._price_rebaseline_max_move_pct
+        if deviation is not None and max_move is not None and max_move <= deviation:
+            return {
+                "enabled": True,
+                "reachable": False,
+                "blocked_reason": "max_move_pct<=price_deviation_pct",
+            }
+        return {"enabled": True, "reachable": True, "blocked_reason": ""}
 
     # ------------------------------------------------------------ tick 入口
     def on_tick(self, tick: Tick) -> None:
@@ -644,6 +671,18 @@ class TradingRuntime:
             ages[symbol] = None if stamp is None else round(now - stamp, 3)
         return ages
 
+    def _prune_dirty_logs_locked(self, symbol: str) -> None:
+        """symbol 已无任何规则时回收它的限流键（调用方需持锁）。
+
+        只删日志限流条目，不影响闸门计数；若之后该 symbol 再出现脏 tick，
+        会重新建一条键（最多多打一行日志）。
+        """
+        if any(rule.symbol == symbol for rule in self._rules.values()):
+            return
+        suffix = f":{symbol}"
+        for key in [k for k in self._dirty_logs if k.endswith(suffix)]:
+            del self._dirty_logs[key]
+
     def _log_tick_drop(
         self, category: str, symbol: str, level: int, message: str, *args: Any
     ) -> None:
@@ -655,7 +694,11 @@ class TradingRuntime:
         在下一行后面补一条 `suppressed N` 汇总，因此信息不会丢。
         """
         now = time.monotonic()
-        previous = self._dirty_logs.get(key := f"{category}:{symbol}")
+        key = f"{category}:{symbol}"
+        if key not in self._dirty_logs and len(self._dirty_logs) >= _DIRTY_LOG_KEYS_MAX:
+            # 键数封顶：宁可重置后少量重复日志，也不让字典随 symbol 轮换无限增长
+            self._dirty_logs.clear()
+        previous = self._dirty_logs.get(key)
         if previous is not None and now - previous[0] < _DIRTY_LOG_INTERVAL:
             self._dirty_logs[key] = (previous[0], previous[1] + 1)
             return
@@ -678,6 +721,9 @@ class TradingRuntime:
         静默会在开盘前就把引擎刹停。没有活跃规则时也不武装：此时该 symbol
         的首个 tick 会被闸门丢弃（无基线、无可参照规则），静默计时永远不
         续命，行情正常也会在阈值一到就误刹。
+
+        检测粒度是 saver 线程的 `_saver_wait`（阈值/2，上限 1s），所以实际
+        刹停时刻落在 [阈值, 阈值×1.5]；这是巡检间隔，不是计时被重置。
         """
         limit = self._feed_silence_halt_seconds
         if limit is None or self._feed is None:

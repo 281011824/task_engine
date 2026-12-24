@@ -772,6 +772,90 @@ def test_unreachable_rebaseline_warns(tmp_path, caplog) -> None:
         runtime.stop()
 
 
+def test_state_exposes_rebaseline_reachability(tmp_path) -> None:
+    """换档可达性必须能在 /state 里看到，不能只留在启动日志里。"""
+    runtime = _runtime(tmp_path)
+    try:
+        assert runtime.state()["rebaseline"] == {
+            "enabled": True,
+            "reachable": True,
+            "blocked_reason": "",
+        }
+    finally:
+        runtime.stop()
+
+    blocked = _runtime(
+        tmp_path, price_deviation_pct=30.0, price_rebaseline_max_move_pct=20.0
+    )
+    try:
+        assert blocked.state()["rebaseline"] == {
+            "enabled": True,
+            "reachable": False,
+            "blocked_reason": "max_move_pct<=price_deviation_pct",
+        }
+    finally:
+        blocked.stop()
+
+    disabled = _runtime(tmp_path, price_rebaseline_ticks=0)
+    try:
+        # 主动关闭不能与「配置互斥导致不可达」混为一谈
+        assert disabled.state()["rebaseline"] == {
+            "enabled": False,
+            "reachable": False,
+            "blocked_reason": "disabled",
+        }
+    finally:
+        disabled.stop()
+
+
+def test_dirty_log_keys_are_pruned_when_symbol_loses_rules(tmp_path) -> None:
+    """symbol 的规则全删后，它的日志限流键要回收，避免长期运行只增不减。"""
+    runtime = _runtime(tmp_path)
+    try:
+        first = runtime.add_rule(
+            {
+                "symbol": SYMBOL,
+                "side": "long",
+                "qty": 100,
+                "entry_price": 100.0,
+                "stop_loss": 95.0,
+            }
+        )
+        second = runtime.add_rule(
+            {
+                "symbol": "000001.SZ",
+                "side": "long",
+                "qty": 100,
+                "entry_price": 10.0,
+                "stop_loss": 9.0,
+            }
+        )
+        runtime._log_tick_drop("non_finite", SYMBOL, logging.WARNING, "x")
+        runtime._log_tick_drop("non_finite", "000001.SZ", logging.WARNING, "x")
+        assert runtime.state()["dirty_log_keys"] == 2
+
+        assert runtime.delete_rule(first.rule_id) is True
+        assert runtime.state()["dirty_log_keys"] == 1
+        assert set(runtime._dirty_logs) == {"non_finite:000001.SZ"}
+
+        assert runtime.delete_rule(second.rule_id) is True
+        assert runtime.state()["dirty_log_keys"] == 0
+    finally:
+        runtime.stop()
+
+
+def test_dirty_log_keys_are_capped(tmp_path, monkeypatch) -> None:
+    """限流表必须有上限：持续轮换 symbol 时不能无限膨胀。"""
+    monkeypatch.setattr(trading_runtime, "_DIRTY_LOG_KEYS_MAX", 2)
+    runtime = _runtime(tmp_path)
+    try:
+        for index in range(5):
+            runtime._log_tick_drop("non_finite", f"S{index}", logging.WARNING, "x")
+        assert runtime.state()["dirty_log_keys"] <= 2
+    finally:
+        runtime.stop()
+
+
 def test_state_exposes_per_symbol_tick_age(tmp_path) -> None:
     """多 symbol 下要能看出「哪个 symbol 断流」，全局 last_tick_age 做不到。"""
     runtime = _runtime(tmp_path)

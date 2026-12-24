@@ -412,6 +412,46 @@ class TestJobQueuePriorityAndRecovery:
             store.close()
 
 
+class TestJobQueueSubmit:
+    """submit(fn) 只是 class_path 的薄封装：落盘格式与跨进程语义不变。"""
+
+    def test_submit_persists_module_qualname_and_kwargs(self, tmp_path):
+        from task_engine.tasks.hello_world import HelloWorldTask
+
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            job_id = store.submit(HelloWorldTask, say_hello="yo", label="hello")
+            claimed = store.claim("worker-a", 60)
+            assert claimed is not None and claimed["id"] == job_id
+            assert (
+                claimed["class_path"] == "task_engine.tasks.hello_world.HelloWorldTask"
+            )
+            assert claimed["kwargs"] == {"say_hello": "yo"}
+            assert claimed["label"] == "hello"
+        finally:
+            store.close()
+
+    def test_submit_rejects_non_task_and_local_class(self, tmp_path):
+        from task_engine.tasks.hello_world import HelloWorldTask
+
+        class LocalTask(HelloWorldTask):
+            pass
+
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            with pytest.raises(TypeError):
+                store.submit(lambda: None)
+            with pytest.raises(TypeError):
+                store.submit(object)
+            # 函数内定义的类无法被 Worker 重新导入，必须入队前就拒绝
+            with pytest.raises(ValueError):
+                store.submit(LocalTask)
+            # 拒绝后队列里不应残留任务
+            assert store.pending_count() == 0
+        finally:
+            store.close()
+
+
 # ================================================================== 7. 终态清理 / 租约回收
 # ==================================================================
 class TestJobQueueTerminalPruneAndRecovery:

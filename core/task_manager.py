@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from task_engine import ThreadService
+from .base import ThreadService
 
 logger = logging.getLogger(__name__)
 

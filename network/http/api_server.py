@@ -53,11 +53,11 @@ import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from task_engine import ThreadService
 from task_engine.core.coordination.models import (
     TASK_STATUS_ACTIVE,
     TASK_STATUS_STOPPED,
@@ -80,6 +80,8 @@ from task_engine.core.task_levels import (
     normalize_level,
     priority_for_level,
 )
+
+from ...core.base import ThreadService
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +117,28 @@ def _resolve_task_level(payload: dict, *, required: bool = False) -> tuple[str, 
     if required:
         raise ValueError("need 'level' or 'priority'")
     return DEFAULT_LEVEL, priority_for_level(DEFAULT_LEVEL)
+
+
+class _CreateRejected(Exception):
+    """create-service 的可预期拒绝：直接映射成 HTTP 状态与响应体。"""
+
+    def __init__(self, status: int, body: dict) -> None:
+        super().__init__(str(body.get("error", "rejected")))
+        self.status = status
+        self.body = body
+
+
+@dataclass(frozen=True)
+class _CreateRequest:
+    """校验通过后的 create-service 入参（worker / 本地两条分支共用）。"""
+
+    class_path: str
+    name: str
+    explicit_name: str | None
+    kwargs: dict
+    cls: type
+    rec: Any
+    isolation: bool
 
 
 class APIServer:
@@ -1491,43 +1515,49 @@ class APIServer:
         if self._coordination:
             self._handle_create_service_coord(handler, payload)
             return
-        # 输入验证
+        try:
+            request = self._parse_create_request(payload)
+            if self._worker is not None:
+                body = self._create_service_in_worker(request)
+            else:
+                body = self._create_service_locally(request, payload)
+        except _CreateRejected as exc:
+            handler._send_json(exc.status, exc.body)
+            return
+        handler._send_json(201, body)
+
+    def _parse_create_request(self, payload: dict) -> _CreateRequest:
+        """校验入参、解析任务类并做重名检查；可预期拒绝抛 ``_CreateRejected``。"""
         class_path = payload.get("class") or payload.get("type")
         svc_name = payload.get("name")
         kwargs = payload.get("kwargs") or {}
 
         if not class_path:
-            handler._send_json(400, {"error": "missing required field: class"})
-            return
+            raise _CreateRejected(400, {"error": "missing required field: class"})
         if svc_name and not isinstance(svc_name, str):
-            handler._send_json(400, {"error": "name must be string"})
-            return
+            raise _CreateRejected(400, {"error": "name must be string"})
         if not isinstance(kwargs, dict):
-            handler._send_json(400, {"error": "kwargs must be object"})
-            return
+            raise _CreateRejected(400, {"error": "kwargs must be object"})
 
         # 解析任务类：优先热发现注册表（可信目录），回退反射白名单
-        original_class_path = class_path
         rec = self._registry.resolve(class_path) if self._registry is not None else None
         cls = rec.cls if rec is not None else self._load_task_class(class_path)
         if cls is None:
-            handler._send_json(
+            raise _CreateRejected(
                 400,
                 {
                     "error": "unknown task class",
-                    "class": original_class_path,
+                    "class": class_path,
                     "hint": "GET /api/v1/task-types for available classes",
                 },
             )
-            return
 
         # 用 payload.name 或类默认 name
         resolved_name = svc_name or (
             rec.name if rec is not None else getattr(cls, "name", "")
         )
-        existing = self._find_service(resolved_name)
-        if existing is not None:
-            handler._send_json(
+        if self._find_service(resolved_name) is not None:
+            raise _CreateRejected(
                 409,
                 {
                     "error": "service already exists",
@@ -1535,169 +1565,145 @@ class APIServer:
                     "hint": "DELETE /api/v1/services/{name} first, or use different name",
                 },
             )
-            return
 
         isolation = payload.get("isolation")
         if isolation is not None and not isinstance(isolation, bool):
-            handler._send_json(400, {"error": "isolation must be boolean"})
-            return
+            raise _CreateRejected(400, {"error": "isolation must be boolean"})
         if isolation is None:
             isolation = bool(getattr(cls, "process_isolated", False))
+        return _CreateRequest(
+            class_path=class_path,
+            name=resolved_name,
+            explicit_name=svc_name,
+            kwargs=kwargs,
+            cls=cls,
+            rec=rec,
+            isolation=isolation,
+        )
 
-        # 🆕 Manager+Worker 模式：构造/启动全部转发给 Worker，Manager 只持有代理
-        if self._worker is not None:
-            if isolation:
-                handler._send_json(
-                    400,
-                    {
-                        "error": "isolation is not supported with --worker-process",
-                    },
-                )
-                return
-            worker_class_path = original_class_path
-            try:
-                svc = self._worker.create_service(
-                    class_path=worker_class_path,
-                    name=resolved_name,
-                    kwargs=kwargs,
-                    **(
-                        {"file": rec.file, "class_name": rec.class_name}
-                        if rec is not None
-                        else {}
-                    ),
-                )
-            except (TypeError, ValueError) as exc:
-                logger.error("api: bad kwargs for %s: %s", worker_class_path, exc)
-                handler._send_json(400, {"error": str(exc)})
-                return
-            except Exception as exc:
-                logger.exception("api: worker create %s failed", worker_class_path)
-                handler._send_json(
-                    502,
-                    {
-                        "error": "worker create failed",
-                        "detail": f"{type(exc).__name__}: {exc}",
-                    },
-                )
-                return
-            with self._list_lock:
-                self._services.append(svc)
-            handler._send_json(
-                201,
-                {
-                    "status": "started",
-                    "name": resolved_name,
-                    "class": worker_class_path,
-                    "source": "worker",
-                    "version": getattr(rec, "version", "") if rec is not None else "",
-                    "isolation": False,
-                    "services_count": len(self._services),
-                },
+    def _create_service_in_worker(self, request: _CreateRequest) -> dict:
+        """Manager+Worker 模式：构造/启动全部转发给 Worker，Manager 只持有代理。"""
+        if request.isolation:
+            raise _CreateRejected(
+                400, {"error": "isolation is not supported with --worker-process"}
             )
-            return
-
-        # ✅ replicas / generation：即使单机模式下这些字段语义上归 coordination，
-        #    非法值也不应被静默忽略——统一 try/except int() 做入参防御（P1-8 扩展覆盖）
         try:
-            replicas = int(payload.get("replicas", 1) or 1)
+            svc = self._worker.create_service(
+                class_path=request.class_path,
+                name=request.name,
+                kwargs=request.kwargs,
+                **(
+                    {"file": request.rec.file, "class_name": request.rec.class_name}
+                    if request.rec is not None
+                    else {}
+                ),
+            )
         except (TypeError, ValueError) as exc:
-            handler._send_json(
-                400,
+            logger.error("api: bad kwargs for %s: %s", request.class_path, exc)
+            raise _CreateRejected(400, {"error": str(exc)}) from exc
+        except Exception as exc:
+            logger.exception("api: worker create %s failed", request.class_path)
+            raise _CreateRejected(
+                502,
                 {
-                    "error": "replicas must be integer",
-                    "detail": str(exc),
+                    "error": "worker create failed",
+                    "detail": f"{type(exc).__name__}: {exc}",
                 },
-            )
-            return
+            ) from exc
+        with self._list_lock:
+            self._services.append(svc)
+        return {
+            "status": "started",
+            "name": request.name,
+            "class": request.class_path,
+            "source": "worker",
+            "version": (
+                getattr(request.rec, "version", "") if request.rec is not None else ""
+            ),
+            "isolation": False,
+            "services_count": len(self._services),
+        }
+
+    def _create_service_locally(self, request: _CreateRequest, payload: dict) -> dict:
+        """单机/进程隔离模式：本地构造并启动服务实例。"""
+        # replicas / generation：即使单机模式下这些字段语义上归 coordination，
+        # 非法值也不应被静默忽略——统一 try/except int() 做入参防御（P1-8 扩展覆盖）
+        raw_replicas = payload.get("replicas")
+        try:
+            # 只把 None 当默认值：0 是非法入参，不能被 `or 1` 悄悄改成 1
+            replicas = 1 if raw_replicas is None else int(raw_replicas)
+        except (TypeError, ValueError) as exc:
+            raise _CreateRejected(
+                400, {"error": "replicas must be integer", "detail": str(exc)}
+            ) from exc
         if replicas < 1 or replicas > 1000:
-            handler._send_json(
+            raise _CreateRejected(
                 400,
-                {
-                    "error": "replicas out of range [1, 1000]",
-                    "replicas": replicas,
-                },
+                {"error": "replicas out of range [1, 1000]", "replicas": replicas},
             )
-            return
 
         try:
             expected_gen = int(payload.get("generation", 0) or 0)
         except (TypeError, ValueError) as exc:
-            handler._send_json(
-                400,
-                {
-                    "error": "generation must be integer",
-                    "detail": str(exc),
-                },
-            )
-            return
+            raise _CreateRejected(
+                400, {"error": "generation must be integer", "detail": str(exc)}
+            ) from exc
         if expected_gen < 0:
-            handler._send_json(
-                400,
-                {
-                    "error": "generation must be >= 0",
-                    "generation": expected_gen,
-                },
+            raise _CreateRejected(
+                400, {"error": "generation must be >= 0", "generation": expected_gen}
             )
-            return
 
+        svc: Any
         try:
-            if isolation:
-                if rec is not None:
+            if request.isolation:
+                if request.rec is not None:
                     svc = ProcessService.from_record(
-                        rec,
-                        name=resolved_name,
-                        kwargs=kwargs,
+                        request.rec, name=request.name, kwargs=request.kwargs
                     )
                 else:
                     svc = ProcessService(
-                        name=resolved_name,
-                        class_path=class_path,
-                        kwargs=kwargs,
+                        name=request.name,
+                        class_path=request.class_path,
+                        kwargs=request.kwargs,
                     )
             else:
-                svc = cls(**kwargs, name=resolved_name) if svc_name else cls(**kwargs)
+                svc = (
+                    request.cls(**request.kwargs, name=request.name)
+                    if request.explicit_name
+                    else request.cls(**request.kwargs)
+                )
         except TypeError as exc:
-            logger.error("api: bad kwargs for %s: %s", class_path, exc)
-            handler._send_json(
-                400,
-                {
-                    "error": "bad kwargs",
-                    "class": class_path,
-                },
-            )
-            return
+            logger.error("api: bad kwargs for %s: %s", request.class_path, exc)
+            raise _CreateRejected(
+                400, {"error": "bad kwargs", "class": request.class_path}
+            ) from exc
         except ValueError as exc:
-            handler._send_json(400, {"error": str(exc)})
-            return
+            raise _CreateRejected(400, {"error": str(exc)}) from exc
 
         if not svc.start():
             detail = (
                 svc.snapshot().get("last_error") if hasattr(svc, "snapshot") else None
             )
-            handler._send_json(
+            raise _CreateRejected(
                 502,
                 {
                     "error": "service failed to start",
-                    "name": resolved_name,
+                    "name": request.name,
                     "detail": detail,
                 },
             )
-            return
         with self._list_lock:  # AF-01 fix
             self._services.append(svc)
         self._sync_config()  # 动态注册立即写入 config/tasks
-        handler._send_json(
-            201,
-            {
-                "status": "started",
-                "name": svc.name,
-                "class": class_path,
-                "source": "hot_registry" if rec is not None else "reflection",
-                "version": rec.version if rec is not None else None,
-                "isolation": bool(isolation),
-                "services_count": len(self._services),
-            },
-        )
+        return {
+            "status": "started",
+            "name": svc.name,
+            "class": request.class_path,
+            "source": "hot_registry" if request.rec is not None else "reflection",
+            "version": request.rec.version if request.rec is not None else None,
+            "isolation": bool(request.isolation),
+            "services_count": len(self._services),
+        }
 
     # ==================================================================
     # Handler: DELETE /api/v1/services/{name}

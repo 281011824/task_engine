@@ -1413,6 +1413,8 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 - 行情静默看门狗：`feed_silence_halt_seconds` 默认 **关闭**（非交易时段的正常静默会在开盘前把引擎刹停）；显式配置后，超过该秒数没有**通过闸门**的 tick 即 `halt(feed silent...)`，`/state` 的 `last_tick_age` 暴露距上一有效 tick 的秒数；巡检粒度取 `min(1s, 阈值/2)`。
 - 看门狗**只在存在活跃规则时武装**：该 symbol 还没有规则（或重启后规则全是 `triggered`）时，首个 tick 会被闸门丢弃、静默计时永远不续命，照常武装就会在行情正常时误刹；从「无活跃规则」变成「有」（新增规则 / `rearm`）时静默窗口会重开，不会拿旧起算点立刻刹车。
 - 看门狗是**全局**的（任一 symbol 有 tick 就续命），多 symbol 部署下「某个 symbol 断流」不会体现在 `last_tick_age`；`/state` 的 `symbol_tick_age` 按有活跃规则的 symbol 逐个给出距上一条有效 tick 的秒数（`null` 表示该 symbol 至今没有通过闸门的 tick），用于定位是哪个标的断流，刹车判定仍走全局口径。
+- `/state` 同时导出换档可达性 `rebaseline: {enabled, reachable, blocked_reason}`：启动日志里的 `re-base is unreachable` 只出现一次，面板与巡检应改读该字段。`enabled=false` 是主动关闭（`price_rebaseline_ticks=0`）；`enabled=true` 且 `blocked_reason=max_move_pct<=price_deviation_pct` 才是配置互斥导致的永久不可达。
+- 脏 tick 限流表 `_dirty_logs` 不再只增不减：symbol 的规则全部删除后回收对应键，键数超过 4096 时整体重置（只影响日志折叠，不影响闸门计数）；当前键数由 `/state.dirty_log_keys` 暴露。
 
 闸门参数在 CLI 上可调（同值也可直接传给 `TradingRuntime`）：
 
@@ -1434,7 +1436,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（67）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）。全量套件当前为 `312 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（70）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警与 `/state` 导出、脏日志键回收与上限、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）；`test_api_services.py`（3）固化 `POST /api/v1/services` 的状态码与错误字段；`test_worker_pool.py`（3）覆盖 Worker 子进程托管路径。全量套件当前为 `323 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
 
 ---
 
@@ -1540,6 +1542,18 @@ curl http://127.0.0.1:8766/api/v1/jobs?limit=20   # 最近任务（含死信）
 ```
 
 > `{"service": "..."}` 表示执行已注册实例，不接受 `kwargs`（传了会返回 400）；需要覆盖参数请用 `class` 路径。参数契约校验失败同样直接返回 400，不会入队。
+
+进程内脚本直接入队可以用 `submit()`，不必手写类路径字符串：
+
+```python
+from task_engine.core.job_queue import JobQueueStore
+from task_engine.tasks.hello_world import HelloWorldTask
+
+q = JobQueueStore("task_io_logs/jobs.db")
+q.submit(HelloWorldTask, say_hello="yo", label="hello")  # 落盘仍是 module.qualname
+```
+
+`submit()` 只接受可导入的 `ThreadService` 子类：函数内定义的类（`<locals>`）与普通函数会在入队前被拒绝，避免入队成功、Worker 执行时才报 ImportError。落盘格式与 `enqueue(class_path=...)` 完全一致，不改变跨进程重建与 at-least-once 语义。
 
 ### 任务排队、优先级与死信恢复
 
