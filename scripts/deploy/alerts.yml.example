@@ -24,7 +24,17 @@ groups:
           summary: "task_engine 就绪检查失败（task_ready=0）"
           runbook: "curl -s 127.0.0.1:8765/ready | jq; 看哪一项为 false"
 
-      # 3) 队列积压：生产端持续入队、消费端跟不上（或在盘中误跑了批量回测）
+      # 3) 服务线程死亡：进程活着但某个 service 线程已退出（/ready 也会因此变 0）
+      - alert: TaskServiceDead
+        expr: min by (job) (task_service_alive) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "有服务线程已退出（task_service_alive=0）"
+          runbook: "curl -s 127.0.0.1:8766/api/v1/services | jq '.services[] | select(.alive|not)'; 再 POST /api/v1/services/<name>/restart 或排查异常日志"
+
+      # 4) 队列积压：生产端持续入队、消费端跟不上（或在盘中误跑了批量回测）
       - alert: TaskQueueBacklog
         expr: task_queue_jobs{status="pending"} > 5000
         for: 10m
@@ -34,7 +44,7 @@ groups:
           summary: "持久队列积压 {{ $value }} 条（>5000 持续 10m）"
           runbook: "curl -s 127.0.0.1:8766/api/v1/jobs?status=pending&limit=5; 检查 --job-concurrency 与失败重试"
 
-      # 4) 死信增长：同一任务反复失败，通常意味着参数/外部依赖坏了
+      # 5) 死信增长：同一任务反复失败，通常意味着参数/外部依赖坏了
       - alert: TaskDeadLetterGrowing
         expr: increase(task_queue_jobs{status="dead"}[15m]) > 0
         for: 1m
@@ -44,7 +54,7 @@ groups:
           summary: "15 分钟内新增死信任务"
           runbook: "curl -s 127.0.0.1:8766/api/v1/jobs?status=dead | jq '.jobs[:3]'"
 
-      # 5) 外部任务失联：跨进程任务的租约过期（对方崩溃或网络断）
+      # 6) 外部任务失联：跨进程任务的租约过期（对方崩溃或网络断）
       - alert: TaskExternalLost
         expr: task_external_lost > 0
         for: 5m
@@ -54,7 +64,7 @@ groups:
           summary: "{{ $value }} 个外部任务租约失联"
           runbook: "curl -s 127.0.0.1:8766/api/v1/external/tasks | jq; 检查外部进程心跳"
 
-      # 6) Worker 反复重启：任务把子进程带崩（OOM/段错误/死循环）
+      # 7) Worker 反复重启：任务把子进程带崩（OOM/段错误/死循环）
       - alert: TaskWorkerRestarting
         expr: increase(task_worker_restarts_total[10m]) > 3
         for: 5m

@@ -202,6 +202,13 @@ class HealthServer:
             name = self._escape_label(svc.name)
             lines.append(f'task_errors_total{{name="{name}"}} {snap["errors"]}')
 
+        # --- task_service_alive ---
+        lines.append("# HELP task_service_alive Service thread alive (1=alive, 0=dead)")
+        lines.append("# TYPE task_service_alive gauge")
+        for svc in services:
+            name = self._escape_label(svc.name)
+            lines.append(f'task_service_alive{{name="{name}"}} {1 if svc.alive else 0}')
+
         # --- nng_control_connected ---
         lines.append(
             "# HELP nng_control_connected NNG control plane alive (1=alive, 0=down)"
@@ -242,11 +249,13 @@ class HealthServer:
         # 进程存活
         checks["process"] = True  # self 存在即进程存活
 
-        # ≥ 1 Service alive
+        # 所有 Service 都必须 alive 才算就绪。
+        # 用 any 会让"部分服务静默死亡"（例如交易线程）仍然报 ready=1，告警永不触发；
+        # 人工 pause 不影响 alive（base.alive 只看线程是否存活），因此不会误报。
         # AF-01 fix: 快照避免并发 RuntimeError
         services_snap = list(self._services)
         checks["services"] = (
-            any(svc.alive for svc in services_snap) if services_snap else False
+            all(svc.alive for svc in services_snap) if services_snap else False
         )
 
         # NNG alive（如果注入了 nng_ctrl）

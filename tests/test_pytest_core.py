@@ -630,6 +630,68 @@ class TestQueueMetricsAndPortOwnership:
         finally:
             store.close()
 
+    def test_ready_false_when_redis_ping_fails(self):
+        """Redis 断连必须让 /ready 变 0（不能靠异常静默通过）。"""
+        from task_engine.network.http.health import HealthServer
+
+        class _Redis:
+            def ping(self) -> bool:
+                raise ConnectionError("redis down")
+
+        server = HealthServer([], redis_client=_Redis())
+        ready, checks = server._ready_checks()
+        assert checks["redis"] is False
+        assert ready is False
+
+    def test_ready_false_when_nng_control_dead(self):
+        """NNG 控制面断开必须让 /ready 变 0。"""
+        from task_engine.network.http.health import HealthServer
+
+        class _Nng:
+            alive = False
+
+        server = HealthServer([], nng_ctrl=_Nng())
+        ready, checks = server._ready_checks()
+        assert checks["nng"] is False
+        assert ready is False
+
+    def test_corrupted_job_db_fails_loud(self, tmp_path):
+        """损坏的队列库必须在打开时大声失败，不能静默降级成空队列。"""
+        import sqlite3
+
+        from task_engine.core.job_queue import JobQueueStore
+
+        bad = tmp_path / "jobs.db"
+        bad.write_bytes(b"not a sqlite database" * 100)
+        with pytest.raises(sqlite3.DatabaseError):
+            JobQueueStore(bad)
+
+    def test_ready_requires_all_services_alive(self):
+        """部分服务死亡必须判为未就绪（any → all 的回归守护）。"""
+        from task_engine.network.http.health import HealthServer
+
+        class _Svc:
+            def __init__(self, name: str, alive: bool) -> None:
+                self.name = name
+                self._alive = alive
+
+            @property
+            def alive(self) -> bool:
+                return self._alive
+
+            def snapshot(self) -> dict:
+                return {"runs": 0, "errors": 0, "paused": False}
+
+        server = HealthServer(
+            [_Svc("trading_executor", False), _Svc("market_feed", True)]
+        )
+        ready, checks = server._ready_checks()
+        assert checks["services"] is False
+        assert ready is False
+        metrics = server._metrics()
+        assert 'task_service_alive{name="trading_executor"} 0' in metrics
+        assert 'task_service_alive{name="market_feed"} 1' in metrics
+
     def test_health_metrics_provider_is_appended(self):
         from task_engine.network.http.health import HealthServer
 
@@ -655,6 +717,38 @@ class TestQueueMetricsAndPortOwnership:
 
         monkeypatch.setattr(run_mod, "_port_owner_pids", lambda port: [])
         assert run_mod._kill_port(8765, "HealthServer", expected_pid=None) is True
+
+    def test_read_pid_file_handles_missing_and_garbage(self, tmp_path, monkeypatch):
+        import task_engine.run as run_mod
+
+        monkeypatch.setattr(run_mod.tempfile, "gettempdir", lambda: str(tmp_path))
+        assert run_mod._read_pid_file(9999) is None  # 文件缺失
+        (tmp_path / "task_engine_9999.pid").write_text("not-a-pid", encoding="utf-8")
+        assert run_mod._read_pid_file(9999) is None  # 内容非法
+        (tmp_path / "task_engine_9999.pid").write_text("4321", encoding="utf-8")
+        assert run_mod._read_pid_file(9999) == 4321
+
+    def test_kill_port_kills_recorded_owner(self, monkeypatch):
+        import task_engine.run as run_mod
+
+        killed: list[tuple[int, int]] = []
+        owners = {"pids": [4242]}
+
+        def _kill(pid: int, sig: int) -> None:
+            killed.append((pid, sig))
+            owners["pids"] = []  # 模拟进程退出后端口释放
+
+        monkeypatch.setattr(run_mod, "_port_owner_pids", lambda port: owners["pids"])
+        monkeypatch.setattr(run_mod.os, "kill", _kill)
+        monkeypatch.setattr(run_mod.time, "sleep", lambda seconds: None)
+        assert run_mod._kill_port(8765, "HealthServer", expected_pid=4242) is True
+        assert killed and killed[0][0] == 4242
+
+    def test_engine_metrics_empty_without_resources(self):
+        import task_engine.run as run_mod
+
+        # job_store / worker / external_registry 都未创建时不出任何指标
+        assert run_mod._engine_metrics(run_mod._EngineState()) == ""
 
     def test_api_server_rejects_invalid_max_pending(self):
         from task_engine.network.http.api_server import APIServer
@@ -699,6 +793,9 @@ class TestSystemdNotify:
         run_mod._notify_systemd("READY=1")  # 不在 systemd 下：静默空操作
         assert run_mod._start_sd_watchdog() is None
 
+    @pytest.mark.skipif(
+        not hasattr(__import__("socket"), "AF_UNIX"), reason="AF_UNIX 仅 Unix 支持"
+    )
     def test_sends_datagram_to_notify_socket(self, monkeypatch, tmp_path):
         import socket
 

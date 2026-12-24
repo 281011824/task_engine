@@ -146,7 +146,11 @@ class WorkerProcess:
         try:
             fields = Path(f"/proc/{pid}/stat").read_text().split()
             ticks = float(fields[13]) + float(fields[14])
-            return ticks / os.sysconf("SC_CLK_TCK")
+            # sysconf 不一定存在（Windows / 部分容器）：不能依赖 /proc 先抛错来兜底
+            sysconf = getattr(os, "sysconf", None)
+            if sysconf is None:
+                return None
+            return ticks / sysconf("SC_CLK_TCK")
         except (OSError, IndexError, ValueError):
             return None
 
@@ -708,7 +712,7 @@ def _worker_main(
         pass
 
 
-def _run_async(send, req_id: str, func) -> None:
+def _run_async(send: Any, req_id: str, func: Any) -> None:
     """一次性执行放到线程里，避免阻塞心跳与命令处理。"""
 
     def runner() -> None:

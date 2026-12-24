@@ -108,7 +108,7 @@ task_engine/
 | 跨平台演示 / 联调 | `nng_cross_platform_server.py`、`windows_nng_producer.py` |
 | 状态面板 | `monitor.py` |
 | 部署模板 | `deploy/task-engine.service.example`（systemd，`Type=notify` + `WatchdogSec=60`） |
-| 监控模板 | `deploy/prometheus.yml.example`（抓取）、`deploy/alerts.yml.example`（6 条告警规则） |
+| 监控模板 | `deploy/prometheus.yml.example`（抓取）、`deploy/alerts.yml.example`（7 条告警规则） |
 
 脚本允许在文件头做 `sys.path` 自举（`parents[2]` 指向包根），
 但**不得**把业务逻辑或协议实现写进脚本。

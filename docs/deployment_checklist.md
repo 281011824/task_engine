@@ -82,8 +82,27 @@ cd $ENGINE
 | 5.4 | SQLite 维护 | `$PY scripts/db_maintenance.py --job-db ... --history-db ... --backup-dir /var/backups/task-engine --keep 7` | 退出码 0，生成备份 |
 | 5.5 | 日志轮转 | `grep log_max_bytes config/engine.json` | 非 0；`/var/log/task-engine` 不无限增长 |
 | 5.6 | 磁盘水位 | `df -h /var/lib/task-engine` | 使用率 < 80% |
+| 5.7 | 掉电语义已告知 | 见下方「掉电与重启语义」 | 负责人确认接受 |
 
 > 队列只允许**单写者**（单机单进程）。不要把 SQLite 放到 NFS/共享盘。
+
+**掉电与重启语义（必须知情，不能默认）**
+
+- 容量上限是有限精度的：`max_queue` 每 1s 或每 64 次入队校验一次，
+  实际上限 ≈ `max_queue + 64`。**禁止把 `jobs.max_queue` 调到 10,000 以下**，
+  否则 429 会过于频繁、背压失去意义。
+- 队列库用 `journal_mode=WAL` + `synchronous=NORMAL`：**掉电/系统崩溃可能丢失
+  最近若干条已提交入队**（不会损坏库）。这是性能取舍；如果队列承载交易指令，
+  上线前必须明确接受该语义，或在业务侧依赖 `intent_id` 幂等兜底。
+- 队列是 **at-least-once**：重启/升级时处于 `running` 的 job 会在租约过期后
+  被重新执行一次。重启前先 `curl -s "127.0.0.1:8766/api/v1/jobs?status=running"`
+  记录在途数；在途 > 0 且业务不便重跑时，先等队列排空或暂停后再重启。
+  重复执行的安全性完全依赖业务幂等键（如 `intent_id`）。
+- **自愈有上限**：进程隔离服务连续崩溃达到 `max_restarts`（默认 5，指数退避约 1 分钟耗尽）
+  后停止自愈，`/ready` 转 0、`TaskServiceDead` 告警触发；需人工
+  `POST /api/v1/services/<name>/restart` 或先排查崩溃原因。
+- **浸泡建议**：上线首周做一次 4 小时浸泡，观察 RSS / fd / `jobs.db` 是否单调增长
+  （24 分钟压测已验证线程/异步/隔离/背压/崩溃自愈，未覆盖长时间资源漂移）。
 
 ---
 
@@ -107,6 +126,7 @@ cd $ENGINE
 | 7.2 | 回滚到上一版本 | `git checkout <上一 commit> && sudo systemctl restart task-engine` | `/ready` 恢复 true |
 | 7.3 | 队列兼容 | 回滚后 `GET /api/v1/jobs?limit=5` | schema 自动迁移，无报错 |
 | 7.4 | 回滚触发阈值 | 文档化：`task_ready=0` 或 `error_count` 持续增长 5 分钟 → 立即回滚 | 有人签字确认阈值 |
+| 7.5 | 重启前在途任务已确认 | `curl -s "127.0.0.1:8766/api/v1/jobs?status=running"` | 记录在途数；>0 时确认业务幂等可重跑 |
 
 ---
 

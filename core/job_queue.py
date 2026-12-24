@@ -135,8 +135,9 @@ class JobQueueStore:
         self._path = str(Path(path).expanduser().resolve())
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._max_queue = max_queue
-        # 容量检查按 1s 节流：COUNT(*) 与入队同量级时不能每次入队都扫一遍
+        # 容量检查按 1s 或每 64 次入队节流：COUNT(*) 与入队同量级，不能每次入队都扫一遍
         self._last_capacity_check = 0.0
+        self._enq_since_check = 0
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
@@ -255,9 +256,12 @@ class JobQueueStore:
         job_id = uuid.uuid4().hex
         now = time.time()
         with self._lock:
-            # 背压：按 1s 节流统计 pending+running，超限直接拒绝（最多超发 1s 的量）
-            if now - self._last_capacity_check >= 1.0:
+            # 背压：按 1s 或每 64 次入队校验一次 pending+running
+            # 双条件保证小 max_queue 下超发量也有界（最多 +64），而不是 +1s 的入队量
+            self._enq_since_check += 1
+            if now - self._last_capacity_check >= 1.0 or self._enq_since_check >= 64:
                 self._last_capacity_check = now
+                self._enq_since_check = 0
                 pending = self.pending_count()
                 if pending >= self._max_queue:
                     raise QueueFull(pending, self._max_queue)

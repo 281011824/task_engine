@@ -88,6 +88,16 @@ def api_with_jobs(tmp_path) -> Iterator[tuple[str, Any]]:
         store.close()
 
 
+def test_job_retry_accepts_empty_body(
+    api_with_jobs: tuple[str, Any],
+) -> None:
+    """动作类 POST 不带 body 不能被判成 400（30 分钟压测发现的缺陷）。"""
+    url, _store = api_with_jobs
+    status, body = _call("POST", f"{url}/api/v1/jobs/no-such-job/retry")
+    # 不存在的任务：说明请求已通过 body 解析，走到 requeue 判定
+    assert status == 409, body
+
+
 def test_run_enqueues_durable_job_and_jobs_lists_it(
     api_with_jobs: tuple[str, Any],
 ) -> None:

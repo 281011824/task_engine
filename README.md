@@ -906,6 +906,7 @@ curl http://127.0.0.1:8765/metrics   ← Prometheus exposition 格式（可接 G
 | `task_run_total{name}` | counter | 每个任务的累计运行次数 |
 | `task_errors_total{name}` | counter | 每个任务的累计异常次数 |
 | `task_paused_gauge{name}` | gauge | 暂停状态（0=运行，1=暂停） |
+| `task_service_alive{name}` | gauge | 服务线程是否存活（1=活，0=已退出）；`min()==0` 即"有服务死了" |
 | `nng_control_connected` | gauge | NNG 控制面连通性（1=通） |
 | `task_queue_jobs{status}` | gauge | 持久队列按状态计数（pending/running/succeeded/dead） |
 | `task_worker_count` | gauge | Worker 进程池当前进程数（仅 worker 模式） |
@@ -1676,6 +1677,8 @@ sudo systemctl enable --now task-engine
 - `StateDirectory` / `LogsDirectory`：SQLite 和日志放在持久目录
 - `/ready` 覆盖进程、所有服务、NNG、Redis；监控系统发现非 200 应告警
 - Worker 连续崩溃 3 次会放弃，此时进程仍在但 `/ready` 为 false，需要外部告警介入
+- 进程隔离服务（`isolation=true`）连续崩溃达到 `max_restarts`（默认 5，指数退避约 1 分钟耗尽）后**停止自愈**并保持 `alive=false`：`/ready` 转 0、`TaskServiceDead` 告警触发，处理方式是 `POST /api/v1/services/<name>/restart` 或先排查崩溃原因
+- 多实例（`--coordination`）代码路径只在单机验证过，**未做生产多机验证**；跨机部署前请自行完成一轮验证
 - 单机不需要 `--coordination`；不要用 `--job-db off`，否则失去崩溃恢复
 
 ### 监控与告警
@@ -1685,7 +1688,7 @@ sudo systemctl enable --now task-engine
 | 文件 | 用途 |
 |---|---|
 | `prometheus.yml.example` | 15s 抓取 `127.0.0.1:8765/metrics`（非回环时配 Bearer token） |
-| `alerts.yml.example` | 6 条规则：引擎不可达 / 未就绪 / 队列积压 / 死信增长 / 外部任务失联 / Worker 反复重启 |
+| `alerts.yml.example` | 7 条规则：引擎不可达 / 未就绪 / 服务线程死亡 / 队列积压 / 死信增长 / 外部任务失联 / Worker 反复重启 |
 
 `/metrics` 里 `task_ready` 与 `/ready` 是同一判据，所以"进程在但自检不过"可以直接告警，不必再挂 blackbox exporter。
 
@@ -1986,6 +1989,7 @@ python3 run.py --http-port 18765 --api-port 18766 \
 - **EventBus 的 p50 3.6 ms 不是 publish 成本**：144k/s 吞吐说明单次约 7 µs；3.6 ms 主要是订阅线程被唤醒的调度延迟。追求低延迟时应在同线程直接分发，而不是跨线程 poll。
 - **HTTP 是 stdlib 服务**：`/health` 约 905 QPS、一次性任务约 308 runs/s（8 并发）。需要更高入口吞吐时，用 Worker 池/多实例，或在前端加生产级 WSGI/ASGI 网关。
 - **GIL 仍在**：CPU 密集任务不会因线程池线性扩展；这类任务用 `ProcessService` / `--worker-process` 隔离，或交给外部进程池。
+- **CLI 冷启动约 3 s（已知特性）**：`python cli.py ...` 会全量导入引擎模块（约 750 个模块加载），单次调用 2.8–3.2 s。运维一天调几十次会有感知；常驻引擎本身不受影响。若确实需要更快，可改为按命令懒加载，但这会削弱"导入即自检"的启动期校验，暂不做。
 
 ### 复现
 

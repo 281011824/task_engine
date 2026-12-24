@@ -733,9 +733,10 @@ class APIServer:
                                 404, {"error": "service not found", "name": name}
                             )
                         else:
-                            svc.stop()
+                            # 先移出列表再 stop：避免退场瞬间仍参与 /ready 判定而闪 503
                             with server_ref._list_lock:  # AF-01 fix
                                 server_ref._services.remove(svc)
+                            svc.stop()
                             self._send_json(200, {"status": "terminated", "name": name})
                         return
 
@@ -755,8 +756,10 @@ class APIServer:
                         )
                     return
 
-                # 其余 POST 路由需要 JSON body
-                ok, payload = self._read_json()
+                # 其余 POST 路由：body 可选（空 body 视为 {}，字段校验在各分支内）
+                # 动作类端点（jobs/{id}/retry、services/{name}/pause 等）本来就没有 body，
+                # 一律要求非空会把这些合法调用误判成 400。
+                ok, payload = self._read_json_optional()
                 if not ok:
                     self._send_json(400, payload)
                     return
@@ -1725,9 +1728,10 @@ class APIServer:
         if svc is None:
             handler._send_json(404, {"error": "service not found", "name": name})
             return
-        svc.stop()
+        # 先移出列表再 stop：避免退场瞬间仍参与 /ready 判定而闪 503
         with self._list_lock:  # AF-01 fix
             self._services.remove(svc)
+        svc.stop()
         self._sync_config()
         handler._send_json(
             200,

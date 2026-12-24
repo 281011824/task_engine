@@ -24,6 +24,21 @@ BASELINE = Path(__file__).resolve().parent / "type_baseline.json"
 _ERROR_LINE = re.compile(r"^(\S+\.py):\d+: error: ")
 
 
+def _parse_counts(output: str) -> dict[str, int]:
+    """从 mypy 输出统计 {文件: 错误数}。
+
+    键统一成正斜杠：Windows 上 mypy 输出 ``core\\base.py``，与基线里的
+    ``core/base.py`` 不一致会导致每个文件都被误判成新增回归。
+    """
+    counts: dict[str, int] = {}
+    for line in output.splitlines():
+        match = _ERROR_LINE.match(line)
+        if match:
+            file = match.group(1).replace("\\", "/")
+            counts[file] = counts.get(file, 0) + 1
+    return counts
+
+
 def run_mypy() -> dict[str, int]:
     """跑一次 mypy，返回 {文件: 错误数}；mypy 自身异常时以退出码 2 结束。"""
     proc = subprocess.run(
@@ -35,13 +50,7 @@ def run_mypy() -> dict[str, int]:
     if proc.returncode not in (0, 1):
         print(proc.stdout or proc.stderr, file=sys.stderr)
         raise SystemExit(2)
-    counts: dict[str, int] = {}
-    for line in proc.stdout.splitlines():
-        match = _ERROR_LINE.match(line)
-        if match:
-            file = match.group(1)
-            counts[file] = counts.get(file, 0) + 1
-    return counts
+    return _parse_counts(proc.stdout)
 
 
 def load_baseline() -> dict[str, int]:

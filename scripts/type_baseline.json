@@ -8,6 +8,6 @@
   "core/params.py": 2,
   "core/process_service.py": 6,
   "core/registry.py": 1,
-  "core/worker.py": 2,
+  "core/worker.py": 1,
   "core/worker_pool.py": 6
 }
