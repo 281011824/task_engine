@@ -1399,7 +1399,40 @@ batch.dropped    # 被合并掉的条数（按 key）
 | 初始快照 | `latest=True` 时连接即拿到窗口内每个 key 的最新值 |
 | 上限 | 主题级 `max_subscribers`，超限由业务返回 429 |
 
-边界：事件只存在进程内，重启即丢失；需要跨机/持久重放时由业务层接 Redis Stream，核心不引入该依赖。
+边界：事件只存在发布进程内，重启即丢失；需要跨机/持久重放时由业务层接 Redis Stream，核心不引入该依赖。`get_event_bus()` 返回的是**当前进程**的单例，不是跨进程代理。
+
+#### 通信可见性：哪些形态之间通不了
+
+| 生产方 → 消费方 | 主进程 EventBus 是否直达 | 正确通道与当前边界 |
+|---|---|---|
+| 主进程线程任务 / Extension → 同进程订阅者 | 是 | 直接使用 EventBus；适合盘中热路径等进程内低延迟分发 |
+| `ProcessService` 子进程 → 主进程订阅者 | **否** | Pipe 当前只传命令、状态、心跳与结果，没有 `event` 消息类型；子进程发布的事件不会转发到父进程 |
+| Worker / WorkerPool 子进程 → Manager 订阅者 | **否** | Worker Pipe 只传命令、响应、快照与心跳，不承担业务事件扇出 |
+| 外部进程 → 引擎内订阅者 | **否** | 外部任务租约只负责注册、心跳与控制指令，不是业务事件总线 |
+| 本机任务 A → 任务 B（可跨进程） | 不适用 | 优先通过 `job_queue` 把结果元数据作为 B 的 `kwargs` 提交，由 B 领取执行 |
+| 跨机生产者 → 消费者 | **否** | 使用 Redis Stream 或外部 broker；本机 EventBus 与 SQLite `job_queue` 都不是跨机通道 |
+
+特别要避免：在 `ProcessService` / Worker 子进程中调用 `get_event_bus().publish()`，然后期待主进程收到。调用本身可能成功，但事件只写进该子进程自己的总线，当前不会转发，也不会自动告警。若未来确有子进程 → 主进程的实时事件需求，应先在现有 Pipe 协议显式增加 `type="event"` 消息并由父侧转调 `bus.publish()`，同时补端到端测试；协议实现前仍按上表的“不可达”处理，不另引入 `multiprocessing.Queue`。
+
+因此，通信模型固定为两层：**进程内 pub/sub + 进程间任务队列**，Pipe 位于执行载体层，负责命令与运行状态，不是第三条业务数据通道。
+
+跨进程传数据时，A 任务应把结果作为 B 任务的构造参数提交持久队列；大结果只传文件路径或 URI，不把原始二进制塞进 `kwargs`：
+
+```python
+from task_engine.core.job_queue import JobQueueStore
+from my_project.tasks import BTask
+
+q = JobQueueStore("task_io_logs/jobs.db")
+# A 已把完整结果写入外部存储；B 是可导入且 remote_invocable=True 的任务类。
+job_id = q.submit(
+    BTask,
+    input_path=str(result_path),
+    source_job_id=source_job_id,
+    label="a-to-b",
+)
+```
+
+这条路径具备 SQLite 持久化、租约与重试、死信恢复、`GET /api/v1/jobs` 可观测性以及 `task_queue_jobs` 指标；语义为 at-least-once，B 必须幂等。代价是毫秒级磁盘 I/O，适合盯盘等异步接续，不适合撮合等热路径。盘中热路径应留在同一进程的线程任务与 EventBus 内，不为跨进程传递另造通道。
 
 ### 业务层：交易热路径（`business/trading`）
 
