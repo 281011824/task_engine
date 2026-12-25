@@ -10,6 +10,7 @@
       "task_engine.tasks"
     ],
     "only": "",
+    "excluded_tasks": [],
     "watch_dirs": [],
     "scan_interval": 2.0,
     "hot_registry": true,

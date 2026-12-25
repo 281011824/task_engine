@@ -307,6 +307,19 @@ python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFI
 - 动态注册（`POST /api/v1/services` 或热发现新增文件）的任务会自动出现在 `config/tasks/`，并标 `source=dynamic`。
 - 引擎每 1–5s 同步一次；参数改动需重启对应任务才生效（面板「重启」或 `POST /api/v1/services/{name}/restart`）。
 - `registry.json` 含每个任务的 `status / paused / runs / errors / interval_seconds`，供面板与外部工具消费。
+- 每条记录还带任务来源字段，用于区分内外部任务：
+
+| 字段 | 含义 | 取值 |
+| --- | --- | --- |
+| `entry` | 任务模块入口的**绝对路径** | 内部任务如 `/opt/plugins/task_engine/tasks/image_proc.py`；外部任务如 `/opt/plugins/video_task/app.py` |
+| `task_type` | 任务类型标识 | 仅 `内部任务` / `外部任务`；与 `entry` 归属严格一致（`task_engine/tasks/` 下 = 内部任务） |
+
+校验（字段缺失、路径非绝对/不存在、类型与路径不匹配都会被列出来）：
+
+```bash
+python -c "from task_engine.config.store import validate_registry; \
+print(validate_registry('config/registry.json') or 'OK')"
+```
 
 ### `/panel`：浏览器控制台
 
@@ -345,7 +358,7 @@ python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFI
 | `python cli.py pause` | 批量 `POST /services/*/pause` | **引擎级暂停**所有已注册服务（逐个调 pause，跳过已暂停的） |
 | `python cli.py resume` | 批量 `POST /services/*/resume` | **引擎级恢复**所有被暂停服务（跳过未暂停的） |
 | `python cli.py list` | `GET /api/v1/services` | 列出所有已启动的任务（名称 / alive / paused / runs / errors） |
-| `python cli.py status` | `GET /health` + `GET /ready` + `GET /status` | 引擎就绪检查 + 服务状态总览（最全面的健康检查） |
+| `python cli.py status` | `GET /health` + `GET /ready` + `GET /api/v1/services` + `GET /api/v1/config` | 引擎就绪检查 + **运行中任务表** + **未运行任务表**（区分 🔴 未运行 / ⚪ 已禁用） |
 | `python cli.py types` | `GET /api/v1/task-types` | 列出引擎能发现的所有任务类（Python 类路径） |
 | `python cli.py discover` | `POST /api/v1/discover` | 强制触发热发现扫描（跳过 scan_interval） |
 | `python cli.py new-project --name demo` | —（本地生成文件） | **生成外部任务子项目骨架**（见下节，不需要引擎在跑） |
@@ -516,6 +529,10 @@ python -m task_engine.run --only video_camera,video_grayscale,video_display,vide
                           --extension video_samples.tasks.extension
 ```
 
+> `--only` 支持逗号或空格混写（`--only "video_camera video_display"`）。
+> 名字写错会直接报错退出（返回码 2）并列出可用任务，不会静默启动 0 个服务。
+> 被 `delete`（`enabled=false`）的任务即使写进 `--only` 也不会启动，日志会提示"已禁用"。
+
 引用层失败（外部包不在 `sys.path`）时会先打一条 ERROR 再抛出：引擎发现器会跳过该模块，
 但启动日志里能看到「为什么少了这组任务」。测试见 `tests/test_video_reference.py`
 （只验证引用关系与载体声明，不启动硬件）。
@@ -548,10 +565,41 @@ cd workspace && make list && make up
 | `python cli.py <name> pause` | `POST /api/v1/services/{name}/pause` | 暂停执行（ThreadService 下一个 idle 检查点生效） |
 | `python cli.py <name> resume` | `POST /api/v1/services/{name}/resume` | 恢复执行 |
 | `python cli.py <name> terminate` | 同 stop | 别名（= stop + remove） |
+| `python cli.py <name> disable` | `DELETE /api/v1/services/{name}` + `POST /api/v1/config/tasks/{name}` `{"enabled":false}` | **禁用**：停实例并落盘 `enabled=false`，任务仍可见；恢复用 `enable` + `start` |
+| `python cli.py <name> delete` | `DELETE /api/v1/services/{name}`（若在跑）+ `DELETE /api/v1/config/tasks/{name}` | **从注册表删除**：删配置记录并写入 `runtime.excluded_tasks`，之后不再可见、不再被热发现；恢复需手改该列表 |
+| `python cli.py <name> enable` | `POST /api/v1/config/tasks/{name}` `{"enabled":true}` | **使能**：只写配置，不启动（启动用 `start`） |
+| `python cli.py <name> start` | `POST /api/v1/services` | 启动任务；`enabled=false` 会拒绝，长跑任务（未声明 `remote_invocable`）需重启引擎 |
 | `python cli.py <name> once` | `POST /api/v1/run` + `GET /api/v1/run/{id}` | 触发一次性 run_once() 并等待结果 |
 | `python cli.py <name> restart` | stop + start | 便捷：先停再起（热发现新版本） |
 | `python cli.py <name> watch [--interval N]` | 循环 `GET /status` | 实时监控（每秒刷新，Ctrl+C 退出） |
 | `python cli.py <name> status` | `GET /api/v1/services/{name}` | 单个任务的健康快照 |
+
+#### 禁用 / 删除 / 恢复任务
+
+三种"让任务停下"的方式，语义完全不同：
+
+| 命令 | 实例 | 配置 | 重启后 | 恢复方式 |
+| --- | --- | --- | --- | --- |
+| `stop` | 停 | 不变 | 自动再启动 | `start` |
+| `disable` | 停 | `enabled=false` | 不启动（仍可见） | `enable` + `start` |
+| `delete` | 停 | 记录删除 + 排除名单 | 不启动且不可见 | 手改 `engine.json` 的 `runtime.excluded_tasks` |
+
+```bash
+python3 cli.py video_camera disable   # 停用但保留，随时可恢复
+python3 cli.py video_camera enable    # 使能（不启动）
+python3 cli.py video_camera start     # 再启动
+python3 cli.py video_camera delete    # 从注册表彻底移除
+```
+
+等价 REST：
+
+- disable：`DELETE /api/v1/services/video_camera` → `POST /api/v1/config/tasks/video_camera {"enabled": false}`
+- delete：`DELETE /api/v1/services/video_camera` → `DELETE /api/v1/config/tasks/video_camera`
+
+> `delete` 会写 `config/engine.json` 的 `runtime.excluded_tasks`，因此热发现与重启都不会把它加回来；
+> 恢复时从该列表删掉名字并重启：若任务来自 `tasks_package`，会被重新发现并自动重建配置，
+> 否则需手动恢复 `config/tasks/<name>.json`。退出时间 / 退出码没有持久化记录（服务移除后快照即消失），
+> `status` 只呈现配置态与累计计数。
 
 ### 全局参数（放在全局命令或任务操作之前）
 

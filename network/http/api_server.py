@@ -891,6 +891,9 @@ class APIServer:
                 if path.startswith("/api/v1/external/tasks/"):
                     task_id = path[len("/api/v1/external/tasks/") :]
                     server_ref._handle_external_delete(self, task_id)
+                elif path.startswith("/api/v1/config/tasks/"):
+                    name = path[len("/api/v1/config/tasks/") :]
+                    server_ref._handle_config_task_delete(self, name)
                 elif path.startswith("/api/v1/services/"):
                     name = path[len("/api/v1/services/") :]
                     server_ref._handle_delete_service(self, name)
@@ -1242,6 +1245,36 @@ class APIServer:
             return
         logger.info("config updated: %s", name)
         handler._send_json(200, saved)
+
+    def _handle_config_task_delete(self, handler, name: str) -> None:
+        """从注册表删除任务：写 runtime.excluded_tasks + 删除配置记录。
+
+        与 disable（enabled=false）的区别：任务之后不再出现在
+        /api/v1/config 与 status 中，热发现也不会再把它加回来。
+        """
+        if self._config_store is None:
+            handler._send_json(404, {"error": "config store not configured"})
+            return
+        if any(getattr(svc, "name", "") == name for svc in list(self._services)):
+            handler._send_json(409, {"error": "task is running; stop it first"})
+            return
+        if name not in self._config_store.task_names():
+            handler._send_json(404, {"error": f"task {name!r} not found"})
+            return
+        try:
+            result = self._config_store.exclude_task(name)
+        except Exception as exc:
+            handler._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        logger.warning("task removed from registry: %s", name)
+        handler._send_json(
+            200,
+            {
+                **result,
+                "hint": "从 config/engine.json 的 runtime.excluded_tasks 移除该名字并重启即可恢复；"
+                "任务包内的任务会自动重建，其余需手动恢复其配置记录",
+            },
+        )
 
     def _handle_engine_control(self, handler, action: str) -> None:
         if not self._engine_control:

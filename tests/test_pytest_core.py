@@ -718,6 +718,14 @@ class TestQueueMetricsAndPortOwnership:
         monkeypatch.setattr(run_mod, "_port_owner_pids", lambda port: [])
         assert run_mod._kill_port(8765, "HealthServer", expected_pid=None) is True
 
+    def test_split_only_accepts_comma_and_whitespace(self):
+        import task_engine.run as run_mod
+
+        assert run_mod.split_only("a,b  c\td") == {"a", "b", "c", "d"}
+        assert run_mod.split_only("single") == {"single"}
+        assert run_mod.split_only("") == set()
+        assert run_mod.split_only(None) == set()
+
     def test_read_pid_file_handles_missing_and_garbage(self, tmp_path, monkeypatch):
         import task_engine.run as run_mod
 

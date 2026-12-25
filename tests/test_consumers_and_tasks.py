@@ -278,6 +278,8 @@ def test_image_task() -> None:
 
     from task_engine.tasks.image_task import ImageTask
 
+    check(ImageTask.remote_invocable, "允许 enable 后通过 CLI/API 热启动")
+
     t = ImageTask(width=64, height=64)
     t.name = "img_test"
     t.start()

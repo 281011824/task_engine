@@ -16,6 +16,7 @@ if str(TESTS_DIR.parent.parent) not in sys.path:
 from task_engine import ThreadService  # noqa: E402
 from task_engine.config import ConfigError, ConfigStore  # noqa: E402
 from task_engine.config import store as config_store_module  # noqa: E402
+from task_engine.config.store import validate_registry  # noqa: E402
 from task_engine.core.params import ParamContractError, TaskParams  # noqa: E402
 from task_engine.core.registry import (  # noqa: E402
     ServiceDescriptor,
@@ -178,3 +179,128 @@ def test_unknown_param_for_strict_task_is_rejected() -> None:
         params={"interval": 7},
     )
     assert kwargs["interval"] == 7
+
+
+def test_exclude_task_removes_record_and_persists_list(tmp_path) -> None:
+    """delete = 删配置记录 + 写 runtime.excluded_tasks（重启/同步都不会复活）。"""
+    store = ConfigStore(tmp_path)
+    store.ensure_dirs()
+    store.save_task("ghost", {"enabled": True})
+    assert "ghost" in store.task_names()
+
+    result = store.exclude_task("ghost")
+
+    assert result["excluded_tasks"] == ["ghost"]
+    assert "ghost" not in store.task_names()  # 配置记录已删除
+    assert store.excluded_tasks() == {"ghost"}
+    saved = json.loads((tmp_path / "engine.json").read_text(encoding="utf-8"))
+    assert saved["runtime"]["excluded_tasks"] == ["ghost"]
+
+
+def test_excluded_task_is_not_recreated_by_sync(tmp_path) -> None:
+    store = ConfigStore(tmp_path)
+    store.ensure_dirs()
+    store.exclude_task("ghost")
+
+    class _Ghost(ThreadService):
+        name = "ghost"
+
+        def run_once(self):  # pragma: no cover - 不会被调用
+            return None
+
+    @dataclass
+    class _Desc:
+        name: str = "ghost"
+        cls: type = _Ghost
+
+    store.sync([], descriptors=[_Desc()], force=True)
+
+    assert "ghost" not in store.task_names()
+    assert store.excluded_tasks() == {"ghost"}
+
+
+def test_registry_records_absolute_entry_and_task_type(tmp_path) -> None:
+    """内部任务：entry 是引擎包内的绝对路径，task_type=内部任务。"""
+    from task_engine.tasks.counter_task import CounterTask
+
+    store = ConfigStore(tmp_path)
+    store.ensure_dirs()
+
+    @dataclass
+    class _Desc:
+        name: str = "counter"
+        cls: type = CounterTask
+
+    registry = store.sync([], descriptors=[_Desc()], force=True)
+    entry = registry["tasks"][0]
+    assert Path(entry["entry"]).is_absolute()
+    assert entry["entry"].endswith("/task_engine/tasks/counter_task.py")
+    assert entry["task_type"] == "内部任务"
+    assert validate_registry(store._registry_path) == []
+
+
+def test_registry_marks_outside_engine_as_external(tmp_path) -> None:
+    """外部任务：类定义在引擎包之外 → task_type=外部任务。"""
+    from task_engine.config.store import TASK_TYPE_EXTERNAL
+
+    store = ConfigStore(tmp_path)
+    store.ensure_dirs()
+
+    class _Outside(ThreadService):
+        name = "outside"
+
+        def run_once(self):  # pragma: no cover - 不会被调用
+            return None
+
+    @dataclass
+    class _Desc:
+        name: str = "outside"
+        cls: type = _Outside
+
+    registry = store.sync([], descriptors=[_Desc()], force=True)
+    entry = registry["tasks"][0]
+    assert entry["entry"].endswith("tests/test_config.py")
+    assert entry["task_type"] == TASK_TYPE_EXTERNAL
+    assert validate_registry(store._registry_path) == []
+
+
+def test_validate_registry_reports_field_and_rule_issues(tmp_path) -> None:
+    good = "/opt/plugins/task_engine/tasks/counter_task.py"
+    bad = tmp_path / "registry.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "count": 3,
+                "tasks": [
+                    {"name": "ok", "entry": good, "task_type": "内部任务"},
+                    {"name": "wrong", "entry": good, "task_type": "外部任务"},
+                    {"name": "rel", "entry": "relative/x.py", "task_type": "内部任务"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    text = "\n".join(validate_registry(bad))
+    assert "与 entry 归属不一致" in text
+    assert "必须是绝对路径" in text
+
+
+def test_validate_registry_rejects_broken_json_and_missing_fields(tmp_path) -> None:
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    assert validate_registry(broken)
+
+    missing = tmp_path / "missing.json"
+    missing.write_text(
+        json.dumps(
+            {
+                "count": 2,
+                "tasks": [{"name": "a"}, {"name": "b", "entry": "/nope/x.py"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    text = "\n".join(validate_registry(missing))
+    assert "缺少入口路径 entry" in text
+    assert "task_type 必须是" in text
+    assert "文件不存在" in text

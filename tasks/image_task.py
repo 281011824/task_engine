@@ -74,6 +74,7 @@ class ImageTask(ThreadService):
     """每 10 秒生成一张带旋转相位的波形 PNG，保存 base64。"""
 
     name = "image"
+    remote_invocable = True
 
     def __init__(self, *, width: int = 100, height: int = 100, **kwargs):
         super().__init__(**kwargs)

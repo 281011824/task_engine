@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 from dataclasses import MISSING, fields
@@ -32,6 +34,16 @@ ENGINE_FILE = "engine.json"
 TASKS_DIR = "tasks"
 REGISTRY_FILE = "registry.json"
 
+#: 引擎包根目录（默认 /opt/plugins/task_engine）；registry 用它区分内/外部任务
+_ENGINE_ROOT = Path(__file__).resolve().parent.parent
+
+#: 内置任务目录（/opt/plugins/task_engine/tasks）：此目录下才算内部任务
+_TASKS_ROOT = _ENGINE_ROOT / "tasks"
+
+#: 任务类型标识：只允许这两种取值，与 entry 归属严格对应
+TASK_TYPE_INTERNAL = "内部任务"
+TASK_TYPE_EXTERNAL = "外部任务"
+
 #: 引擎参数默认值：engine.json 缺失或省略某个键时兜底。
 #: 与 ``engine.json`` 保持一致（tests/test_config.py 会守护这一点）。
 _ENGINE_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -44,6 +56,7 @@ _ENGINE_DEFAULTS: dict[str, dict[str, Any]] = {
     "runtime": {
         "tasks_package": ["task_engine.tasks"],
         "only": "",
+        "excluded_tasks": [],
         "watch_dirs": [],
         "scan_interval": 2.0,
         "hot_registry": True,
@@ -87,6 +100,7 @@ ENGINE_SCHEMA: dict[str, dict[str, type]] = {
     "runtime": {
         "tasks_package": list,
         "only": str,
+        "excluded_tasks": list,
         "watch_dirs": list,
         "scan_interval": float,
         "hot_registry": bool,
@@ -272,6 +286,89 @@ class TaskConfig:
         return {"name": self.name, **self.raw}
 
 
+def _entry_path(cls: type) -> str:
+    """任务类定义文件的绝对路径（registry 的 ``entry`` 字段）。
+
+    取不到源码位置时返回空串——registry 的入口路径是"任务从哪来"的唯一凭据，
+    空值会在 ``validate_registry`` 里被当作缺失报出来，而不是猜一个路径填上。
+    """
+    try:
+        return str(Path(inspect.getfile(cls)).resolve())
+    except (TypeError, OSError):
+        module = sys.modules.get(getattr(cls, "__module__", ""))
+        raw = getattr(module, "__file__", "") or ""
+        return str(Path(raw).resolve()) if raw else ""
+
+
+def _task_type(entry: str) -> str:
+    """按入口路径归属判定任务类型。
+
+    规则：定义在 ``task_engine/tasks/`` 下 = 内部任务；其余（如
+    ``/opt/plugins/video_task/app.py``、测试里的任务类）= 外部任务。
+    """
+    if not entry:
+        return TASK_TYPE_INTERNAL
+    try:
+        Path(entry).relative_to(_TASKS_ROOT)
+    except ValueError:
+        return TASK_TYPE_EXTERNAL
+    return TASK_TYPE_INTERNAL
+
+
+def validate_registry(path: str | Path) -> list[str]:
+    """校验 registry.json 的格式、字段完整性与任务类型规则，返回问题列表。
+
+    检查项：JSON 可解析 / count 一致 / 每条含 name+entry+task_type /
+    ``entry`` 是绝对路径且文件存在 / ``task_type`` 取值合法且与路径归属一致。
+    空列表表示通过。
+    """
+    target = Path(path)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"{target}: 无法解析（{type(exc).__name__}: {exc}）"]
+    if not isinstance(data, dict):
+        return [f"{target}: 顶层必须是对象"]
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list):
+        return [f"{target}: tasks 必须是数组"]
+    issues: list[str] = []
+    if data.get("count") != len(tasks):
+        issues.append(
+            f"{target}: count={data.get('count')} 与 tasks 数量 {len(tasks)} 不一致"
+        )
+    for index, task in enumerate(tasks):
+        where = f"tasks[{index}]"
+        if not isinstance(task, dict):
+            issues.append(f"{where}: 必须是对象")
+            continue
+        name = task.get("name")
+        if not name:
+            issues.append(f"{where}: 缺少 name")
+        else:
+            where = f"{where}({name})"
+        entry = str(task.get("entry") or "")
+        kind = task.get("task_type")
+        if not entry:
+            issues.append(f"{where}: 缺少入口路径 entry")
+        elif not os.path.isabs(entry):
+            issues.append(f"{where}: entry 必须是绝对路径（{entry}）")
+        elif not Path(entry).is_file():
+            issues.append(f"{where}: entry 指向的文件不存在（{entry}）")
+        if kind not in (TASK_TYPE_INTERNAL, TASK_TYPE_EXTERNAL):
+            issues.append(
+                f"{where}: task_type 必须是「{TASK_TYPE_INTERNAL}」或"
+                f"「{TASK_TYPE_EXTERNAL}」（当前 {kind!r}）"
+            )
+        elif entry and os.path.isabs(entry):
+            expected = _task_type(entry)
+            if kind != expected:
+                issues.append(
+                    f"{where}: task_type={kind} 与 entry 归属不一致（应为 {expected}）"
+                )
+    return issues
+
+
 class ConfigStore:
     """配置目录的读写与同步（线程安全）。"""
 
@@ -435,7 +532,12 @@ class ConfigStore:
             self.ensure_dirs()
             desc_by = {getattr(d, "name", ""): d for d in (descriptors or [])}
             live = {getattr(s, "name", ""): s for s in (services or [])}
-            names = sorted(name for name in set(desc_by) | set(live) if name)
+            excluded = self.excluded_tasks()
+            names = sorted(
+                name
+                for name in set(desc_by) | set(live)
+                if name and name not in excluded
+            )
             entries: list[dict[str, Any]] = []
 
             for name in names:
@@ -483,10 +585,13 @@ class ConfigStore:
                 if data != existing:
                     _atomic_write_json(path, data)
 
+                entry_path = _entry_path(cls)
                 entry: dict[str, Any] = {
                     "name": name,
                     "module": module,
                     "class": getattr(cls, "__name__", ""),
+                    "entry": entry_path,
+                    "task_type": _task_type(entry_path),
                     "execution": execution,
                     "source": data.get("source", source),
                     "enabled": bool(data.get("enabled", True)),
@@ -537,6 +642,30 @@ class ConfigStore:
             if not self._tasks_dir.exists():
                 return []
             return sorted(p.stem for p in self._tasks_dir.glob("*.json"))
+
+    def excluded_tasks(self) -> set[str]:
+        """``runtime.excluded_tasks``：被 delete 从注册表移除的任务名。"""
+        return set(self.load_engine()["runtime"].get("excluded_tasks") or [])
+
+    def exclude_task(self, name: str) -> dict[str, Any]:
+        """把任务从注册表删除：写入排除名单并删除 ``tasks/<name>.json``。
+
+        排除名单落在 engine.json，重启与热发现都不会再把它加回来；
+        恢复方式是手动从 ``runtime.excluded_tasks`` 删掉该名字后重启。
+        """
+        with self._lock:
+            engine = self.load_engine()
+            excluded = [
+                str(item) for item in engine["runtime"].get("excluded_tasks") or []
+            ]
+            if name not in excluded:
+                excluded.append(name)
+            engine["runtime"]["excluded_tasks"] = excluded
+            _atomic_write_json(self._root / ENGINE_FILE, engine)
+            path = self._task_path(name)
+            if path.exists():
+                path.unlink()
+        return {"name": name, "excluded_tasks": excluded}
 
     def snapshot(self) -> dict[str, Any]:
         """面板 / CLI 用的只读聚合：引擎参数 + 任务配置 + 注册快照。"""

@@ -423,6 +423,7 @@ class TestMainRouting:
             (200, {"ready": True, "checks": {"process": True}}),
         ]
         fake_client.list_services.return_value = {"services": {}, "count": 0}
+        fake_client.config_snapshot.return_value = {"_http": 200, "tasks": []}
         with patch.object(cli_mod, "EngineClient", return_value=fake_client):
             assert main(["status"]) == 0
         assert "引擎健康" in capsys.readouterr().out
@@ -483,11 +484,78 @@ class TestCmdList:
         assert "hello" in out and "暂停" in out and "42" in out
 
 
+class TestCmdTaskStatus:
+    def _client(self, *, enabled: bool = True, running: bool = False) -> MagicMock:
+        c = MagicMock(spec=EngineClient)
+        c.list_services.return_value = {
+            "services": {
+                "image": {
+                    "alive": True,
+                    "paused": False,
+                    "runs": 7,
+                    "errors": 0,
+                    "last_result": None,
+                }
+            }
+            if running
+            else {},
+            "count": 1 if running else 0,
+        }
+        c.external_tasks.return_value = []
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [
+                {
+                    "name": "image",
+                    "enabled": enabled,
+                    "source": "discovered",
+                    "module": "task_engine.tasks.image_task",
+                }
+            ],
+        }
+        return c
+
+    def test_status_shows_enabled_task_without_instance(self, capsys):
+        c = self._client(enabled=True)
+        assert cli_mod.cmd_task_status(c, "image", None) == 0
+        out = capsys.readouterr().out
+        assert "image" in out and "未运行" in out
+        assert "未找到" not in out
+
+    def test_status_shows_disabled_task_without_instance(self, capsys):
+        c = self._client(enabled=False)
+        assert cli_mod.cmd_task_status(c, "image", None) == 0
+        out = capsys.readouterr().out
+        assert "image" in out and "已禁用" in out
+        assert "未找到" not in out
+
+    def test_status_running_task_keeps_runtime_details(self, capsys):
+        c = self._client(running=True)
+        assert cli_mod.cmd_task_status(c, "image", None) == 0
+        out = capsys.readouterr().out
+        assert "运行" in out and "7" in out
+        c.config_snapshot.assert_not_called()
+
+
 class TestTaskCommands:
     """用 MagicMock client 验证命令处理函数的正确调用和返回码。"""
 
     def test_start_ok(self, capsys):
         c = MagicMock(spec=EngineClient)
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [
+                {
+                    "name": "hello",
+                    "enabled": True,
+                    "module": "task_engine.tasks.hello_world",
+                    "class": "HelloWorldTask",
+                }
+            ],
+        }
+        c.task_types.return_value = {
+            "task_types": [{"class": "HelloWorldTask", "remote_invocable": True}]
+        }
         c.start_service.return_value = {
             "_http": 201,
             "status": "started",
@@ -501,6 +569,13 @@ class TestTaskCommands:
 
     def test_start_with_kwargs(self):
         c = MagicMock(spec=EngineClient)
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [{"name": "hello", "enabled": True, "class": "HelloTask"}],
+        }
+        c.task_types.return_value = {
+            "task_types": [{"class": "HelloTask", "remote_invocable": True}]
+        }
         c.start_service.return_value = {
             "_http": 201,
             "status": "started",
@@ -604,3 +679,219 @@ class TestEngineClientAgainstRealHealthServer:
         # 1 端口一般没人监听
         c = EngineClient(health_url="127.0.0.1:1")
         assert c.health_ok() is False
+
+
+# ================================================================== 删除 / 激活
+class TestCmdTaskDisable:
+    """disable = 停实例 + enabled=false（仍可见，可用 enable + start 恢复）。"""
+
+    def _client(self, *, running: bool) -> MagicMock:
+        c = MagicMock(spec=EngineClient)
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [
+                {
+                    "name": "video_camera",
+                    "enabled": True,
+                    "source": "discovered",
+                    "module": "task_engine.tasks.video_samples",
+                }
+            ],
+        }
+        c.list_services.return_value = {
+            "services": {"video_camera": {"alive": True}} if running else {},
+            "count": 1 if running else 0,
+        }
+        c.stop_service.return_value = {"_http": 200, "status": "terminated"}
+        c.save_task_config.return_value = {"_http": 200, "enabled": False}
+        return c
+
+    def test_disable_stops_running_and_disables(self, capsys):
+        c = self._client(running=True)
+        assert cli_mod.cmd_task_disable(c, "video_camera", None) == 0
+        c.stop_service.assert_called_once_with("video_camera")
+        c.save_task_config.assert_called_once_with("video_camera", {"enabled": False})
+        out = capsys.readouterr().out
+        assert "已禁用" in out
+        assert "enable" in out and "start" in out  # 恢复两步提示
+
+    def test_disable_skips_stop_when_not_running(self):
+        c = self._client(running=False)
+        assert cli_mod.cmd_task_disable(c, "video_camera", None) == 0
+        c.stop_service.assert_not_called()
+        c.save_task_config.assert_called_once_with("video_camera", {"enabled": False})
+
+    def test_disable_unknown_task_fails_with_choices(self, capsys):
+        c = self._client(running=False)
+        assert cli_mod.cmd_task_disable(c, "nope", None) == 1
+        out = capsys.readouterr().out
+        assert "没有名为 'nope'" in out
+        assert "video_camera" in out  # 列出可用任务
+        c.save_task_config.assert_not_called()
+
+    def test_disable_does_not_write_config_when_stop_fails(self, capsys):
+        c = self._client(running=True)
+        c.stop_service.return_value = {"_http": 500, "error": "boom"}
+        assert cli_mod.cmd_task_disable(c, "video_camera", None) == 1
+        c.save_task_config.assert_not_called()
+        assert "停止失败" in capsys.readouterr().out
+
+
+class TestCmdTaskDelete:
+    """delete = 从注册表删除（删配置 + 写排除名单），之后不可见。"""
+
+    def _client(self, *, running: bool) -> MagicMock:
+        c = MagicMock(spec=EngineClient)
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [{"name": "video_camera", "enabled": True}],
+        }
+        c.list_services.return_value = {
+            "services": {"video_camera": {"alive": True}} if running else {},
+            "count": 1 if running else 0,
+        }
+        c.stop_service.return_value = {"_http": 200, "status": "terminated"}
+        c.delete_task_config.return_value = {
+            "_http": 200,
+            "name": "video_camera",
+            "excluded_tasks": ["video_camera"],
+        }
+        return c
+
+    def test_delete_stops_then_removes_from_registry(self, capsys):
+        c = self._client(running=True)
+        assert cli_mod.cmd_task_delete(c, "video_camera", None) == 0
+        c.stop_service.assert_called_once_with("video_camera")
+        c.delete_task_config.assert_called_once_with("video_camera")
+        out = capsys.readouterr().out
+        assert "已从注册表删除" in out
+        assert "runtime.excluded_tasks" in out  # 恢复方式
+
+    def test_delete_unknown_task_fails(self, capsys):
+        c = self._client(running=False)
+        c.config_snapshot.return_value = {"_http": 200, "tasks": []}
+        assert cli_mod.cmd_task_delete(c, "nope", None) == 1
+        c.delete_task_config.assert_not_called()
+        assert "没有名为" in capsys.readouterr().out
+
+    def test_delete_reports_api_rejection(self, capsys):
+        c = self._client(running=False)
+        c.delete_task_config.return_value = {"_http": 409, "error": "task is running"}
+        assert cli_mod.cmd_task_delete(c, "video_camera", None) == 1
+        assert "删除失败" in capsys.readouterr().out
+
+
+class TestCmdTaskEnable:
+    def _client(self) -> MagicMock:
+        c = MagicMock(spec=EngineClient)
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [{"name": "video_camera", "enabled": False}],
+        }
+        c.save_task_config.return_value = {"_http": 200, "enabled": True}
+        return c
+
+    def test_enable_only_writes_config_and_hints_start(self, capsys):
+        """enable 只使能，不启动；启动由 start 负责。"""
+        c = self._client()
+        assert cli_mod.cmd_task_enable(c, "video_camera", None) == 0
+        c.save_task_config.assert_called_once_with("video_camera", {"enabled": True})
+        c.start_service.assert_not_called()
+        out = capsys.readouterr().out
+        assert "已使能" in out
+        assert "start" in out
+
+    def test_enable_save_failure(self, capsys):
+        c = self._client()
+        c.save_task_config.return_value = {"_http": 500, "error": "disk full"}
+        assert cli_mod.cmd_task_enable(c, "video_camera", None) == 1
+        assert "写入配置失败" in capsys.readouterr().out
+
+
+class TestCmdTaskStart:
+    def _client(self, *, enabled: bool, invocable: bool) -> MagicMock:
+        c = MagicMock(spec=EngineClient)
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [
+                {
+                    "name": "video_camera",
+                    "enabled": enabled,
+                    "module": "task_engine.tasks.video_samples",
+                    "class": "CameraTask",
+                }
+            ],
+        }
+        c.task_types.return_value = {
+            "task_types": [{"class": "CameraTask", "remote_invocable": invocable}]
+        }
+        c.start_service.return_value = {"_http": 201, "status": "started"}
+        return c
+
+    def test_start_refuses_disabled_task(self, capsys):
+        c = self._client(enabled=False, invocable=True)
+        assert cli_mod.cmd_task_start(c, "video_camera", None) == 1
+        c.start_service.assert_not_called()
+        assert "先执行" in capsys.readouterr().out
+
+    def test_start_uses_configured_class_path(self):
+        c = self._client(enabled=True, invocable=True)
+        args = MagicMock(kwargs=None)
+        assert cli_mod.cmd_task_start(c, "video_camera", args) == 0
+        c.start_service.assert_called_once_with(
+            "video_camera",
+            class_path="task_engine.tasks.video_samples.CameraTask",
+            kwargs=None,
+        )
+
+    def test_start_non_invocable_hints_restart(self, capsys):
+        c = self._client(enabled=True, invocable=False)
+        args = MagicMock(kwargs=None)
+        assert cli_mod.cmd_task_start(c, "video_camera", args) == 1
+        c.start_service.assert_not_called()
+        assert "重启引擎" in capsys.readouterr().out
+
+
+class TestCmdStatusInactive:
+    def test_status_lists_stopped_and_disabled(self, capsys):
+        c = MagicMock(spec=EngineClient)
+        c.health_base = "http://127.0.0.1:8765"
+        c._get.side_effect = [
+            (200, {"status": "ok", "dependencies": {}}),
+            (200, {"ready": True, "checks": {}}),
+        ]
+        c.list_services.return_value = {
+            "services": {"hello_world": {"alive": True, "runs": 1, "errors": 0}},
+            "count": 1,
+        }
+        c.external_tasks.return_value = []
+        c.config_snapshot.return_value = {
+            "_http": 200,
+            "tasks": [
+                {"name": "hello_world", "enabled": True},
+                {"name": "video_camera", "enabled": False, "source": "discovered"},
+                {"name": "network", "enabled": True, "source": "discovered"},
+            ],
+        }
+        assert cli_mod.cmd_status(c) == 0
+        out = capsys.readouterr().out
+        assert "未运行任务" in out
+        assert "video_camera" in out and "已禁用" in out
+        assert "network" in out and "未运行" in out
+        assert "hello_world" not in out.split("未运行任务")[1]  # 运行中不重复列
+
+    def test_status_without_config_endpoint_degrades(self, capsys):
+        c = MagicMock(spec=EngineClient)
+        c.health_base = "http://127.0.0.1:8765"
+        c._get.side_effect = [
+            (200, {"status": "ok", "dependencies": {}}),
+            (200, {"ready": True, "checks": {}}),
+        ]
+        c.list_services.return_value = {"services": {}, "count": 0}
+        c.external_tasks.return_value = []
+        c.config_snapshot.return_value = {
+            "_http": 404,
+            "error": "config store not configured",
+        }
+        assert cli_mod.cmd_status(c) == 0
+        assert "无法读取任务配置" in capsys.readouterr().out

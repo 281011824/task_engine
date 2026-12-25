@@ -155,6 +155,13 @@ def _port_owner_pids(port: int) -> list[int] | None:
     return [int(pid) for pid in result.stdout.split() if pid.isdigit()]
 
 
+def split_only(raw: str | None) -> set[str]:
+    """解析 ``--only``：逗号或空白（空格/制表符）混写都支持，去空去重。"""
+    if not raw:
+        return set()
+    return {part for part in raw.replace(",", " ").split() if part}
+
+
 def _kill_port(port: int, desc: str, *, expected_pid: int | None) -> bool:
     """只终止 PID 文件记录的旧引擎进程，绝不误杀占用同一端口的无关进程。
 
@@ -443,12 +450,40 @@ def _discover_and_build(state: _EngineState) -> int:
         "Discovered %d services: %s", len(descriptors), [d.name for d in descriptors]
     )
 
-    # ② 过滤
+    # ①.5 已从注册表删除（delete）的任务：不参与启动与配置同步
+    excluded = state.config_store.excluded_tasks()
+    want_only = split_only(state.only)
+    if want_only & excluded:
+        log.error(
+            "--only 指定的任务已从注册表删除（runtime.excluded_tasks）：%s；"
+            "如需恢复，从 config/engine.json 的该列表移除名字后重启",
+            ", ".join(sorted(want_only & excluded)),
+        )
+        return 2
+    if excluded:
+        descriptors = [d for d in descriptors if d.name not in excluded]
+
+    # ② 过滤：--only 只启动指定任务（未知名直接拒绝，避免"以为启动了其实没启"）
     selected = descriptors
     if state.only:
-        want = {s.strip() for s in state.only.split(",") if s.strip()}
+        want = want_only
+        known = {d.name for d in descriptors}
+        if not want:
+            log.error(
+                '--only 内容为空；用法：--only task_a,task_b 或 --only "task_a task_b"'
+            )
+            return 2
+        unknown = sorted(want - known)
+        if unknown:
+            log.error(
+                "--only 指定的任务不存在：%s；当前可用任务（%d）：%s",
+                ", ".join(unknown),
+                len(known),
+                ", ".join(sorted(known)),
+            )
+            return 2
         selected = [d for d in descriptors if d.name in want]
-        log.info("Filtered to: %s", [d.name for d in selected])
+        log.info("--only 生效，本次只启动：%s", [d.name for d in selected])
 
     # ②.0 任务级配置：先把当前任务集落盘，再按 enabled 过滤
     if not state.coordination_mode:
@@ -457,7 +492,12 @@ def _discover_and_build(state: _EngineState) -> int:
             kept = []
             for d in selected:
                 if not state.config_store.get_task(d.name).enabled:
-                    log.info("配置 enabled=false，跳过任务：%s", d.name)
+                    log.warning(
+                        "任务 %s 处于停用状态（enabled=false），跳过；"
+                        "如需启动先执行：python3 cli.py %s enable",
+                        d.name,
+                        d.name,
+                    )
                     continue
                 kept.append(d)
             selected = kept
@@ -1299,7 +1339,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--http-host", default="127.0.0.1")
     parser.add_argument("--http-port", type=int, default=8765)
-    parser.add_argument("--only", help="逗号分隔，只启动指定服务")
+    parser.add_argument(
+        "--only",
+        help="只启动指定任务（逗号或空格分隔，如 --only counter,hello_world）；"
+        "未知名会直接报错退出，避免误以为已启动",
+    )
     parser.add_argument("--once", action="store_true", help="跑一轮后退出")
     parser.add_argument("--list-services", action="store_true", help="只打印发现的服务")
     parser.add_argument(

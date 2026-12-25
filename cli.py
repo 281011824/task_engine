@@ -230,6 +230,30 @@ class EngineClient:
             **(data if isinstance(data, dict) else {"error": str(data)}),
         }
 
+    def config_snapshot(self) -> dict:
+        """任务配置快照（含 enabled / source / module），用于 status 与 delete。"""
+        code, data = self._get(self.api_base, "/api/v1/config")
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
+
+    def save_task_config(self, name: str, payload: dict) -> dict:
+        """合并保存单个任务配置（只允许已知键，如 enabled / params / note）。"""
+        code, data = self._post(self.api_base, f"/api/v1/config/tasks/{name}", payload)
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
+
+    def delete_task_config(self, name: str) -> dict:
+        """从注册表删除任务（写排除名单 + 删配置记录）。"""
+        code, data = self._delete(self.api_base, f"/api/v1/config/tasks/{name}")
+        return {
+            "_http": code,
+            **(data if isinstance(data, dict) else {"error": str(data)}),
+        }
+
     def once(self, service_name: str) -> dict:
         code, data = self._post(self.api_base, "/api/v1/run", {"service": service_name})
         if code != 202 or not isinstance(data, dict) or "task_id" not in data:
@@ -405,6 +429,41 @@ def _format_last_result(val) -> str:
     return (text[:30] + "…") if len(text) > 30 else text
 
 
+def _print_inactive(client: EngineClient, running: dict) -> None:
+    """展示配置里存在、但当前没有运行实例的任务（已停止 / 已禁用）。
+
+    退出时间与退出码目前没有持久化记录（引擎只保留实例快照，服务移除后即消失），
+    因此这里只呈现配置态与累计 runs/errors 能给出的信息。
+    """
+    cfg = client.config_snapshot()
+    code = cfg.pop("_http", 0)
+    if code != 200:
+        print(f"⚠️  无法读取任务配置（[{code}] {cfg.get('error', '')}），跳过未运行任务")
+        return
+    rows = []
+    for task in cfg.get("tasks", []):
+        if not isinstance(task, dict):
+            continue
+        name = str(task.get("name") or "")
+        if not name or name in running:
+            continue
+        enabled = bool(task.get("enabled", True))
+        rows.append(
+            [
+                name,
+                "🔴 未运行" if enabled else "⚪ 已禁用",
+                "是" if enabled else "否",
+                str(task.get("source", "?")),
+                str(task.get("module", "")),
+            ]
+        )
+    if not rows:
+        return
+    print(f"\n未运行任务（配置中存在、当前无实例）：{len(rows)} 个")
+    print_table(["NAME", "STATE", "ENABLED", "SOURCE", "MODULE"], rows)
+    print("    ⚪ 已禁用 = 重启引擎也不会自动启动；恢复：python3 cli.py <name> enable")
+
+
 def cmd_status(client: EngineClient) -> int:
     code, data = client._get(client.health_base, "/health")
     if code == 0:
@@ -416,6 +475,9 @@ def cmd_status(client: EngineClient) -> int:
     if isinstance(data, dict):
         print(f"{'✅' if data.get('ready') else '⚠️'}  Ready: {data.get('checks', {})}")
     cmd_list(client)
+    services = client.list_services()
+    running = services.get("services", services) if isinstance(services, dict) else {}
+    _print_inactive(client, running if isinstance(running, dict) else {})
     return 0
 
 
@@ -462,8 +524,28 @@ def cmd_discover(client: EngineClient) -> int:
 
 
 def cmd_task_start(client: EngineClient, name: str, args) -> int:
+    """启动任务：要求已 enable（enabled=true），并按配置里的 module/class 精确启动。"""
+    task = _load_task_record(client, name)
+    if task is None:
+        return 1
+    if not bool(task.get("enabled", True)):
+        print(f"❌  {name} 处于禁用状态（enabled=false）")
+        print(f"    先执行：python3 cli.py {name} enable")
+        return 1
+
+    module = str(task.get("module") or "")
+    cls_name = str(task.get("class") or "")
+    # 长跑型流水线任务（如 video_*）没有 remote_invocable，API 按安全规则拒绝单独实例化
+    if not _is_remote_invocable(client, name, cls_name):
+        print(
+            "ℹ️  该任务不支持热启动（未声明 remote_invocable），需重启引擎后随启动运行："
+        )
+        print("    python3 cli.py stop && python3 cli.py run")
+        return 1
+
     kwargs = _parse_kwargs(getattr(args, "kwargs", None))
-    result = client.start_service(name, kwargs=kwargs or None)
+    class_path = f"{module}.{cls_name}" if module and cls_name else None
+    result = client.start_service(name, class_path=class_path, kwargs=kwargs or None)
     return _print_result(result, "✅", "启动成功", False)
 
 
@@ -488,6 +570,124 @@ def cmd_task_terminate(client: EngineClient, name: str, args) -> int:
     return _print_result(result, "✅", "已终止并移除", False)
 
 
+def _load_task_record(client: EngineClient, name: str) -> dict | None:
+    """取单个任务配置；不存在时打印可用列表并返回 None。"""
+    cfg = client.config_snapshot()
+    code = cfg.pop("_http", 0)
+    if code != 200:
+        print(f"❌  读取任务配置失败 [{code}] {cfg.get('error', cfg)}")
+        return None
+    tasks = {
+        str(t.get("name")): t
+        for t in cfg.get("tasks", [])
+        if isinstance(t, dict) and t.get("name")
+    }
+    if name not in tasks:
+        print(f"❌  没有名为 '{name}' 的任务配置")
+        print(f"    可用任务: {', '.join(sorted(tasks)) or '（无）'}")
+        return None
+    return tasks[name]
+
+
+def cmd_task_disable(client: EngineClient, name: str, args) -> int:
+    """禁用任务：停掉运行实例 + 配置 enabled=false，重启后不再自动启动。
+
+    任务仍可见（``status`` 显示 ⚪ 已禁用）；要再跑需先 ``enable`` 再 ``start``。
+    """
+    if _load_task_record(client, name) is None:
+        return 1
+
+    # 1) 在跑就先停；停止失败不继续改配置，避免"配置说禁用、实际还在跑"
+    running = client.list_services()
+    if name in (running.get("services") or {}):
+        result = client.stop_service(name)
+        stop_code = result.pop("_http", 0)
+        if stop_code not in (200, 204):
+            print(f"❌  停止失败 [{stop_code}] {result.get('error', result)}")
+            return 1
+        print(f"🔴  已停止运行中的 {name}")
+
+    # 2) 落盘禁用（sync 会保留用户设置的 enabled，重启后仍不启动）
+    saved = client.save_task_config(name, {"enabled": False})
+    save_code = saved.pop("_http", 0)
+    if save_code != 200:
+        print(f"❌  写入配置失败 [{save_code}] {saved.get('error', saved)}")
+        return 1
+    print(f"✅  已禁用 {name}：enabled=false，下次启动引擎不会再自动运行")
+    print(f"    恢复：python3 cli.py {name} enable && python3 cli.py {name} start")
+    return 0
+
+
+def cmd_task_delete(client: EngineClient, name: str, args) -> int:
+    """从注册表删除任务：删配置记录 + 写入排除名单，之后不再可见、不再发现。
+
+    与 ``disable`` 的区别：disable 只改 enabled，随时可 enable 回来；
+    delete 之后 ``status`` 与配置里都不再有它，恢复需手动编辑
+    ``config/engine.json`` 的 ``runtime.excluded_tasks``。
+    """
+    if _load_task_record(client, name) is None:
+        return 1
+
+    # 先停：API 侧遇到运行中的任务会 409，这里提前给出明确动作
+    running = client.list_services()
+    if name in (running.get("services") or {}):
+        result = client.stop_service(name)
+        stop_code = result.pop("_http", 0)
+        if stop_code not in (200, 204):
+            print(f"❌  停止失败 [{stop_code}] {result.get('error', result)}")
+            return 1
+        print(f"🔴  已停止运行中的 {name}")
+
+    result = client.delete_task_config(name)
+    code = result.pop("_http", 0)
+    if code != 200:
+        print(f"❌  删除失败 [{code}] {result.get('error', result)}")
+        return 1
+    print(f"✅  已从注册表删除 {name}：配置记录已删除，任务不再出现在 status 中")
+    print(
+        "    恢复：从 config/engine.json 的 runtime.excluded_tasks 移除该名字后重启；"
+        "任务包内的任务会自动重建，其余需手动恢复其配置记录"
+    )
+    return 0
+
+
+def _is_remote_invocable(client: EngineClient, name: str, cls_name: str = "") -> bool:
+    """任务是否声明了 remote_invocable（决定能否通过 API 单独热启动）。
+
+    ``/api/v1/task-types`` 的 ``name`` 是注册名（如 hello_world），
+    ``class`` 可能为空；两处都匹配，匹配不到按"不可热启动"处理。
+    """
+    data = client.task_types()
+    if not isinstance(data, dict):
+        return False
+    for item in data.get("task_types", []):
+        if not isinstance(item, dict):
+            continue
+        cls_field = str(item.get("class") or "")
+        if (
+            item.get("name") == name
+            or (cls_name and cls_field == cls_name)
+            or (cls_name and cls_field.endswith("." + cls_name))
+        ):
+            return bool(item.get("remote_invocable"))
+    return False
+
+
+def cmd_task_enable(client: EngineClient, name: str, args) -> int:
+    """使能已禁用的任务：只写 enabled=true，不启动（启动用 start）。"""
+    if _load_task_record(client, name) is None:
+        return 1
+
+    saved = client.save_task_config(name, {"enabled": True})
+    save_code = saved.pop("_http", 0)
+    if save_code != 200:
+        print(f"❌  写入配置失败 [{save_code}] {saved.get('error', saved)}")
+        return 1
+    print(f"✅  已使能 {name}（enabled=true）")
+    print(f"    启动：python3 cli.py {name} start")
+    return 0
+
+
 def cmd_task_once(client: EngineClient, name: str, args) -> int:
     print(f"🔵  一次性执行 {name} ... (最多等 15s)")
     result = client.once(name)
@@ -506,7 +706,38 @@ def cmd_task_once(client: EngineClient, name: str, args) -> int:
 
 
 def cmd_task_status(client: EngineClient, name: str, args) -> int:
-    return cmd_list(client, name)
+    """查看单个任务；已注册但无运行实例时展示配置态，而非误报未找到。"""
+    data = client.list_services()
+    if "error" in data:
+        print(f"❌  {data['error']}")
+        return 1
+    services = data.get("services", data)
+    external = client.external_tasks()
+    has_external = isinstance(external, list) and any(
+        name in (task.get("name"), task.get("task_id"))
+        for task in external
+        if isinstance(task, dict)
+    )
+    if name in services or has_external:
+        return cmd_list(client, name)
+
+    task = _load_task_record(client, name)
+    if task is None:
+        return 1
+    enabled = bool(task.get("enabled", True))
+    print_table(
+        ["NAME", "STATE", "ENABLED", "SOURCE", "MODULE"],
+        [
+            [
+                name,
+                "🔴 未运行" if enabled else "⚪ 已禁用",
+                "是" if enabled else "否",
+                str(task.get("source", "?")),
+                str(task.get("module", "")),
+            ]
+        ],
+    )
+    return 0
 
 
 def cmd_task_history(client: EngineClient, name: str, args) -> int:
@@ -824,11 +1055,20 @@ def main(argv: list[str] | None = None) -> int:
                                     生成外部任务子项目（--init-config 可导出配置模板）
 
   python cli.py <任务名> <操作>      单任务控制（自然语言语法）
-    操作:  start / stop / pause / resume / terminate / once / restart / watch / status / history
+    操作:  start / stop / pause / resume / terminate / disable / delete /
+           enable / once / restart / watch / status / history
+
+  disable = 禁用（停实例 + enabled=false，任务仍可见；恢复需 enable 再 start）
+  enable  = 使能（只写 enabled=true，不启动）
+  delete  = 从注册表删除（删配置记录 + 写 runtime.excluded_tasks，之后不可见）
 
 示例：
   python cli.py run --api-port 8766 --only counter
   python cli.py list
+  python cli.py video_camera disable     # 禁用摄像头任务（可恢复）
+  python cli.py video_camera enable      # 使能
+  python cli.py video_camera start       # 启动（长跑任务需重启引擎）
+  python cli.py video_camera delete      # 从注册表彻底删除（需手改配置才能恢复）
   python cli.py hello_world start --kwargs say_hello=bonjour
   python cli.py hello_world pause
   python cli.py hello_world watch --interval 1
@@ -870,7 +1110,8 @@ def main(argv: list[str] | None = None) -> int:
         "arg2",
         nargs="?",
         default=None,
-        help="对任务的操作：start/stop/pause/resume/terminate/once/restart/watch/status",
+        help="对任务的操作：start/stop/pause/resume/terminate/disable/delete/"
+        "enable/once/restart/watch/status/history",
     )
 
     args, unknown = parser.parse_known_args(argv)
@@ -940,6 +1181,9 @@ def _route_task(name: str, action: str, client: EngineClient, args) -> int:
         "pause": cmd_task_pause,
         "resume": cmd_task_resume,
         "terminate": cmd_task_terminate,
+        "disable": cmd_task_disable,
+        "delete": cmd_task_delete,
+        "enable": cmd_task_enable,
         "once": cmd_task_once,
         "watch": cmd_task_watch,
         "restart": cmd_task_restart,
