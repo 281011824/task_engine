@@ -26,10 +26,10 @@ task_engine 文档各有定位，互不替代：
 **读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 新增文件前查 `docs/STRUCTURE.md` → 需要快速查 API 时翻 `README.md`；接入方直接读 `docs/developer-guide.html`。
 
 > **换设备续接开发**：直接跳到 [financial-production-guidance.md §0 换机续接指南](financial-production-guidance.md#0-换机续接指南先读这一节)。
-> 该节包含：五条命令恢复现场（全量测试 / Ruff / 类型门禁 / 9 个演练与基准脚本 + 证据清单）、当前状态一屏速览
+> 该节包含：五条命令恢复现场（全量测试 / Ruff / 类型门禁 / 13 个演练与基准/证据脚本 + 订单流运维脚本）、当前状态一屏速览
 > （NO-GO 结论、已完成批次、待复核项、下一步入口）、目录与产物地图、不可回退的契约、以及换机易踩的三个坑。
 >
-> **当前开发门禁**：统一运行 `scripts/quality_gate.py`，覆盖 Ruff lint、Ruff format、core 0 类型、生产包 0 类型（`type_gate.py --production`）、audit mypy 和全量 pytest；最近一次全量实测（BATCH-29 后，真实 Redis）为 715 passed / 0 skipped，178 文件格式通过。BATCH-27/28/29 已提交为干净提交，并运行 `scripts/freeze_artifact.py` 生成 `task_io_logs/release/artifact.json` 且 `--verify` 通过（清单在忽略目录、不入库以避免摘要自引用）；工作树脏会拒绝生成，后续任何源码/配置变更须重新提交并冻结。性能合并凭证另需 full ×3 strict。真实 CI 只认同一 commit 的 PR/手动 dispatch 运行记录，推送 main 或本地 report-only 均不算通过；最新状态见金融台账 §6.25 与 `docs/financial-production-audit-2026-12-27.md`。
+> **当前开发门禁**：统一运行 `scripts/quality_gate.py`，覆盖 Ruff lint、Ruff format、core 0 类型、生产包 0 类型（`type_gate.py --production`）、audit mypy 和全量 pytest；最近一次全量实测（**2026-12-28 BATCH-33 实施后复验**，真实 Redis）为 **743 passed / 0 skipped**，**191 文件**格式通过，core/生产包 **0 errors / 0 files（required 0）**。依赖锁 `requirements.lock` 20 包 sha256 校验与全新 venv `--require-hashes` 安装通过，SBOM 20 组件确定性可复算，openssl 签名/验签正反例与唯一 `artifact_id`/`--verify --sbom` 通过。2026-12-28 用户授权按推荐值代录 `docs/go-approval.json`、§6.0.1 复核与 D-P0-01/G-02/R-06/S-07/S-08 签核（AI 未独立判定），`go_readiness.py --json` 为 `ready=true`（仅材料齐备，真实 CI/现场核查未伪造）。BATCH-27/28/29 已提交为 `b8b7178`；BATCH-30/31/32、台账更新与 BATCH-33 已获授权本地提交并在干净提交上重新冻结/签名（产物在忽略目录 `task_io_logs/release/`，不入库避免摘要自引用，commit/digest/artifact_id 以清单为准）。后续全量任务分级/责任人/时限/验收/节奏见 `docs/production-execution-plan-2026-12-27.md`（含 §3.0 标准化任务台账、§3.8 边界闭环/人工转交台账、§3.9 BATCH-33 实施记录、§4.4 测试计划、§4.5 BATCH-33 范围）；最新状态见金融台账 §6.30 与 `docs/financial-production-audit-2026-12-27.md`（§10 全量审核、§11 BATCH-32、§12 台账更新、§13 BATCH-33）。真实 CI 只认同一 commit 的 PR/手动 dispatch 运行记录，`R-P1-01` 保持 `CLOSED-PENDING-REVIEW`。
 
 ---
 

@@ -24,11 +24,13 @@ cd $ENGINE
 | 1.5 | 生产包类型门禁 | `$PY scripts/type_gate.py --production` | `mypy task_engine: 0 errors / 0 files (required 0)`；排除 tests/scaffold/templates，无 baseline |
 | 1.6 | 审计脚本类型 | `$PY -m mypy` | `Success: no issues found` |
 | 1.7 | 语法编译 | `$PY -m compileall -q core network tasks run.py cli.py` | 无输出 |
-| 1.8 | 制品/配置冻结（干净提交后） | `$PY scripts/freeze_artifact.py`；部署前 `$PY scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json` | 干净工作树生成清单与确定性 digest；`--verify` 通过；脏工作树必须拒绝（exit 1） |
+| 1.8 | 制品/配置冻结（干净提交后） | `$PY scripts/generate_sbom.py --commit $(git rev-parse HEAD)`；`$PY scripts/freeze_artifact.py --sbom task_io_logs/release/sbom.cdx.json`；部署前 `$PY scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json --sbom task_io_logs/release/sbom.cdx.json` | 干净工作树生成唯一 `artifact_id` 与确定性 digest；`--verify` 通过；脏工作树必须拒绝（exit 1） |
+| 1.9 | 依赖锁/SBOM 一致性 | `$PY scripts/dependency_lock.py --check --check-installed`；`$PY scripts/generate_sbom.py --check --commit $(git rev-parse HEAD)` | 锁为精确版本+sha256（`pip install --require-hashes -r requirements.lock` 可安装）；SBOM 复算字节一致且无密钥 |
+| 1.10 | 制品签名/验签 | `$PY scripts/sign_artifact.py sign --artifact task_io_logs/release/artifact.json --sbom task_io_logs/release/sbom.cdx.json --key <0600私钥> --output task_io_logs/release/artifact.json.sig`；`verify` 用公钥 | 真实 openssl 正例通过；篡改制品/SBOM、错公钥、缺签名均非零退出；私钥不落库不打印 |
 
-> core 基线已收紧为 `scripts/type_baseline.json = {}`，不得用 `--update` 接纳新错误。生产包由 `type_gate.py --production` 强制 0 错误、不设 baseline；不得把 core/生产类型清零写成“已完成唯一制品绑定”。`freeze_artifact.py` 不落盘 token/密码等敏感值，只记录哈希与脱敏视图；当前仓库工作树未干净时不得生成实际制品清单，锁依赖/SBOM/签名仍由 `R-P1-01` 跟踪。
+> core 基线已收紧为 `scripts/type_baseline.json = {}`，不得用 `--update` 接纳新错误。生产包由 `type_gate.py --production` 强制 0 错误、不设 baseline；不得把 core/生产类型清零写成“已完成唯一制品绑定”。`freeze_artifact.py` 不落盘 token/密码等敏感值，只记录哈希与脱敏视图；当前仓库工作树未干净时不得生成实际制品清单。BATCH-33（`R-P1-01`）已在本地落地锁依赖、SBOM、签名与唯一 `artifact_id`；同 commit 真实 CI 成功与签名制品上传仍属外部人工门禁（见 §6.1）。
 >
-> 合并/发布还必须取得 `audit-gate` workflow 的真实运行证据：`quality`、`gate_perf` 与聚合 `Required quality gate` 均为 success。workflow 只监听 PR 和手动 dispatch，推送 main 不等于 CI 已通过；required 设置和当前状态按 [`financial-production-guidance.md`](financial-production-guidance.md) 复核。
+> 合并/发布还必须取得 `audit-gate` workflow 的真实运行证据：`quality`、`gate_perf`、`supply_chain` 与聚合 `Required quality gate` 均为 success。workflow 只监听 PR 和手动 dispatch，推送 main 不等于 CI 已通过；required 设置和当前状态按 [`financial-production-guidance.md`](financial-production-guidance.md) 复核。
 
 ---
 
@@ -68,7 +70,7 @@ cd $ENGINE
 |---|---|---|---|
 | 4.1 | 抓取配置 | `scripts/deploy/prometheus.yml.example` | `up{job="task-engine"}` = 1 |
 | 4.2 | 告警规则 | `scripts/deploy/alerts.yml.example` | `promtool check rules` 通过 |
-| 4.3 | 关键指标存在 | `curl -s 127.0.0.1:8765/metrics \| grep -E "task_ready\|task_queue_jobs\|task_worker_count"` | 三族都有 |
+| 4.3 | 关键指标存在 | `curl -s 127.0.0.1:8765/metrics \| grep -E "task_ready\|task_queue_jobs\|task_worker_count\|task_http_requests_rejected_total\|task_http_auth_throttled_total\|task_health_requests_rejected_total"` | 关键指标族都有（含 HTTP/健康端点过载与限速计数；默认控制面 64 并发预算、5s 读超时、认证失败 5 次/60s 锁 60s） |
 | 4.4 | 告警可触发 | 停引擎 3 分钟 | `TaskEngineDown` 进入 firing |
 | 4.5 | 就绪告警 | 停掉一个关键任务（`POST /api/v1/services/<name>/stop`） | `TaskEngineNotReady`（若影响 ready） |
 
@@ -118,10 +120,61 @@ cd $ENGINE
 | # | 检查项 | 命令 | 通过标准 |
 |---|---|---|---|
 | 6.1 | 监听地址 | `ss -ltnp \| grep -E ":(8765\|8766)"` | 默认仅 `127.0.0.1` |
-| 6.2 | 非回环必须带 token | 启动日志 | 空 token + 非回环 → 进程拒绝绑定并报错 |
-| 6.3 | token 不进命令行 | `ps -ef \| grep task_engine` | 不含 token；放 `config/engine.json`（权限 640） |
-| 6.4 | 配置文件权限 | `ls -l config/engine.json` | `-rw-r-----`，属主为运行用户 |
+| 6.2 | 非回环必须带 token | 启动日志/退出码 | 空 token + 非回环 → 启动阶段返回非零并报错 |
+| 6.3 | token 不进命令行/配置明文 | `ps -ef \| grep task_engine`；检查 `config/engine.json` | 命令行无 token；生产使用 `env:NAME` 或 `file:PATH` 引用，不写明文 |
+| 6.4 | 配置文件权限 | `ls -l config/engine.json secrets/*` | `config/engine.json` 建议 `-rw-r-----`；secret 文件 `-rw-r-----` 或 `-rw-------`，禁止 world 访问与 group-write、≤64KB、非空 |
 | 6.5 | 敏感端点鉴权 | 非回环时 `curl -s -o /dev/null -w '%{http_code}' 127.0.0.1:8765/metrics` | 无 token 返回 401 |
+| 6.6 | 生产强制 RBAC | 启动日志/退出码 | 非回环监听或 `--require-rbac` 缺 `--rbac-config` → 启动阶段拒绝；非回环缺 RBAC 不再仅告警 |
+| 6.7 | Secret 引用解析 | 启动日志（不打印 secret 值） | `env:`/`file:` 引用解析成功；缺失/空/权限过宽/`vault:` 等未配置 scheme 直接失败；快照/API 不回显解析值 |
+| 6.8 | 双 token 灰度轮换 | 演练记录 | secret 文件/RBAC 同主体同时配置旧+新 token（ring ≤8），滚动重启后旧 token 仍可用；客户端切换后移除旧 token 并再次滚动，旧 token 返回 401/429 且审计可查；轮换窗口与步骤留证据 |
+| 6.9 | 订单流 Redis 不驱逐 | `redis-cli CONFIG GET maxmemory-policy`；`curl -s -H "X-API-Token: $TOKEN" 127.0.0.1:8766/api/v1/trading/state` | `maxmemory-policy=noeviction`；`order_stream.redis_maxmemory_policy=noeviction` 且 `order_stream.alerts` 无 `redis_eviction_policy` / `stream_probe_failed` |
+| 6.10 | 订单流 ACK/归档/安全裁剪 | `python scripts/order_stream_maintenance.py --stream trading:orders`（先只读；再 `--prune --dry-run`） | 交易网关已建立消费组并推进 ACK；存在更早 PENDING 时 `candidate_entries=0` 或边界不越过未确认消息；无消费组时 `skipped_reason=no consumer groups` 且不删除；归档参数与外部保留策略明确 |
+| 6.11 | 订单流容量监控与指标 | `curl -s -H "X-API-Token: $TOKEN" 127.0.0.1:8765/metrics \| grep task_trading_order_stream` | 存在 `task_trading_order_stream_up 1` 及 `length/oldest_age_seconds/pending/memory_bytes/archive_length`；告警阈值与 `trading-order-stream-*` 参数一致；归档 Stream 设置 `--trading-order-stream-archive-maxlen` 或外部备份策略 |
+| 6.12 | HTTP 峰值/慢连接/限速/恢复追峰 SLO | `python scripts/drill/http_peak_slo.py --output task_io_logs/drill/http_peak_slo.json` | 14/14 项通过且退出码 0：20/100 并发 p99 ≤1000ms（草案阈值，须业务/技术签字后生效）、慢连接超时释放预算并恢复、认证失败 401×N→429+Retry-After 且锁定期后 200、恢复追峰 100% 成功；证据 JSON 不含 token 明文；阈值未达标不得调松 |
+| 6.13 | HTTP 过载保护观测 | `curl -s 127.0.0.1:8765/metrics \| grep -E "task_http_requests_(accepted\|rejected)_total\|task_http_requests_(inflight\|max_inflight)\|task_http_auth_throttled_total\|task_health_requests_rejected_total"` | 指标存在；过载返回 503 + `Retry-After`、限速返回 429 + `Retry-After`；健康端点与控制面共享有界实现且退避后可恢复（503/429 不应被误报为服务崩溃） |
+| 6.14 | 发布制品与签名验签 | 见 §6.1 | `dependency_lock --check --check-installed`、SBOM `--check`、`freeze_artifact --verify --sbom`、`sign_artifact verify` 全部退出码 0；篡改/错钥匙/缺签名必须非零 |
+| 6.15 | 审计保留/WORM/销毁审批（G-02） | 签批参数与对象存储合规锁/不可变副本截图；销毁审批单 | 保留 **24 个月**；WORM 介质为对象存储合规锁/不可变副本（不使用可被单方改写介质）；销毁须**业务+合规双人书面审批**并写入审计链；三项与代码/配置一致 |
+| 6.16 | 密钥保管与轮换制度（S-08） | 密钥台账/权限审计；90 天轮换与吊销记录 | 发布签名/API/Redis 密钥双人保管、最小授权、90 天轮换、泄露即吊销重签并留证；私钥/令牌仅经文件（0600）或 `secrets` 注入，不入库/日志/制品 |
+| 6.17 | NNG 数据面网络边界现场核查（S-07） | 网络拓扑/防火墙/VPN 策略现场核查记录 | 部署声明仅可信内网/VPN/防火墙边界内运行，核查记录签字；**不宣称已内建加密/鉴权**，越界暴露即禁止上线 |
+
+### 6.1 发布制品、SBOM 与签名密钥管理（R-P1-01 / BATCH-33）
+
+**制品链路（干净提交后执行）**
+
+```bash
+# 1) 依赖锁校验（CI 用 pip install --require-hashes -r requirements.lock）
+$PY scripts/dependency_lock.py --check --check-installed
+# 2) 确定性 SBOM（CycloneDX 1.5 风格，默认固定时间戳，可 --check 复现）
+$PY scripts/generate_sbom.py --commit "$(git rev-parse HEAD)" \
+  --output task_io_logs/release/sbom.cdx.json
+$PY scripts/generate_sbom.py --check --commit "$(git rev-parse HEAD)" \
+  --output task_io_logs/release/sbom.cdx.json
+# 3) 唯一制品清单（绑定 commit/tree、源码、脱敏配置、依赖清单与 SBOM 摘要）
+$PY scripts/freeze_artifact.py --sbom task_io_logs/release/sbom.cdx.json \
+  --output task_io_logs/release/artifact.json
+# 4) 签名与验签（签名私钥权限必须 0600，仅用后即删）
+$PY scripts/sign_artifact.py sign \
+  --artifact task_io_logs/release/artifact.json \
+  --sbom task_io_logs/release/sbom.cdx.json \
+  --key /run/secrets/release_signing_key.pem \
+  --output task_io_logs/release/artifact.json.sig
+$PY scripts/sign_artifact.py verify \
+  --artifact task_io_logs/release/artifact.json \
+  --sbom task_io_logs/release/sbom.cdx.json \
+  --signature task_io_logs/release/artifact.json.sig \
+  --public-key task_io_logs/release/release_public_key.pem
+$PY scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json \
+  --sbom task_io_logs/release/sbom.cdx.json
+```
+
+**密钥保管、分发、轮换与吊销**
+
+- 算法与格式：RSA ≥2048（或组织批准的等效非对称算法）；私钥 PEM 仅存在于 CI `secrets.RELEASE_SIGNING_KEY`（base64 编码 PEM）或本机 0600 文件；CI 仅在签名步骤写入 `$RUNNER_TEMP`、`chmod 600`、用后 `rm -f`，禁止打印或在日志/制品中出现。
+- 保管与访问：生产签名私钥由发布负责人 + 安全负责人**双人保管**（secrets 权限仅限受控维护者，或后续接入 KMS/HSM）；任何导出/使用审批留审计记录；仓库、镜像、文档与工单禁止保存真实私钥。
+- 分发：公开验证键（`release_public_key.pem`）随签名制品上传/分发，使用方仅需公钥即可离线验签；私钥不离开受控边界。
+- 轮换：每 **90 天**轮换一次；新旧公钥设置重叠期，旧公钥保留用于校验历史制品；新密钥生效后新制品必须用新密钥重签。轮换记录（日期、操作人、双人复核、新旧公钥指纹）留档。
+- 吊销：怀疑或确认泄露时立即撤销 CI secret 并从发布渠道移除公钥、作废相关签名；用新密钥对同一干净提交重新生成并签名制品；吊销与重签过程写审计链并通知下游验证方。
+- 失配处理：验签/制品校验失败必须阻断发布，禁止绕过或以“环境差异”为由跳过；离线/本地验证通过不等于真实 CI 已运行，真实 CI 成功与上传签名制品需回写台账。
 
 ---
 
@@ -146,7 +199,7 @@ cd $ENGINE
 | 启动后验收 | 5 | | | |
 | 监控与告警 | 5 | | | |
 | 队列与磁盘 | 6 | | | |
-| 安全 | 5 | | | |
+| 安全 | 9 | | | |
 | 回滚 | 4 | | | |
 
 > 任一项 FAIL 不得上线；`⚠️` 类项（依赖外部系统）当日现场执行并留证据。

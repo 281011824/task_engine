@@ -84,6 +84,10 @@ class Extension:
     def status(self) -> dict[str, Any]:
         return {"name": self.name}
 
+    def metrics(self) -> str:
+        """可选的 Prometheus exposition 片段；由健康服务 /metrics 汇总。"""
+        return ""
+
 
 def load_extensions(specs: list[str]) -> list[Extension]:
     """按 ``module[:Class]`` 加载扩展；缺省读取模块级 ``EXPORT``。"""

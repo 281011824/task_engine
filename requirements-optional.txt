@@ -1,4 +1,6 @@
 # 可选依赖：内核零第三方依赖，不装也能跑；装了才启用对应能力。
-# 生产镜像建议按本文件冻结版本（pip freeze 回填精确版本）。
+# 生产/CI 安装使用 hash-pinned 的 requirements.lock：
+#   python -m pip install --require-hashes -r requirements.lock
+# 本文件保留人类可读的版本区间意图（由 scripts/dependency_lock.py --check 校验一致）。
 pynng>=0.9,<1.0   # NNG 控制面与远程链路（缺省时自动降级为不启用）
-redis>=5.0,<7.0   # 多实例协调 / Redis Stream 任务入口（按需）
+redis>=5.0,<9.0   # 多实例协调 / Redis Stream 任务入口（按需；锁定 8.1.0 已通过全量回归）

@@ -13,11 +13,17 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 from task_engine.core.base import ThreadService
 from task_engine.core.external import ExternalTaskRegistry
+from task_engine.core.security.secrets import (
+    SecretError,
+    parse_token_ring,
+    token_matches,
+)
+from task_engine.network.http.bounded_server import BoundedThreadingHTTPServer
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +56,25 @@ class HealthServer:
         external_registry: ExternalTaskRegistry | None = None,
         metrics_provider: Callable[[], str] | None = None,
         extra_checks: Callable[[], dict[str, bool]] | None = None,
+        max_concurrent_requests: int = 64,
+        read_timeout_seconds: float = 5.0,
     ) -> None:
+        if (
+            isinstance(max_concurrent_requests, bool)
+            or not isinstance(max_concurrent_requests, int)
+            or max_concurrent_requests < 1
+        ):
+            raise ValueError(
+                f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+            )
+        if (
+            isinstance(read_timeout_seconds, bool)
+            or not isinstance(read_timeout_seconds, (int, float))
+            or read_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                f"read_timeout_seconds must be > 0, got {read_timeout_seconds!r}"
+            )
         self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
         self._external = (
             external_registry  # 🆕 外部任务租约（None = 未启用，/status 不输出该区块）
@@ -61,16 +85,23 @@ class HealthServer:
         self._nng_ctrl = nng_ctrl
         self._redis_client = redis_client
         self._extra_checks = extra_checks
-        self._auth_token = auth_token  # 🔒 只读鉴权 token（空串 = 开发态）
+        self._max_concurrent_requests = max_concurrent_requests
+        self._read_timeout_seconds = float(read_timeout_seconds)
+        # 🔒 只读鉴权 token（支持换行分隔的多 token ring；空串 = 开发态）
+        try:
+            self._auth_tokens = parse_token_ring(auth_token)
+        except SecretError as exc:
+            raise ValueError(str(exc)) from exc
+        self._auth_token = auth_token
         # 🆕 额外指标提供者（队列 / Worker / 外部任务），返回已格式化的 exposition 片段
         self._metrics_provider = metrics_provider
         self._bind_is_loopback = _is_loopback_host(host)
         self._actual_port = 0
         self._thread: threading.Thread | None = None
-        self._httpd: ThreadingHTTPServer | None = None
+        self._httpd: BoundedThreadingHTTPServer | None = None
 
         # 🔒 非回环 + 空 token：/health /ready 保持公开，但敏感端点 /status /metrics 关闭
-        if not auth_token and not self._bind_is_loopback:
+        if not self._auth_tokens and not self._bind_is_loopback:
             logger.warning(
                 "HealthServer 监听 %r 非回环且未设置 auth_token：/status 与 /metrics 将返回 401",
                 host,
@@ -80,7 +111,8 @@ class HealthServer:
         server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
-            timeout = 5.0  # 慢客户端读取超时，避免健康端点线程长期占用
+            # 慢客户端读取超时，避免健康端点线程长期占用
+            timeout = server_ref._read_timeout_seconds
 
             def log_message(self, fmt, *args):  # noqa: A002
                 logger.debug("health: " + fmt % args)
@@ -107,13 +139,13 @@ class HealthServer:
                 self.wfile.write(raw)
 
             def _auth_ok(self) -> bool:
-                """🔒 敏感端点鉴权：有 token 时校验；无 token 时仅允许回环访问。"""
-                token = server_ref._auth_token
-                if token:
+                """🔒 敏感端点鉴权：有 token 时恒时校验 ring；无 token 时仅允许回环。"""
+                ring = server_ref._auth_tokens
+                if ring:
                     auth = self.headers.get("Authorization", "")
-                    if auth.startswith("Bearer ") and auth[7:] == token:
-                        return True
-                    return self.headers.get("X-Auth-Token", "") == token
+                    bearer = auth[7:] if auth.startswith("Bearer ") else ""
+                    x_auth = self.headers.get("X-Auth-Token", "")
+                    return token_matches(bearer, ring) or token_matches(x_auth, ring)
                 return server_ref._bind_is_loopback
 
             def do_GET(self) -> None:  # noqa: N802
@@ -157,7 +189,11 @@ class HealthServer:
                     self._send_json(404, {"error": "not found"})
 
         try:
-            self._httpd = ThreadingHTTPServer((host, port), _Handler)
+            self._httpd = BoundedThreadingHTTPServer(
+                (host, port),
+                _Handler,
+                max_concurrent_requests=self._max_concurrent_requests,
+            )
         except OSError as exc:
             logger.warning("HealthServer bind %s:%s failed: %s", host, port, exc)
             self._httpd = None
@@ -301,6 +337,26 @@ class HealthServer:
     @property
     def address(self) -> str:
         return f"{self._host}:{self._actual_port}"
+
+    def budget_stats(self) -> dict[str, int]:
+        """健康端点并发预算与过载统计（观测/压测用）。"""
+        snapshot = {
+            "accepted_requests": 0,
+            "rejected_requests": 0,
+            "active_requests": 0,
+            "max_active_requests": 0,
+        }
+        httpd = self._httpd
+        if isinstance(httpd, BoundedThreadingHTTPServer):
+            snapshot = httpd.budget_snapshot()
+        return {
+            "max_concurrent_requests": self._max_concurrent_requests,
+            "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
+            "accepted_requests": snapshot["accepted_requests"],
+            "rejected_requests": snapshot["rejected_requests"],
+            "active_requests": snapshot["active_requests"],
+            "max_active_requests": snapshot["max_active_requests"],
+        }
 
     def status(self) -> dict[str, dict]:
         # AF-01 fix: 快照避免 APIServer append/remove 并发 RuntimeError

@@ -112,12 +112,13 @@ def test_ci_has_one_fail_closed_aggregate_gate() -> None:
 
     assert "continue-on-error" not in workflow
     assert "python scripts/quality_gate.py" in workflow
-    assert "needs: [quality, gate_perf]" in workflow
+    assert "needs: [quality, gate_perf, supply_chain]" in workflow
     assert "if: always()" in workflow
     assert "needs.quality.result" in workflow
     assert "needs.gate_perf.result" in workflow
+    assert "needs.supply_chain.result" in workflow
     assert "--strict --strict-jitter --with-redis --forbid-skip --repeat 3" in workflow
     assert (
-        '[[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" ]]'
-        in workflow
+        '[[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" '
+        '&& "$SUPPLY_RESULT" == "success" ]]' in workflow
     )

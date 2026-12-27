@@ -4,7 +4,9 @@
 目的（台账 Q-P1-03 / R-P1-01）：
 - 只允许在干净工作树生成，工作树有未提交改动时拒绝，禁止把本地脏状态称为制品；
 - 记录 commit/tree、全部受控文件的 sha256、运行配置（engine.json + tasks/*.json）
-  的 sha256 与脱敏视图、依赖清单哈希，并计算确定性 ``artifact_digest``；
+  的 sha256 与脱敏视图、依赖清单哈希，并计算确定性 ``artifact_digest`` 与唯一
+  ``artifact_id = task-engine-<commit12>-<digest12>``；
+- 可选 ``--sbom`` 绑定 SBOM 摘要到制品清单，保证同一制品/SBOM 组合可追溯；
 - 输出只含哈希与脱敏后的配置，不落盘 token/连接串密码等敏感值；
 - ``--verify`` 可在部署前校验目标检出与配置是否仍与该冻结制品一致。
 
@@ -13,7 +15,9 @@
 用法：
     python scripts/freeze_artifact.py
     python scripts/freeze_artifact.py --output task_io_logs/release/artifact.json
-    python scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json
+    python scripts/freeze_artifact.py --sbom task_io_logs/release/sbom.cdx.json
+    python scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json \
+        --sbom task_io_logs/release/sbom.cdx.json
 """
 
 from __future__ import annotations
@@ -147,13 +151,30 @@ def _dependency_files(source_entries: list[dict[str, Any]]) -> list[dict[str, An
     for entry in source_entries:
         name = Path(str(entry["path"])).name
         if name in DEPENDENCY_NAMES or (
-            name.startswith("requirements") and name.endswith(".txt")
+            name.startswith("requirements") and name.endswith((".txt", ".lock"))
         ):
             dependencies.append(entry)
     return dependencies
 
 
-def _collect_payload(repo_root: Path, config_dir: Path) -> dict[str, Any]:
+def artifact_id_for(commit: str, digest: str) -> str:
+    """确定性唯一制品标识：commit 与制品摘要各取前 12 位。"""
+    return f"task-engine-{commit[:12]}-{digest[:12]}"
+
+
+def _sbom_sha256(sbom_path: Path | None) -> str | None:
+    if sbom_path is None:
+        return None
+    if not sbom_path.is_file():
+        raise FreezeError(f"SBOM 文件不存在: {sbom_path}")
+    return _sha256_file(sbom_path)
+
+
+def _collect_payload(
+    repo_root: Path,
+    config_dir: Path,
+    sbom_path: Path | None = None,
+) -> dict[str, Any]:
     commit = _run_git(repo_root, ["rev-parse", "HEAD"]).strip()
     tree = _run_git(repo_root, ["rev-parse", "HEAD^{tree}"]).strip()
     if not commit or not tree:
@@ -175,18 +196,25 @@ def _collect_payload(repo_root: Path, config_dir: Path) -> dict[str, Any]:
             "redacted": redacted,
         },
         "dependency_files": _dependency_files(source_entries),
+        "sbom_sha256": _sbom_sha256(sbom_path),
     }
 
 
-def build_manifest(repo_root: Path, config_dir: Path) -> dict[str, Any]:
-    """在干净工作树上生成确定性制品清单（同输入必得同 digest）。"""
+def build_manifest(
+    repo_root: Path,
+    config_dir: Path,
+    sbom_path: Path | None = None,
+) -> dict[str, Any]:
+    """在干净工作树上生成确定性制品清单（同输入必得同 digest/id）。"""
     dirty = dirty_entries(repo_root)
     if dirty:
         sample = "; ".join(dirty[:5])
         suffix = f"（共 {len(dirty)} 项）" if len(dirty) > 5 else ""
         raise FreezeError(f"工作树不干净，拒绝冻结: {sample}{suffix}")
-    payload = _collect_payload(repo_root, config_dir)
-    payload["artifact_digest"] = _canonical_digest(payload)
+    payload = _collect_payload(repo_root, config_dir, sbom_path)
+    digest = _canonical_digest(payload)
+    payload["artifact_digest"] = digest
+    payload["artifact_id"] = artifact_id_for(str(payload["git_commit"]), digest)
     return payload
 
 
@@ -207,7 +235,10 @@ def _diff_entries(
 
 
 def verify_manifest(
-    manifest_path: Path, repo_root: Path, config_dir: Path
+    manifest_path: Path,
+    repo_root: Path,
+    config_dir: Path,
+    sbom_path: Path | None = None,
 ) -> list[str]:
     """校验既有清单与当前检出/配置；返回问题列表，空列表表示通过。"""
     if not manifest_path.is_file():
@@ -226,22 +257,41 @@ def verify_manifest(
         )
     recorded_digest = recorded.get("artifact_digest")
     payload = {
-        key: value for key, value in recorded.items() if key != "artifact_digest"
+        key: value
+        for key, value in recorded.items()
+        if key not in ("artifact_digest", "artifact_id")
     }
     if not isinstance(recorded_digest, str) or not recorded_digest:
         problems.append("缺少 artifact_digest")
     elif _canonical_digest(payload) != recorded_digest:
         problems.append("artifact_digest 与清单内容不一致（清单被篡改或损坏）")
+    recorded_artifact_id = recorded.get("artifact_id")
+    expected_artifact_id = artifact_id_for(
+        str(recorded.get("git_commit") or ""),
+        str(recorded_digest or ""),
+    )
+    if not isinstance(recorded_artifact_id, str) or not recorded_artifact_id:
+        problems.append("缺少 artifact_id")
+    elif recorded_artifact_id != expected_artifact_id:
+        problems.append(
+            f"artifact_id 不一致: {recorded_artifact_id} != {expected_artifact_id}"
+        )
 
     dirty = dirty_entries(repo_root)
     if dirty:
         problems.append(f"工作树不干净（{len(dirty)} 项未提交改动）")
 
     try:
-        current = _collect_payload(repo_root, config_dir)
+        current = _collect_payload(repo_root, config_dir, sbom_path)
     except FreezeError as exc:
         problems.append(f"无法读取当前制品状态: {exc}")
         return problems
+
+    if current.get("sbom_sha256") != recorded.get("sbom_sha256"):
+        problems.append(
+            f"SBOM 摘要不一致: 当前 {current.get('sbom_sha256')} "
+            f"!= 清单 {recorded.get('sbom_sha256')}"
+        )
 
     if current["git_commit"] != recorded.get("git_commit"):
         problems.append(
@@ -287,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=str(ENGINE_ROOT))
     parser.add_argument("--config-dir", default="config")
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--sbom", default=None, help="绑定 SBOM 文件的 sha256（可选但 CI 必须）"
+    )
     parser.add_argument("--verify", default=None, help="校验既有制品清单")
     args = parser.parse_args(argv)
 
@@ -295,12 +348,20 @@ def main(argv: list[str] | None = None) -> int:
     if not config_dir.is_absolute():
         config_dir = repo_root / config_dir
     config_dir = config_dir.resolve()
+    sbom_path: Path | None = None
+    if args.sbom:
+        sbom_path = Path(args.sbom)
+        if not sbom_path.is_absolute():
+            sbom_path = Path.cwd() / sbom_path
+        sbom_path = sbom_path.resolve()
 
     if args.verify:
         verify_path = Path(args.verify)
         if not verify_path.is_absolute():
             verify_path = Path.cwd() / verify_path
-        problems = verify_manifest(verify_path, repo_root, config_dir)
+        problems = verify_manifest(
+            verify_path, repo_root, config_dir, sbom_path=sbom_path
+        )
         if problems:
             print("制品校验失败：", file=sys.stderr)
             for problem in problems:
@@ -309,12 +370,13 @@ def main(argv: list[str] | None = None) -> int:
         recorded = json.loads(verify_path.read_text(encoding="utf-8"))
         print(
             f"制品校验通过：commit={recorded.get('git_commit')} "
-            f"digest={recorded.get('artifact_digest')}"
+            f"digest={recorded.get('artifact_digest')} "
+            f"artifact_id={recorded.get('artifact_id')}"
         )
         return 0
 
     try:
-        manifest = build_manifest(repo_root, config_dir)
+        manifest = build_manifest(repo_root, config_dir, sbom_path=sbom_path)
     except FreezeError as exc:
         print(f"冻结失败：{exc}", file=sys.stderr)
         return 1
@@ -330,7 +392,9 @@ def main(argv: list[str] | None = None) -> int:
     tmp_path.replace(output_path)
     print(f"制品清单已冻结: {output_path}")
     print(f"  commit: {manifest['git_commit']}")
+    print(f"  artifact_id: {manifest['artifact_id']}")
     print(f"  digest: {manifest['artifact_digest']}")
+    print(f"  sbom_sha256: {manifest.get('sbom_sha256')}")
     print(
         f"  源码文件: {len(manifest['source_files'])}，"
         f"运行配置: {len(manifest['config']['files'])}，"

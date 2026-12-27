@@ -349,7 +349,9 @@ print(validate_registry('config/registry.json') or 'OK')"
 | `POST /api/v1/engine/stop` / `.../restart` | 停止 / 重启引擎（`allow_engine_control=false` 时返回 403） |
 | `GET /api/v1/audit` | 审计事件 + 哈希链完整性（需 `approver` 及以上；`--rbac-config` 未配置时返回 501） |
 
-控制面预算与安全（BATCH-28）：HTTP 并发上限默认 64，超限立即返回 `503` + `Retry-After: 1`；单连接读请求行/请求体超时默认 5s；按客户端 IP 统计认证失败，默认 5 次/60s 触发 60s 锁定并返回 `429` + `Retry-After`（成功认证清零）。`/ready` 会额外探测已配置 Redis 连接、扩展状态（`healthy`/`ready`）与 `job_runner` 存活，任一失败返回 503；面板 `/api/v1/panel/` 高频轮询读不再写审计，其余敏感读仍保留审计。
+控制面预算与安全（BATCH-28 / BATCH-32）：HTTP 并发上限默认 64，超限立即返回 `503` + `Retry-After: 1`；单连接读请求行/请求体超时默认 5s；按客户端 IP 统计认证失败，默认 5 次/60s 触发 60s 锁定并返回 `429` + `Retry-After`（成功认证清零）。BATCH-32 起控制面与健康端点共享 `network/http/bounded_server.py`：健康端点同样有界并发（默认 64、可配读超时、503 + `Retry-After`），listener backlog 放大为 `max(128, 2*budget)`（修复默认 backlog=5 在突发并发下导致的秒级 p99），`/metrics` 暴露 `task_http_requests_{accepted,rejected}_total`、`task_http_requests_{inflight,max_inflight}`、`task_http_auth_throttled_total`、`task_health_requests_rejected_total` 与 `task_health_requests_inflight`；峰值/慢连接/限速/恢复演练见 `scripts/drill/http_peak_slo.py`（阈值草案待业务/技术签字）。`/ready` 会额外探测已配置 Redis 连接、扩展状态（`healthy`/`ready`）与 `job_runner` 存活，任一失败返回 503；面板 `/api/v1/panel/` 高频轮询读不再写审计，其余敏感读仍保留审计。
+
+Secret 与生产鉴权（BATCH-30 / Q-P1-04）：`config/engine.json` 的 `server.auth_token`、`coordination.redis_url` 以及 RBAC 配置 `tokens` 键支持 `env:NAME` / `file:PATH` 引用（相对路径以配置/RBAC 文件目录为基准；未支持的 `vault:`/`kms:` 等 scheme 会直接失败）。文件 secret 要求权限不向其他用户开放且非组可写（推荐 `0600`/`0640`）、≤64KB、非空；快照/读取接口绝不回显解析后的 secret，配置写回保留引用。`auth_token` 与 secret 文件可用换行分隔最多 8 个 token 形成灰度 ring（旧/新 token 同时接受，恒时比较）；RBAC `tokens` 可为同一主体配置多个引用做滚动轮换。非回环监听必须同时配置 `--rbac-config` 且具备有效 `auth_token`，否则启动阶段直接拒绝（开发回环显式告警，`--require-rbac` 可强制回环也检查）；详见部署清单 §6 与台账 §6.26。
 
 ### 🔒 RBAC、双人审批与防篡改审计（BATCH-4）
 
@@ -360,11 +362,11 @@ python run.py --api-port 8770 \
   --approvals-db task_io_logs/approvals.db
 ```
 
-`rbac.json` 把 token 映射为主体与角色（`viewer < operator < approver < admin`）：
+`rbac.json` 把 token 映射为主体与角色（`viewer < operator < approver < admin`）；token 键可用 `env:NAME` / `file:PATH` 引用，同一主体可配置多个 token 做灰度轮换：
 
 ```json
-{"tokens": {"tok-alice": {"subject": "alice", "roles": ["operator"]},
-            "tok-bob":   {"subject": "bob",   "roles": ["approver"]}}}
+{"tokens": {"env:TASK_ENGINE_RBAC_ALICE": {"subject": "alice", "roles": ["operator"]},
+            "file:secrets/bob.token":      {"subject": "bob",   "roles": ["approver"]}}}
 ```
 
 语义：
@@ -372,7 +374,7 @@ python run.py --api-port 8770 \
 - 动作白名单，未登记端点一律 **403**（默认拒绝）；写操作按最小角色校验；
 - 高风险动作（`engine:stop`/`engine:restart`、`service:terminate`、`task:delete`、`external:delete`）必须带 `X-Approval-Id`，且审批由**另一主体**批准、一次性核销、与动作+目标绑定、15 分钟过期；
 - 每次放行/拒绝都写入 SQLite 审计台账（`synchronous=FULL`），`detail` 落库前脱敏；`GET /api/v1/audit` 返回事件与哈希链校验结果；
-- 未传 `--rbac-config` 时启动日志会显式告警“仅单 token 鉴权，无角色/审批/审计”，不静默降级。
+- 非回环监听或显式 `--require-rbac` 缺少 `--rbac-config` 时**启动阶段直接拒绝**；仅回环开发模式未配置时显式告警“仅单 token 鉴权，无角色/审批/审计”，不静默降级。
 
 生成审批（运维脚本直接调用台账 API，避免自审）：
 
@@ -1397,8 +1399,8 @@ construct_service(d, db=db, snapshots=snapshots, outputs=outputs, calendar=calen
 
 - **远程执行白名单**：只有声明 `remote_invocable = True` 的 `ThreadService` 子类，才能被 `dispatch()`（Transport 层）或 APIServer 按类路径实例化执行；其余返回 `ClassNotAllowed`。`kwargs` 必须是字符串键的 dict。注意三条执行路径的白名单校验位置不同：NNG Consumer / Redis Consumer 走 `transport.dispatch()`（严格按 remote_invocable 判定），APIServer 的 `POST /run` 走 `_load_task_class()` 内部白名单（同规则），APIServer 的 `POST /services` 走 HotTaskRegistry 或 reflection 白名单（同规则）。
 - **读接口鉴权**：`/api/v1/*` 的 GET 与写接口一致校验 token；仅 `/api`、`/api/v1`、`/api/v1/` 三个发现入口公开。
-- **空 token 限制**：`auth_token` 为空时 APIServer 只允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`），绑定 `0.0.0.0` 等非回环地址会拒绝启动。
-- **HealthServer 鉴权**：`/health`、`/ready` 保持公开；`/status`、`/metrics` 在设置 `auth_token` 时需 `Authorization: Bearer` 或 `X-Auth-Token`。空 token 时仅回环可读，非回环返回 401（不泄露 `last_result`）。
+- **空 token 限制**：`auth_token` 为空时只允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`），绑定 `0.0.0.0` 等非回环地址会在启动配置阶段拒绝运行；非回环还同时要求 `--rbac-config`。`auth_token` 与 secret 文件支持换行分隔的多 token 灰度 ring（最多 8 个，恒时比较）。
+- **HealthServer 鉴权**：`/health`、`/ready` 保持公开；`/status`、`/metrics` 在设置 `auth_token` 时需 `Authorization: Bearer` 或 `X-Auth-Token`（同样支持多 token ring 与恒时比较）。空 token 时仅回环可读，非回环返回 401（不泄露 `last_result`）。
 - **桥接层**（adapters/bridge.py）：sample 与正式版 `stock_services` 的依赖适配层。sample 版本无外部依赖（零 MySQL / Redis / Tushare），正式版在 `construct_service()` 时一次性注入 `db / snapshots / outputs / calendar / settings` 等依赖；未显式声明的参数不会被塞进构造器。
 
 ---
@@ -1666,7 +1668,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 | `POST /api/v1/trading/rules` | 注册规则（多空、止损、止盈、移动止损，至少一项触发条件） |
 | `GET /api/v1/trading/rules` | 规则列表与触发状态 |
 | `DELETE /api/v1/trading/rules/{id}` | 删除规则 |
-| `GET /api/v1/trading/state` | 运行状态（feed 状态、决策数、队列深度、是否 dry-run） |
+| `GET /api/v1/trading/state` | 运行状态（feed 状态、决策数、队列深度、是否 dry-run、`order_stream` 容量/消费组/告警快照） |
 | `POST /api/v1/trading/halt` / `resume` | 刹车 / 恢复 |
 | `POST /api/v1/trading/rearm` | 运维显式复位已触发的规则（body `{"rule_id": "..."}`，未知规则 404，非 triggered 幂等）；复位会自增 `rearm_count`，因此已成功发出的单也能真正重发 |
 | `GET /api/v1/stream/ticks?symbols=A,B` | tick SSE（按 symbol 合并） |
@@ -1682,6 +1684,9 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 - `rearm` 对「已成功发出」的单同样有效：复位时 `rearm_count` 自增，`intent_id` 与 `client_order_id` 随之换新，不会被执行器的去重窗口当成重放静默吞掉（旧实现只复位状态，结果规则转回 `triggered` 却一单未发）。
 - `resume` 会重新武装失败刹车（`/state` 里 `brake_armed` 可见）；否则一次发送失败后运维恢复，通道再坏也不会二次刹车。
 - 停机时未发送的指令逐条发出 `status=canceled` 事件，便于对账；队列打满时停机也不会阻塞（sentinel 用 `put_nowait`，消费线程本身带 0.2s 超时）。
+- **订单流安全保留/归档（BATCH-31 / M-P1-04）**：实盘订单流默认不带 `MAXLEN`，严禁盲裁；`business/trading/order_stream.py` 以所有消费组「最早 PENDING，若 PENDING=0 取 last-delivered-id」的最小值为安全边界，只处理严格更早且已确认的条目。先归档到独立 Stream（默认 `<stream>:archive`，可用 `--trading-order-stream-archive-maxlen` 指定上限）全部成功后再按精确 ID 批量 `XDEL`；无消费组/XPENDING 异常/无效锚点/归档失败一律 fail-closed（不删除原消息）。最后一个已投递条目保守保留作为锚点，等待消费组继续推进。
+- 运行时后台按 `--trading-order-stream-sample-interval` 采样订单流长度、最老消息年龄、总 PENDING、内存水位、归档长度与阈值告警，写入 `/api/v1/trading/state.order_stream` 并经扩展 `metrics()` 暴露到 `/metrics` 的 `task_trading_order_stream_*`（`up/length/oldest_age_seconds/pending/memory_bytes/archive_length/alert`）；`maxmemory-policy != noeviction` 报 critical，探测失败报 `stream_probe_failed` 且 `up=0`（不假绿）。生产 Redis 必须 `noeviction`，交易网关负责建立并推进消费组；引擎不自动创建消费组、不代替 ACK。运维裁剪用 `scripts/order_stream_maintenance.py --stream trading:orders`（默认只读，`--prune` / `--dry-run` 才归档删除），演练用 `scripts/drill/order_stream_retention.py`，详见部署清单 §6.9–6.11 与台账 §6.27。
+- **HTTP 峰值/慢连接/限速/恢复 SLO（BATCH-32 / PERF-P1-01）**：`network/http/bounded_server.py` 统一承载控制面与健康端点的并发预算、503 `Retry-After`、线程峰值统计与 listener backlog 放大（`max(128, 2*budget)`）；`api_server.py`/`health.py` 的 `budget_stats()` 与 `/metrics` 的 `task_http_*`/`task_health_*` 可观测过载和 429 限速。演练 `scripts/drill/http_peak_slo.py` 用真实 HTTP/socket 与独立子进程负载覆盖 20/100 并发、慢连接占满预算后超时释放、认证失败 401→429 锁定与恢复、恢复追峰，输出脱敏证据 JSON 且失败非零退出；默认证据 14/14 通过（20/100 并发 p99 5.425/37.503ms、慢连接 5.004s 关闭 72/72、恢复追峰 100% 成功）。SLO 阈值为草案，须业务/技术签字并回写台账后方可作为承诺，失败不得调松阈值；详见部署清单 §6.12–6.13 与台账 §6.28。
 - 规则与触发状态原子落盘；文件损坏时启动即刹车，不带病交易。
 - 重连 Redis 后先读最新快照再续订，避免价格空窗；快照只回填最新价并计入 `ticks_snapshot`，不参与规则评估（陈旧快照不会下单）。
 
@@ -1723,8 +1728,15 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 | `--trading-rebaseline-min-seconds` | 3 | 换档要求的最短持续时间（秒，`<=0` 只按条数判定） |
 | `--trading-rebaseline-max-move-pct` | 50 | 换档允许相对现基线的最大变动（%，`<=0` 不限制） |
 | `--trading-max-order-rate` | 50 | 每秒最大下单指令数 |
+| `--trading-order-stream-archive` | `<stream>:archive` | 订单归档 Stream 名 |
+| `--trading-order-stream-archive-maxlen` | 0 | 归档 Stream 上限（`<=0` 不设上限；生产须设上限或外部备份保留） |
+| `--trading-order-stream-warn-entries` / `--trading-order-stream-critical-entries` | 100000 / 500000 | 订单流长度告警/严重阈值 |
+| `--trading-order-stream-warn-pending` / `--trading-order-stream-critical-pending` | 1000 / 10000 | 总 PENDING 告警/严重阈值 |
+| `--trading-order-stream-warn-age-seconds` / `--trading-order-stream-critical-age-seconds` | 3600 / 21600 | 最老消息年龄告警/严重阈值（秒） |
+| `--trading-order-stream-warn-memory-mb` / `--trading-order-stream-critical-memory-mb` | 256 / 1024 | 订单流内存水位告警/严重阈值（MB） |
+| `--trading-order-stream-sample-interval` | 10 | 后台采样间隔（秒） |
 
-边界：规则自带入场价/数量，引擎不维护真实持仓；券商回报、持仓对账、订单流消费组由交易网关负责。评估是单进程单线程，保证顺序但不做多核扩展。
+边界：规则自带入场价/数量，引擎不维护真实持仓；券商回报、持仓对账、订单流消费组由交易网关负责（引擎不自动创建消费组/代替 ACK，只按现有消费组确认边界安全归档裁剪）。评估是单进程单线程，保证顺序但不做多核扩展。
 
 ### 接入一个新业务（不改核心）
 
@@ -1733,7 +1745,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（70）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警与 `/state` 导出、脏日志键回收与上限、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）；`test_api_services.py`（3）固化 `POST /api/v1/services` 的状态码与错误字段；`test_worker_pool.py`（3）覆盖 Worker 子进程托管路径。当前全量基线以 `docs/README.md` 为准（BATCH-29 后真实 Redis 全量 **715 passed / 0 skipped**；以下历史数字为当时快照）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（70）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警与 `/state` 导出、脏日志键回收与上限、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）；`test_api_services.py`（3）固化 `POST /api/v1/services` 的状态码与错误字段；`test_worker_pool.py`（3）覆盖 Worker 子进程托管路径。当前全量基线以 `docs/README.md` 为准（2026-12-28 BATCH-33 实施后复验：真实 Redis 全量 **743 passed / 0 skipped**、**191 文件**格式通过、core/生产包 mypy **0 errors / 0 files**；新增 `test_release_supply_chain.py` 7 例覆盖依赖锁/SBOM/签名正反例/唯一 `artifact_id`/CI 静态断言/端到端发布链路，`test_http_peak_slo.py` 9 例 + drill 冒烟 1 例覆盖 HTTP 预算/慢连接/429/RBAC 审计链/峰值吞吐；以下历史数字为当时快照）。后续整改排期见 `docs/production-execution-plan-2026-12-27.md`（§3.0 标准化任务台账、§3.8 边界闭环/人工转交台账、§3.9 BATCH-33 实施记录、§4.4 测试计划、§4.5 BATCH-33 `R-P1-01` 范围与验证节点）。
 
 ---
 
@@ -2432,7 +2444,7 @@ workflow 只监听 `pull_request` 与 `workflow_dispatch`：**推送 `main` 本�
 
 - 非 GitHub 平台：保持同一 `quality_gate.py` 与 full strict 命令，并确保聚合结果在上游失败/取消时为失败。
 - `ruff check .` 与 `ruff format --check .` 覆盖全仓；`scripts/type_gate.py` 要求 core 0 类型错误，`scripts/type_gate.py --production` 要求生产包（排除 tests/scaffold/templates）0 类型错误，`python -m mypy` 另检查 `tests/audit`。
-- 格式漂移与生产包类型债已清零并纳入强制门禁（无 baseline 豁免）；BATCH-27/28/29 已提交为干净提交并生成/验真制品清单（`task_io_logs/release/artifact.json`，不入库），`Q-P1-03` 转 `CLOSED-PENDING-REVIEW` 待人工复核；性能阈值失败也不得通过调阈值消除。
+- 格式漂移与生产包类型债已清零并纳入强制门禁（无 baseline 豁免）；BATCH-27/28/29 已提交为 `b8b7178` 并生成/验真制品清单（`task_io_logs/release/artifact.json`，不入库）；BATCH-30 完成 `Q-P1-04`/`SEC-P1-01`（Secret 引用/双 token 轮换/生产强制 RBAC）、BATCH-31 完成 `M-P1-04`（订单流消费组安全边界/归档裁剪/容量告警/指标/演练）、BATCH-32 完成 `PERF-P1-01`（HTTP 有界健康端点/listen backlog 修复/过载与限速指标/20-100 并发/慢连接/429/恢复追峰演练 14/14 通过）、2026-12-28 完成台账更新与 **BATCH-33 `R-P1-01` 本地实施**：`requirements.lock`（20 包精确版本+sha256）+ `scripts/dependency_lock.py`、确定性 CycloneDX 1.5 风格 SBOM（`scripts/generate_sbom.py`）、openssl detached 签名/验签（`scripts/sign_artifact.py`）、唯一 `artifact_id` 与 SBOM 绑定（`scripts/freeze_artifact.py`）、CI `supply_chain` job（锁安装/SBOM/冻结/签名/验签/上传 `release-artifact`，密钥仅 `secrets.RELEASE_SIGNING_KEY`）、部署清单密钥保管/90 天轮换/吊销与 G-02/S-07/S-08 条款、`tests/test_release_supply_chain.py` 7 例；全量 **743 passed / 0 skipped**、191 文件格式、core/生产 mypy 0/0；用户授权本地提交（不 push）并冻结签名制品（忽略目录 `task_io_logs/release/`）。2026-12-28 用户授权按推荐值代录 `docs/go-approval.json`、§6.0.1 23 项复核与 D-P0-01/G-02/R-06/S-07/S-08 签核（AI 未独立判定），`go_readiness.py --json` 为 `ready=true`（仅材料齐备）；真实 CI run、生产签名密钥注入、掉电注入与 NNG 边界现场核查未伪造，仍须责任人补齐；`R-P1-01` 保持 `CLOSED-PENDING-REVIEW`，其余待复核项已按授权代录。后续排期见 `docs/production-execution-plan-2026-12-27.md`（§3.9 BATCH-33 记录），性能阈值失败也不得通过调阈值消除。
 
 ### 边界行为只记录、不改判
 

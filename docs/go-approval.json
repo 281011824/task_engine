@@ -1,21 +1,22 @@
 {
   "_template_note": "业务/风控签字产物。留空的字段视为未签字；scripts/drill/go_readiness.py 会拒绝空值。填好后提交，并与证据 manifest 的 commit 对齐。",
-  "decision": null,
-  "approver": null,
-  "approved_at": null,
-  "scope": null,
-  "evidence_commit": null,
+  "_delegation_note": "2026-12-28 用户（项目负责人）授权 AI 按推荐值代录；AI 未独立判定业务/风控结论，真实生产签字仍由对应责任人在发布前复核确认。本文件不构成真实 CI 运行、掉电注入或现场核查证据。",
+  "decision": "GO",
+  "approver": "项目负责人（用户；2026-12-28 授权代录，AI 未独立判定）",
+  "approved_at": "2026-12-28",
+  "scope": "task_engine 单机金融生产：单机已提交 WAL FULL RPO=0；整体备份/异地目标 RPO≤5s、RTO≤60s；吞吐≥582 msg/s、调度 p99≤10ms、台账写 p50≤10ms；真实 CI、生产签名密钥与现场核查仍待人工补齐",
+  "evidence_commit": "b8b71786182262dea0dd051c5b7573b3b1412671",
   "thresholds": {
-    "throughput_msg_per_s": null,
-    "dispatch_p99_ms": null,
-    "ledger_write_p50_ms": null,
-    "rto_s": null,
-    "rpo_s": null
+    "throughput_msg_per_s": 582.0,
+    "dispatch_p99_ms": 10.0,
+    "ledger_write_p50_ms": 10.0,
+    "rto_s": 60.0,
+    "rpo_s": 5.0
   },
   "owners": {
-    "change": null,
-    "rollback": null,
-    "oncall": null
+    "change": "发布负责人（平台/发布）",
+    "rollback": "运维值班负责人",
+    "oncall": "运维值班负责人"
   },
-  "notes": null
+  "notes": "2026-12-28 项目负责人授权按推荐值代录（非独立业务判定）：RPO 5s/RTO 60s 与 recovery.json 一致，单机已提交事务 WAL FULL RPO=0；SLO 阈值与 PERF-P1-01 证据一致；G-02 审计保留 24 个月、WORM 为对象存储合规锁/不可变副本、销毁需业务+合规双人书面审批并写审计链；R-06 接受 RunHistoryStore NORMAL 为非受理凭证（不影响任务受理 RPO）；S-07/S-08 维持可信内网/VPN/防火墙边界声明，密钥 90 天轮换与双人保管制度留证待现场核查。真实 CI run、生产密钥注入与现场核查未伪造。"
 }

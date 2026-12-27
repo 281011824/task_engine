@@ -1,8 +1,14 @@
 name: audit-gate
 
-# quality 与 gate_perf 都是强制检查；gate 是唯一需要设为 required 的聚合状态。
+# quality、gate_perf、supply_chain 都是强制检查；gate 是唯一需要设为 required 的聚合状态。
 # 性能数值只在 self-hosted [perf] runner 上参与抖动判定。
 # 仓库根目录 = task_engine 包目录；PYTHONPATH=.. 指向其父目录。
+# 依赖一律从 hash-pinned 的 requirements.lock 安装（--require-hashes），禁止回退区间安装。
+# 发布签名私钥仅通过 secrets.RELEASE_SIGNING_KEY 注入，不落库、不打印、用后删除。
+# Actions 版本当前使用官方主版本标签；生产发布前由平台管理员按组织策略固定到 commit SHA。
+
+permissions:
+  contents: read
 
 on:
   pull_request:
@@ -26,10 +32,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Install test and quality deps
-        run: >-
-          python -m pip install --upgrade pip
-          'redis>=5,<7' 'pynng>=0.9,<1' pytest mypy ruff
+      - name: Install locked test and quality deps
+        run: python -m pip install --require-hashes -r requirements.lock
+      - name: Verify dependency lock matches environment
+        run: python scripts/dependency_lock.py --check --check-installed
       - name: Run unified quality gate
         env:
           PYTHONPATH: ..
@@ -65,10 +71,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Install test and quality deps
-        run: >-
-          python -m pip install --upgrade pip
-          'redis>=5,<7' 'pynng>=0.9,<1' pytest mypy ruff
+      - name: Install locked test and quality deps
+        run: python -m pip install --require-hashes -r requirements.lock
       - name: Run full gate (strict thresholds + jitter, 3 rounds)
         env:
           PYTHONPATH: ..
@@ -91,16 +95,103 @@ jobs:
             /tmp/task_engine_audit_gate.json
             /tmp/task_engine_audit_gate.log
 
+  supply_chain:
+    name: Release supply chain (lock/SBOM/freeze/sign/verify)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install locked deps (hash verified)
+        run: python -m pip install --require-hashes -r requirements.lock
+      - name: Verify dependency lock matches environment
+        run: python scripts/dependency_lock.py --check --check-installed
+      - name: Generate and re-check deterministic SBOM
+        env:
+          PYTHONPATH: ..
+        run: |
+          python scripts/generate_sbom.py \
+            --commit "$GITHUB_SHA" \
+            --output task_io_logs/release/sbom.cdx.json
+          python scripts/generate_sbom.py --check \
+            --commit "$GITHUB_SHA" \
+            --output task_io_logs/release/sbom.cdx.json
+      - name: Freeze artifact manifest bound to SBOM
+        env:
+          PYTHONPATH: ..
+        run: |
+          python scripts/freeze_artifact.py \
+            --sbom task_io_logs/release/sbom.cdx.json \
+            --output task_io_logs/release/artifact.json
+      - name: Prepare release signing key from secrets
+        env:
+          RELEASE_SIGNING_KEY_B64: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_KEY_B64" ]; then
+            echo "缺少 secrets.RELEASE_SIGNING_KEY（base64 编码的 PEM 私钥）" >&2
+            exit 1
+          fi
+          python - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          raw = os.environ["RELEASE_SIGNING_KEY_B64"].strip()
+          try:
+              data = base64.b64decode(raw, validate=True)
+          except Exception:
+              data = raw.encode("utf-8")
+          if b"PRIVATE KEY" not in data:
+              raise SystemExit("RELEASE_SIGNING_KEY 不是 PEM 私钥")
+          key_path = Path(os.environ["RUNNER_TEMP"]) / "release_signing_key.pem"
+          key_path.write_bytes(data)
+          os.chmod(key_path, 0o600)
+          PY
+          openssl pkey -in "$RUNNER_TEMP/release_signing_key.pem" \
+            -pubout -out task_io_logs/release/release_public_key.pem
+      - name: Sign artifact and verify signature and manifest
+        env:
+          PYTHONPATH: ..
+        run: |
+          python scripts/sign_artifact.py sign \
+            --artifact task_io_logs/release/artifact.json \
+            --sbom task_io_logs/release/sbom.cdx.json \
+            --key "$RUNNER_TEMP/release_signing_key.pem" \
+            --output task_io_logs/release/artifact.json.sig
+          python scripts/sign_artifact.py verify \
+            --artifact task_io_logs/release/artifact.json \
+            --sbom task_io_logs/release/sbom.cdx.json \
+            --signature task_io_logs/release/artifact.json.sig \
+            --public-key task_io_logs/release/release_public_key.pem
+          python scripts/freeze_artifact.py --verify \
+            task_io_logs/release/artifact.json \
+            --sbom task_io_logs/release/sbom.cdx.json
+      - name: Remove temporary private key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release_signing_key.pem"
+      - name: Upload signed release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifact
+          retention-days: 30
+          path: |
+            task_io_logs/release/artifact.json
+            task_io_logs/release/artifact.json.sig
+            task_io_logs/release/sbom.cdx.json
+            task_io_logs/release/release_public_key.pem
+
   gate:
     name: Required quality gate
-    needs: [quality, gate_perf]
+    needs: [quality, gate_perf, supply_chain]
     if: always()
     runs-on: ubuntu-latest
     env:
       QUALITY_RESULT: ${{ needs.quality.result }}
       PERF_RESULT: ${{ needs.gate_perf.result }}
+      SUPPLY_RESULT: ${{ needs.supply_chain.result }}
     steps:
       - name: Fail unless every required check succeeded
         run: |
-          echo "quality=$QUALITY_RESULT gate_perf=$PERF_RESULT"
-          [[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" ]]
+          echo "quality=$QUALITY_RESULT gate_perf=$PERF_RESULT supply_chain=$SUPPLY_RESULT"
+          [[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" && "$SUPPLY_RESULT" == "success" ]]

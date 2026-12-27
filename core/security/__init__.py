@@ -34,10 +34,28 @@ from task_engine.core.security.redaction import (
     redact_text,
 )
 from task_engine.core.security.retention import AuditArchive, month_start
+from task_engine.core.security.secrets import (
+    EnvSecretProvider,
+    FileSecretProvider,
+    SecretError,
+    SecretProvider,
+    SecretResolver,
+    parse_token_ring,
+    resolve_secret_fields,
+    token_matches,
+)
 
 __all__ = [
     "AuditArchive",
     "month_start",
+    "EnvSecretProvider",
+    "FileSecretProvider",
+    "SecretError",
+    "SecretProvider",
+    "SecretResolver",
+    "parse_token_ring",
+    "resolve_secret_fields",
+    "token_matches",
     "ACTION_POLICY",
     "APPROVAL_STATES",
     "HIGH_RISK_ACTIONS",

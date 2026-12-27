@@ -48,7 +48,6 @@
 
 from __future__ import annotations
 
-import hmac
 import importlib
 import itertools
 import json
@@ -60,7 +59,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -85,12 +84,18 @@ from task_engine.core.history import RunHistoryStore
 from task_engine.core.job_queue import JobRunner, QueueFull
 from task_engine.core.params import build_params
 from task_engine.core.process_service import ProcessService
+from task_engine.core.security.secrets import (
+    SecretError,
+    parse_token_ring,
+    token_matches,
+)
 from task_engine.core.task_levels import (
     DEFAULT_LEVEL,
     level_for_priority,
     normalize_level,
     priority_for_level,
 )
+from task_engine.network.http.bounded_server import BoundedThreadingHTTPServer
 from task_engine.network.messaging.dataplane import parse_report
 
 from ...core.base import ThreadService
@@ -168,6 +173,7 @@ class _AuthFailureLimiter:
         self._lockout = lockout_seconds
         self._failures: dict[str, list[float]] = {}
         self._blocked: dict[str, float] = {}
+        self._throttled = 0
         self._lock = threading.Lock()
 
     def _expire_locked(self, now: float) -> None:
@@ -215,63 +221,14 @@ class _AuthFailureLimiter:
         with self._lock:
             self._failures.pop(client_ip, None)
 
-
-class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
-    """带并发预算的 ThreadingHTTPServer：预算耗尽时立即 503，不无限建线程。"""
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        request_handler: type[BaseHTTPRequestHandler],
-        *,
-        max_concurrent_requests: int,
-    ) -> None:
-        super().__init__(server_address, request_handler)
-        self._slots = threading.BoundedSemaphore(max_concurrent_requests)
-        self._rejected = 0
-        self._reject_lock = threading.Lock()
+    def record_throttled(self) -> None:
+        with self._lock:
+            self._throttled += 1
 
     @property
-    def rejected_requests(self) -> int:
-        with self._reject_lock:
-            return self._rejected
-
-    def _reject(self, request: Any) -> None:
-        with self._reject_lock:
-            self._rejected += 1
-        body = b'{"error":"server busy","reason":"concurrency budget exhausted","retry_after":1}'
-        head = (
-            b"HTTP/1.1 503 Service Unavailable\r\n"
-            b"Content-Type: application/json; charset=utf-8\r\n"
-            b"Retry-After: 1\r\n"
-            b"Connection: close\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-        )
-        try:
-            request.sendall(head + body)
-        except OSError:
-            pass
-        finally:
-            self.shutdown_request(request)
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._slots.acquire(blocking=False):
-            self._reject(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
+    def throttled_requests(self) -> int:
+        with self._lock:
+            return self._throttled
 
 
 class APIServer:
@@ -397,10 +354,15 @@ class APIServer:
         self._port = port
         self._actual_port = 0
         self._thread: threading.Thread | None = None
-        self._httpd: _BoundedThreadingHTTPServer | None = None
+        self._httpd: BoundedThreadingHTTPServer | None = None
         self._preload_modules = preload_modules or ["task_engine.tasks"]
         self._task_manager = task_manager  # 可选 — 运行时任务状态管理
-        self._auth_token = auth_token  # 🔒 鉴权 token：空串 = 禁用（开发态兼容）
+        # 🔒 鉴权 token：支持换行分隔的多 token ring（轮换灰度）；空 = 开发态兼容
+        try:
+            self._auth_tokens = parse_token_ring(auth_token)
+        except SecretError as exc:
+            raise ValueError(str(exc)) from exc
+        self._auth_token = auth_token
         # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计；None = 未启用（显式告警）
         self._security = security
         if security is None:
@@ -432,7 +394,7 @@ class APIServer:
         self._inflight_lock = threading.Lock()
 
         # 🔒 H-1 修复：空 token 只允许绑定回环地址，避免控制面裸奔
-        if not auth_token and not _is_loopback_host(host):
+        if not self._auth_tokens and not _is_loopback_host(host):
             logger.critical(
                 "APIServer 拒绝启动：auth_token 为空且监听地址 %r 非回环地址。"
                 "请设置 auth_token，或改用 127.0.0.1/localhost。",
@@ -458,16 +420,16 @@ class APIServer:
                   - Header: X-API-Token: <token>
                   - Header: Authorization: Bearer <token>
                 """
-                token = server_ref._auth_token
-                if not token:
+                ring = server_ref._auth_tokens
+                if not ring:
                     return True
                 header_val = self.headers.get("X-API-Token") or ""
                 if not header_val:
                     auth = self.headers.get("Authorization", "")
                     if auth.startswith("Bearer "):
                         header_val = auth[7:]
-                # 恒时比较，避免通过响应时间逐字节猜 token（本地/内网风险 LOW，但零成本）
-                return hmac.compare_digest(header_val, token)
+                # 恒时比较 ring 中每个 token，支持旧/新 token 灰度轮换
+                return token_matches(header_val, ring)
 
             def _request_token(self) -> str:
                 """取请求携带的 token（X-API-Token 优先，其次 Bearer）。"""
@@ -491,6 +453,7 @@ class APIServer:
                 client_ip = self._client_ip()
                 retry_after = server_ref._auth_limiter.retry_after(client_ip)
                 if retry_after > 0:
+                    server_ref._auth_limiter.record_throttled()
                     self._send_json(
                         429,
                         {
@@ -1216,7 +1179,7 @@ class APIServer:
 
         # 创建 HTTP Server（带并发预算与读超时）
         try:
-            self._httpd = _BoundedThreadingHTTPServer(
+            self._httpd = BoundedThreadingHTTPServer(
                 (host, port),
                 _Handler,
                 max_concurrent_requests=self._max_concurrent_requests,
@@ -1237,15 +1200,24 @@ class APIServer:
         return f"{self._host}:{self._actual_port}"
 
     def budget_stats(self) -> dict[str, int]:
-        """控制面预算与过载拒绝统计（运维观测/压测证据用）。"""
-        rejected = 0
+        """控制面预算、并发线程与过载/限速统计（运维观测/压测证据用）。"""
+        snapshot = {
+            "accepted_requests": 0,
+            "rejected_requests": 0,
+            "active_requests": 0,
+            "max_active_requests": 0,
+        }
         httpd = self._httpd
-        if isinstance(httpd, _BoundedThreadingHTTPServer):
-            rejected = httpd.rejected_requests
+        if isinstance(httpd, BoundedThreadingHTTPServer):
+            snapshot = httpd.budget_snapshot()
         return {
             "max_concurrent_requests": self._max_concurrent_requests,
             "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
-            "rejected_requests": rejected,
+            "accepted_requests": snapshot["accepted_requests"],
+            "rejected_requests": snapshot["rejected_requests"],
+            "active_requests": snapshot["active_requests"],
+            "max_active_requests": snapshot["max_active_requests"],
+            "auth_throttled_requests": self._auth_limiter.throttled_requests,
         }
 
     @property

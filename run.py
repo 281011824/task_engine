@@ -298,6 +298,7 @@ class _EngineState:
         self.api_port: int = 0
         self.auth_token: str = ""
         self.rbac_config: str | None = None
+        self.require_rbac: bool = False
         self.audit_log: str = "task_io_logs/audit.db"
         self.approvals_db: str = "task_io_logs/approvals.db"
         self.isolation_all: bool = False
@@ -365,6 +366,11 @@ class _EngineState:
         self.sd_watchdog_stop: threading.Event | None = None
 
 
+def _is_loopback_bind(host: str) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("localhost", "::1", "127.0.0.1") or h.startswith("127.")
+
+
 def _prepare_config_and_modes(state: _EngineState) -> int:
     """ⓞ 统一配置加载校验 + 协调/Worker 模式互斥调整。"""
     state.coordination_mode = bool(state.coordination)
@@ -374,7 +380,8 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
     state.config_store = config_store
     try:
         config_store.ensure_dirs()
-        config_store.load_engine()
+        # 加载会解析 env:/file: 等 secret 引用；缺失/权限过宽/不支持的 scheme 直接失败
+        loaded_engine = config_store.load_engine()
         state.panel_cfg = config_store.panel_settings()
         state.external_cfg = config_store.external_settings()
     except ConfigError as exc:
@@ -385,6 +392,33 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
         config_store.root,
         len(config_store.task_names()),
     )
+
+    # 🔒 Q-P1-04：生产安全基线 fail-closed（非回环 / --require-rbac 必须有 RBAC；
+    # 非回环必须有 token）。token 可为 secret 引用解析后的值或其多 token ring。
+    needs_rbac = state.require_rbac or not _is_loopback_bind(state.http_host)
+    if needs_rbac and not state.rbac_config:
+        log.error(
+            "安全配置拒绝启动：监听 %r 或 --require-rbac 要求配置 --rbac-config"
+            "（主体映射与角色策略）；回环开发模式可显式不配置。",
+            state.http_host,
+        )
+        return 2
+    if state.rbac_config:
+        try:
+            _load_rbac_principals(Path(state.rbac_config))
+        except RuntimeError as exc:
+            log.error("安全配置拒绝启动：%s", exc)
+            return 2
+    configured_token = str(loaded_engine.get("server", {}).get("auth_token", ""))
+    effective_token = (state.auth_token or configured_token).strip()
+    if not _is_loopback_bind(state.http_host) and not effective_token:
+        log.error(
+            "安全配置拒绝启动：非回环监听 %r 必须设置 auth_token"
+            "（支持 env:/file: secret 引用）。",
+            state.http_host,
+        )
+        return 2
+
     state.started_at = time.time()
     if state.coordination_mode:
         # 协调模式：期望状态是唯一真源，--only/--isolation/--auto-start-new 不作用于本地启动
@@ -1011,30 +1045,82 @@ def _engine_metrics(state: _EngineState) -> str:
         lines.append("# HELP task_external_lost Lost external task leases")
         lines.append("# TYPE task_external_lost gauge")
         lines.append(f"task_external_lost {snap['lost']}")
+    if state.api is not None:
+        http_stats = state.api.budget_stats()
+        lines.append(
+            "# HELP task_http_requests_accepted_total Accepted control API requests"
+        )
+        lines.append("# TYPE task_http_requests_accepted_total counter")
+        lines.append(
+            f"task_http_requests_accepted_total {http_stats['accepted_requests']}"
+        )
+        lines.append(
+            "# HELP task_http_requests_rejected_total Control API requests rejected by concurrency budget (503)"
+        )
+        lines.append("# TYPE task_http_requests_rejected_total counter")
+        lines.append(
+            f"task_http_requests_rejected_total {http_stats['rejected_requests']}"
+        )
+        lines.append(
+            "# HELP task_http_requests_inflight Control API requests currently being served"
+        )
+        lines.append("# TYPE task_http_requests_inflight gauge")
+        lines.append(f"task_http_requests_inflight {http_stats['active_requests']}")
+        lines.append(
+            "# HELP task_http_requests_max_inflight Peak concurrent control API requests"
+        )
+        lines.append("# TYPE task_http_requests_max_inflight gauge")
+        lines.append(
+            f"task_http_requests_max_inflight {http_stats['max_active_requests']}"
+        )
+        lines.append(
+            "# HELP task_http_auth_throttled_total Authentication failures rejected with 429"
+        )
+        lines.append("# TYPE task_http_auth_throttled_total counter")
+        lines.append(
+            f"task_http_auth_throttled_total {http_stats['auth_throttled_requests']}"
+        )
+    if state.health is not None:
+        health_stats = state.health.budget_stats()
+        lines.append(
+            "# HELP task_health_requests_rejected_total Health endpoint requests rejected by concurrency budget (503)"
+        )
+        lines.append("# TYPE task_health_requests_rejected_total counter")
+        lines.append(
+            f"task_health_requests_rejected_total {health_stats['rejected_requests']}"
+        )
+        lines.append(
+            "# HELP task_health_requests_inflight Health endpoint requests currently being served"
+        )
+        lines.append("# TYPE task_health_requests_inflight gauge")
+        lines.append(f"task_health_requests_inflight {health_stats['active_requests']}")
+    for extension in list(state.active_extensions):
+        metrics_fn = getattr(extension, "metrics", None)
+        if not callable(metrics_fn):
+            continue
+        try:
+            extra = metrics_fn()
+        except Exception as exc:
+            log.warning(
+                "metrics: extension %s failed: %s",
+                getattr(extension, "name", type(extension).__name__),
+                exc,
+            )
+            continue
+        if isinstance(extra, str) and extra.strip():
+            lines.append(extra.strip())
     return "\n".join(lines)
 
 
-def _build_security_gate(state: _EngineState) -> Any:
-    """按 --rbac-config 构建安全网关；未配置时显式告警（不静默降级）。
+def _load_rbac_principals(path: Path) -> dict[Any, Any]:
+    """读取 RBAC 配置并解析 token 引用（env:/file:），返回 token→Principal。
 
-    rbac-config JSON 形如::
-
-        {"tokens": {"<token>": {"subject": "alice", "roles": ["operator"]}}}
+    token 键可写 secret 引用以避免明文落盘；同一主体多个 token 可用于轮换灰度。
+    解析后重复 token 或空 token 一律拒绝，错误信息不回显 token/secret 值。
     """
-    if not state.rbac_config:
-        log.warning(
-            "RBAC disabled: API 仅做单 token 鉴权，写操作没有角色校验、双人审批与审计。"
-            "生产请用 --rbac-config 指定主体映射。"
-        )
-        return None
-    from task_engine.core.security import (
-        ApprovalStore,
-        AuditLog,
-        Principal,
-        SecurityGate,
-    )
+    from task_engine.core.security import Principal, SecretError, SecretResolver
 
-    path = Path(state.rbac_config).expanduser()
+    path = path.expanduser()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1044,18 +1130,65 @@ def _build_security_gate(state: _EngineState) -> Any:
         raise RuntimeError(
             f"rbac config {path} must contain non-empty 'tokens' mapping"
         )
-    principals: dict[str, Principal] = {}
-    for token, spec in tokens.items():
+    resolver = SecretResolver()
+    principals: dict[Any, Any] = {}
+    for token_ref, spec in tokens.items():
         if not isinstance(spec, dict):
             raise RuntimeError(
                 f"rbac token entry must be an object, got {type(spec).__name__}"
             )
         try:
-            principals[str(token)] = Principal(
+            token = resolver.resolve(str(token_ref), base_dir=path.parent)
+        except SecretError as exc:
+            raise RuntimeError(
+                f"rbac token reference resolution failed for {token_ref!r}: {exc}"
+            ) from exc
+        if not token.strip():
+            raise RuntimeError(
+                f"rbac token reference {token_ref!r} resolved to an empty token"
+            )
+        if token in principals:
+            raise RuntimeError(
+                f"rbac config resolves duplicate token from entry {token_ref!r}"
+            )
+        try:
+            principals[token] = Principal(
                 str(spec.get("subject") or ""), frozenset(spec.get("roles") or ())
             )
         except ValueError as exc:
-            raise RuntimeError(f"invalid principal for token {token!r}: {exc}") from exc
+            raise RuntimeError(
+                f"invalid principal for token {token_ref!r}: {exc}"
+            ) from exc
+    return principals
+
+
+def _build_security_gate(state: _EngineState) -> Any:
+    """按 --rbac-config 构建安全网关；未配置时显式告警（不静默降级）。
+
+    rbac-config JSON 形如::
+
+        {"tokens": {"<token>": {"subject": "alice", "roles": ["operator"]}}}
+
+    token 键可写 ``env:NAME`` / ``file:PATH`` 引用；同一主体配置多个 token
+    或文件 secret 多行 token 可用于灰度轮换。非回环/``--require-rbac`` 的
+    fail-closed 校验在 ``_prepare_config_and_modes`` 启动早期已完成。
+    """
+    if not state.rbac_config:
+        if state.require_rbac:
+            raise RuntimeError("--require-rbac requires --rbac-config")
+        log.warning(
+            "RBAC disabled: API 仅做单 token 鉴权，写操作没有角色校验、双人审批与审计。"
+            "生产请用 --rbac-config 指定主体映射。"
+        )
+        return None
+    from task_engine.core.security import (
+        ApprovalStore,
+        AuditLog,
+        SecurityGate,
+    )
+
+    path = Path(state.rbac_config).expanduser()
+    principals = _load_rbac_principals(path)
 
     gate = SecurityGate(
         audit=AuditLog(state.audit_log),
@@ -1399,6 +1532,7 @@ def run_engine(
     auth_token: str = "",
     # 🔒 BATCH-4：RBAC / 双人审批 / 防篡改审计
     rbac_config: str | None = None,
+    require_rbac: bool = False,
     audit_log: str = "task_io_logs/audit.db",
     approvals_db: str = "task_io_logs/approvals.db",
     isolation_all: bool = False,
@@ -1463,6 +1597,7 @@ def run_engine(
         api_port=api_port,
         auth_token=auth_token,
         rbac_config=rbac_config,
+        require_rbac=require_rbac,
         audit_log=audit_log,
         approvals_db=approvals_db,
         isolation_all=isolation_all,
@@ -1727,6 +1862,11 @@ def main(argv: list[str] | None = None) -> int:
         help="加载业务扩展模块，如 --extension mypkg.business（可重复）",
     )
     parser.add_argument(
+        "--require-rbac",
+        action="store_true",
+        help="强制要求配置 --rbac-config；缺失则启动失败（非回环监听默认已强制）",
+    )
+    parser.add_argument(
         "--api-port", type=int, default=0, help="控制 API 端口（0=关闭）"
     )
     parser.add_argument(
@@ -1899,6 +2039,7 @@ def main(argv: list[str] | None = None) -> int:
         api_port=args.api_port,
         auth_token=args.auth_token,
         rbac_config=args.rbac_config,
+        require_rbac=args.require_rbac,
         audit_log=args.audit_log,
         approvals_db=args.approvals_db,
         isolation_all=args.isolation,

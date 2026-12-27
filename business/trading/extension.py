@@ -10,6 +10,7 @@ from typing import Any
 from task_engine.core.extensions import Extension, ExtensionContext
 
 from .api import ORDER_TOPIC, TICK_TOPIC, register_routes
+from .order_stream import OrderStreamPolicy
 from .runtime import TradingRuntime
 
 log = logging.getLogger(__name__)
@@ -17,6 +18,12 @@ log = logging.getLogger(__name__)
 
 def _optional_positive(value: float | None) -> float | None:
     """CLI 用 `<=0` 表示「关闭」；转成运行时约定的 None，避免两套语义。"""
+    if value is None or value <= 0:
+        return None
+    return value
+
+
+def _optional_positive_int(value: int | None) -> int | None:
     if value is None or value <= 0:
         return None
     return value
@@ -48,6 +55,71 @@ class TradingExtension(Extension):
             "--trading-order-stream",
             default="trading:orders",
             help="订单指令 Redis Stream（默认 trading:orders）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-archive",
+            default=None,
+            help="订单归档 Stream（默认 <order-stream>:archive）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-archive-maxlen",
+            type=int,
+            default=0,
+            help="归档 Stream 最大长度；<=0 表示不设上限（归档保留由外部备份负责）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-warn-entries",
+            type=int,
+            default=100_000,
+            help="订单流长度告警阈值（默认 100000）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-critical-entries",
+            type=int,
+            default=500_000,
+            help="订单流长度严重告警阈值（默认 500000）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-warn-pending",
+            type=int,
+            default=1_000,
+            help="订单流总 PENDING 告警阈值（默认 1000）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-critical-pending",
+            type=int,
+            default=10_000,
+            help="订单流总 PENDING 严重告警阈值（默认 10000）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-warn-age-seconds",
+            type=float,
+            default=3600.0,
+            help="最老消息年龄告警阈值（秒，默认 3600）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-critical-age-seconds",
+            type=float,
+            default=21600.0,
+            help="最老消息年龄严重告警阈值（秒，默认 21600）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-warn-memory-mb",
+            type=float,
+            default=256.0,
+            help="订单流内存水位告警阈值（MB，默认 256）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-critical-memory-mb",
+            type=float,
+            default=1024.0,
+            help="订单流内存水位严重告警阈值（MB，默认 1024）",
+        )
+        parser.add_argument(
+            "--trading-order-stream-sample-interval",
+            type=float,
+            default=10.0,
+            help="订单流容量采样间隔（秒，默认 10）",
         )
         parser.add_argument(
             "--trading-state",
@@ -134,12 +206,47 @@ class TradingExtension(Extension):
                 key=tick.symbol,
             )
 
+        order_stream_policy = OrderStreamPolicy(
+            stream=args.trading_order_stream,
+            archive_stream=getattr(args, "trading_order_stream_archive", None),
+            archive_maxlen=_optional_positive_int(
+                getattr(args, "trading_order_stream_archive_maxlen", 0)
+            ),
+            warn_entries=getattr(args, "trading_order_stream_warn_entries", 100_000),
+            critical_entries=getattr(
+                args, "trading_order_stream_critical_entries", 500_000
+            ),
+            warn_pending=getattr(args, "trading_order_stream_warn_pending", 1_000),
+            critical_pending=getattr(
+                args, "trading_order_stream_critical_pending", 10_000
+            ),
+            warn_age_seconds=getattr(
+                args, "trading_order_stream_warn_age_seconds", 3600.0
+            ),
+            critical_age_seconds=getattr(
+                args, "trading_order_stream_critical_age_seconds", 21600.0
+            ),
+            warn_memory_bytes=int(
+                getattr(args, "trading_order_stream_warn_memory_mb", 256.0)
+                * 1024
+                * 1024
+            ),
+            critical_memory_bytes=int(
+                getattr(args, "trading_order_stream_critical_memory_mb", 1024.0)
+                * 1024
+                * 1024
+            ),
+            sample_interval_seconds=getattr(
+                args, "trading_order_stream_sample_interval", 10.0
+            ),
+        )
         self._runtime = TradingRuntime(
             rules_path=state_path,
             redis_url=redis_url,
             tick_channel=args.trading_channel,
             snapshot_prefix=args.trading_snapshot_prefix,
             order_stream=args.trading_order_stream,
+            order_stream_policy=order_stream_policy,
             dry_run=not args.trading_live,
             max_per_second=args.trading_max_order_rate,
             publish=publish_order_event,
@@ -173,6 +280,11 @@ class TradingExtension(Extension):
         if self._runtime is None:
             return {"name": self.name, "running": False}
         return {"name": self.name, "running": True, "trading": self._runtime.state()}
+
+    def metrics(self) -> str:
+        if self._runtime is None:
+            return ""
+        return self._runtime.order_stream_metrics()
 
 
 EXPORT = TradingExtension

@@ -33,7 +33,7 @@
 
 未知分组或未知键会**直接报错并拒绝启动**（避免拼写错误被静默忽略）。
 
-**敏感信息**：`GET /api/v1/config`、`/api/v1/panel/state`、`GET /api/v1/config/tasks/{name}` 与 `ConfigStore.snapshot()` 返回的都是**脱敏视图**——`auth_token` 与连接串密码段显示为 `***`，协议/用户名/主机保留；面板写回时 `***` 会被还原成当前真实值（`SEC-P1-01`）。文件本身仍以 `0640` 明文保存，Secret 后端与轮换尚未落地。
+**敏感信息**：`GET /api/v1/config`、`/api/v1/panel/state`、`GET /api/v1/config/tasks/{name}` 与 `ConfigStore.snapshot()` 返回的都是**脱敏视图**——`auth_token` 与连接串密码段显示为 `***`，协议/用户名/主机保留；面板写回时 `***` 会被还原成当前真实值。BATCH-30 起 `server.auth_token`、`coordination.redis_url` 与 RBAC `tokens` 键可写 `env:NAME` 或 `file:PATH` 引用（相对路径以配置文件目录为基准），配置写回保留引用而不落盘解析后的 secret；`file:` secret 必须非其他用户可读写执行、非组可写（推荐 `0600`/`0640`）、≤64KB 且非空。`auth_token`/secret 文件支持换行分隔最多 8 个 token 的灰度 ring（滚动重启生效；热重载见 Q-P3-01）。文件本身仍建议 `0640`，生产不推荐明文保存 token。
 
 ## tasks/<task>.json
 

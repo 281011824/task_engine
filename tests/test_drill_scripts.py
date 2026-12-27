@@ -197,6 +197,53 @@ def test_archive_storage_baseline_smoke(tmp_path: Path) -> None:
     assert baseline["live_chain_intact"] is True
 
 
+def test_http_peak_slo_drill_smoke(tmp_path: Path) -> None:
+    """PERF-P1-01：真实 HTTP 峰值/慢连接/429/恢复演练必须可复现且失败显式。"""
+    output = tmp_path / "http_peak_slo.json"
+    proc = _run(
+        "http_peak_slo.py",
+        output,
+        "--max-concurrent",
+        "8",
+        "--read-timeout",
+        "0.3",
+        "--concurrency-levels",
+        "4,8",
+        "--requests",
+        "24",
+        "--slow-extra",
+        "4",
+        "--auth-failure-limit",
+        "3",
+        "--auth-lockout",
+        "0.2",
+    )
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    data = _load(output)
+    assert data["all_passed"] is True
+    assert data["evidence_level"] == "real-http-sockets-client-subprocess"
+    assert data["thresholds"]["status"] == "draft-pending-business-tech-signoff"
+    scenarios = data["scenarios"]
+    assert scenarios["concurrency_4"]["success_rate"] == 1.0
+    assert scenarios["concurrency_8"]["success_rate"] == 1.0
+    slow = scenarios["slow_connections"]
+    assert slow["configured_budget"] == 8
+    assert slow["saturation_probe"]["status"] == 503
+    assert slow["saturation_probe"]["retry_after"]
+    assert slow["sockets_closed_by_server"] == slow["slow_connections_opened"]
+    assert slow["active_after"] == 0
+    assert slow["recovery_probe"]["status"] == 200
+    auth = scenarios["auth_failure_429"]
+    assert auth["statuses"][:3] == [401, 401, 401]
+    assert auth["statuses"][3:] == [429, 429]
+    assert auth["valid_token_during_lockout_status"] == 429
+    assert auth["valid_token_after_lockout_status"] == 200
+    assert data["server_budget_final"]["active_requests"] == 0
+    text = output.read_text(encoding="utf-8")
+    assert "drill-http-peak-token" not in text
+    assert data["parameters"]["auth_token"] == "<redacted>"
+
+
 def test_evidence_manifest_roundtrip(tmp_path: Path) -> None:
     """清单必须可生成、可通过校验，且内容被改动后校验失败。"""
     evidence = tmp_path / "drill"

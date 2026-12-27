@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from task_engine.core.security.redaction import REDACTED, redact
+from task_engine.core.security.secrets import SecretError, resolve_secret_fields
 
 log = logging.getLogger(__name__)
 
@@ -426,7 +427,15 @@ class ConfigStore:
         self._tasks_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ 引擎参数
+    def load_engine_raw(self) -> dict[str, dict[str, Any]]:
+        """读取 engine.json 原文（保留 ``env:``/``file:`` 引用，不解析 secret）。"""
+        return self._load_engine(resolve_secrets=False)
+
     def load_engine(self) -> dict[str, dict[str, Any]]:
+        """读取 engine.json 并解析敏感字段引用；缺失的键用内置默认值补齐。"""
+        return self._load_engine(resolve_secrets=True)
+
+    def _load_engine(self, *, resolve_secrets: bool) -> dict[str, dict[str, Any]]:
         """读取 engine.json，缺失的键用内置默认值补齐；未知键直接报错。"""
         path = self._root / ENGINE_FILE
         raw: dict[str, Any] = {}
@@ -457,6 +466,11 @@ class ConfigStore:
                     result[section][key] = _require(
                         values[key], expected, f"{path}:{section}.{key}"
                     )
+        if resolve_secrets:
+            try:
+                result = resolve_secret_fields(result, base_dir=self._root)
+            except SecretError as exc:
+                raise ConfigError(f"{path}: {exc}") from exc
         return result
 
     def parser_defaults(self) -> dict[str, Any]:
@@ -484,7 +498,7 @@ class ConfigStore:
         return out
 
     def panel_settings(self) -> dict[str, Any]:
-        cfg = self.load_engine().get("panel", {})
+        cfg = self.load_engine_raw().get("panel", {})
         return {
             "enabled": cfg.get("enabled", True),
             "refresh_interval": cfg.get("refresh_interval", 1.0),
@@ -492,7 +506,7 @@ class ConfigStore:
         }
 
     def external_settings(self) -> dict[str, float]:
-        cfg = self.load_engine().get("external", {})
+        cfg = self.load_engine_raw().get("external", {})
         return {
             "heartbeat_interval": float(cfg.get("heartbeat_interval", 5.0)),
             "lost_factor": float(cfg.get("lost_factor", 3.0)),
@@ -689,7 +703,7 @@ class ConfigStore:
 
     def excluded_tasks(self) -> set[str]:
         """``runtime.excluded_tasks``：被 delete 从注册表移除的任务名。"""
-        return set(self.load_engine()["runtime"].get("excluded_tasks") or [])
+        return set(self.load_engine_raw()["runtime"].get("excluded_tasks") or [])
 
     def exclude_task(self, name: str) -> dict[str, Any]:
         """把任务从注册表删除：写入排除名单并删除 ``tasks/<name>.json``。
@@ -698,7 +712,8 @@ class ConfigStore:
         恢复方式是手动从 ``runtime.excluded_tasks`` 删掉该名字后重启。
         """
         with self._lock:
-            engine = self.load_engine()
+            # 必须写回原文：解析后的 token/连接串密码绝不能落盘覆盖 secret 引用
+            engine = self.load_engine_raw()
             excluded = [
                 str(item) for item in engine["runtime"].get("excluded_tasks") or []
             ]
@@ -723,7 +738,8 @@ class ConfigStore:
         payload = {
             "root": str(self._root),
             "engine_file": str(self._root / ENGINE_FILE),
-            "engine": self.load_engine(),
+            # 对外只读快照保留引用/脱敏，不解析也不回显真实 secret
+            "engine": self.load_engine_raw(),
             "tasks": [self.get_task(name).to_dict() for name in self.task_names()],
             "registry": self.read_registry(),
         }

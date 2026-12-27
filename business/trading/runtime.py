@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import threading
@@ -18,6 +19,12 @@ from .engine import evaluate
 from .executor import OrderExecutor
 from .feed import RedisTickFeed
 from .models import Rule, Tick, parse_rule
+from .order_stream import (
+    OrderStreamError,
+    OrderStreamPolicy,
+    OrderStreamRetention,
+    render_order_stream_metrics,
+)
 from .store import RuleStore
 
 log = logging.getLogger(__name__)
@@ -72,6 +79,7 @@ class TradingRuntime:
         tick_channel: str,
         snapshot_prefix: str,
         order_stream: str,
+        order_stream_policy: OrderStreamPolicy | None = None,
         dry_run: bool = True,
         enable_feed: bool = True,
         max_queue: int = 1000,
@@ -115,6 +123,17 @@ class TradingRuntime:
                 price_deviation_pct,
             )
         self._lock = threading.RLock()
+        self._order_stream_name = order_stream
+        self._order_stream_policy = order_stream_policy
+        self._order_stream_retention = (
+            OrderStreamRetention(order_stream_policy, redis_url=redis_url)
+            if order_stream_policy is not None and order_stream_policy.enabled
+            else None
+        )
+        self._order_stream_stop = threading.Event()
+        self._order_stream_thread: threading.Thread | None = None
+        self._order_stream_last_alert_level = ""
+        self._order_stream_snapshot = self._initial_order_stream_snapshot()
         self._publish = publish or (lambda account, payload: None)
         self._tick_observer = tick_observer
         self._store = RuleStore(rules_path)
@@ -205,6 +224,14 @@ class TradingRuntime:
         self._saver.start()
         if self._feed is not None:
             self._feed.start()
+        if self._order_stream_retention is not None:
+            self._order_stream_stop.clear()
+            self._order_stream_thread = threading.Thread(
+                target=self._order_stream_monitor_loop,
+                name="trading-order-stream-monitor",
+                daemon=True,
+            )
+            self._order_stream_thread.start()
         log.info(
             "trading runtime started: rules=%d feed=%s dry_run=%s halted=%s",
             len(self._rules),
@@ -214,6 +241,10 @@ class TradingRuntime:
         )
 
     def stop(self) -> None:
+        self._order_stream_stop.set()
+        if self._order_stream_thread is not None:
+            self._order_stream_thread.join(2.0)
+            self._order_stream_thread = None
         if self._feed is not None:
             self._feed.stop()
         self._executor.stop()
@@ -222,6 +253,8 @@ class TradingRuntime:
         if self._saver is not None:
             self._saver.join(2.0)
         self._save_now()
+        if self._order_stream_retention is not None:
+            self._order_stream_retention.close()
         self._journal.close()
         log.info("trading runtime stopped")
 
@@ -369,9 +402,147 @@ class TradingRuntime:
                 "delivery": self._journal.stats(),
                 "brake_armed": self._executor.brake_armed,
                 "order_queue": self._executor.queue_depth,
+                "order_stream": copy.deepcopy(self._order_stream_snapshot),
                 "feed_status": self._feed_status,
                 "state_save_errors": self.state_save_errors,
             }
+
+    # ------------------------------------------------------ 订单流监控/维护
+    def _initial_order_stream_snapshot(self) -> dict[str, Any]:
+        policy = self._order_stream_policy
+        if policy is None or not policy.enabled:
+            return {
+                "configured": False,
+                "available": False,
+                "stream": self._order_stream_name,
+                "level": "warning",
+                "alerts": [
+                    {
+                        "code": "order_stream_monitor_disabled",
+                        "level": "warning",
+                        "message": "订单流容量监控未启用；实盘部署必须启用",
+                    }
+                ],
+                "sampled_at": None,
+            }
+        return {
+            "configured": True,
+            "available": False,
+            "stream": policy.stream,
+            "archive_stream": policy.archive_name,
+            "level": "warning",
+            "alerts": [
+                {
+                    "code": "stream_not_sampled",
+                    "level": "warning",
+                    "message": "订单流监控尚未完成首次采样",
+                }
+            ],
+            "sampled_at": None,
+            "policy": {
+                "stream": policy.stream,
+                "archive_stream": policy.archive_name,
+                "warn_entries": policy.warn_entries,
+                "critical_entries": policy.critical_entries,
+                "warn_pending": policy.warn_pending,
+                "critical_pending": policy.critical_pending,
+                "warn_age_seconds": policy.warn_age_seconds,
+                "critical_age_seconds": policy.critical_age_seconds,
+                "warn_memory_bytes": policy.warn_memory_bytes,
+                "critical_memory_bytes": policy.critical_memory_bytes,
+                "warn_redis_ratio": policy.warn_redis_ratio,
+                "critical_redis_ratio": policy.critical_redis_ratio,
+                "sample_interval_seconds": policy.sample_interval_seconds,
+                "archive_maxlen": policy.archive_maxlen,
+                "max_entries_per_run": policy.max_entries_per_run,
+            },
+        }
+
+    def _order_stream_monitor_loop(self) -> None:
+        policy = self._order_stream_policy
+        if policy is None:
+            return
+        while not self._order_stream_stop.is_set():
+            try:
+                self.refresh_order_stream()
+            except Exception:
+                log.exception("order stream monitor loop error")
+            if self._order_stream_stop.wait(policy.sample_interval_seconds):
+                break
+
+    def refresh_order_stream(self) -> dict[str, Any]:
+        """立即采样订单流并更新缓存快照；探测失败转为 critical 告警快照。"""
+        retention = self._order_stream_retention
+        if retention is None:
+            raise RuntimeError("order stream monitoring is disabled")
+        try:
+            snapshot = retention.inspect()
+        except OrderStreamError as exc:
+            snapshot = {
+                "configured": True,
+                "available": False,
+                "stream": self._order_stream_name,
+                "archive_stream": (
+                    self._order_stream_policy.archive_name
+                    if self._order_stream_policy is not None
+                    else None
+                ),
+                "level": "critical",
+                "alerts": [
+                    {
+                        "code": "stream_probe_failed",
+                        "level": "critical",
+                        "message": f"{type(exc).__name__}: {exc}",
+                    }
+                ],
+                "error": f"{type(exc).__name__}: {exc}",
+                "sampled_at": time.time(),
+            }
+        with self._lock:
+            self._order_stream_snapshot = snapshot
+            level = str(snapshot.get("level") or "unknown")
+            previous = self._order_stream_last_alert_level
+            self._order_stream_last_alert_level = level
+            alerts = snapshot.get("alerts") or []
+        if level != "ok" and level != previous:
+            summary = "; ".join(
+                f"{item.get('code')}({item.get('level')})"
+                for item in alerts
+                if isinstance(item, dict)
+            )
+            log.error(
+                "order stream alert stream=%s level=%s alerts=%s",
+                snapshot.get("stream"),
+                level,
+                summary,
+            )
+        elif level == "ok" and previous not in ("", "ok"):
+            log.warning(
+                "order stream alert recovered stream=%s", snapshot.get("stream")
+            )
+        return snapshot
+
+    def order_stream_metrics(self) -> str:
+        with self._lock:
+            snapshot = copy.deepcopy(self._order_stream_snapshot)
+        return render_order_stream_metrics(snapshot)
+
+    def prune_order_stream(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """归档并裁剪已确认旧订单；未配置消费组/归档失败时 fail-closed。"""
+        retention = self._order_stream_retention
+        if retention is None:
+            raise RuntimeError("order stream retention is disabled")
+        result = retention.prune(dry_run=dry_run)
+        if not dry_run:
+            self.refresh_order_stream()
+            log.warning(
+                "order stream pruned stream=%s archived=%d pruned=%d boundary=%s",
+                result.get("stream"),
+                int(result.get("archived") or 0),
+                int(result.get("pruned") or 0),
+                result.get("boundary"),
+            )
+        return result
 
     def _rebaseline_state(self) -> dict[str, Any]:
         """换档路径是否真的可达：配置写错时面板要能直接看见，而不是只翻启动日志。

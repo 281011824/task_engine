@@ -107,15 +107,18 @@ def test_review_table_placeholder_blocks() -> None:
 
 
 def test_blank_approval_reports_missing_fields() -> None:
-    template = json.loads(
+    blank = {"decision": None, "thresholds": {}, "owners": {}}
+    missing = go.validate_approval(blank)
+    assert "decision" in missing
+    assert "thresholds.rto_s" in missing
+    assert "owners.change" in missing
+
+    actual = json.loads(
         (
             Path(__file__).resolve().parent.parent / "docs" / "go-approval.json"
         ).read_text(encoding="utf-8")
     )
-    missing = go.validate_approval(template)
-    assert "decision" in missing
-    assert "thresholds.rto_s" in missing
-    assert "owners.change" in missing
+    assert go.validate_approval(actual) == []
 
 
 def test_non_go_decision_is_rejected() -> None:
