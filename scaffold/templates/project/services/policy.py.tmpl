@@ -1,0 +1,62 @@
+"""服务模块示例：无状态业务策略，供任务与工作流复用。
+
+如何新增一个服务（推荐照抄本文件的形状）：
+
+1. 在本目录新建 ``<名字>.py``，只放**纯业务能力**（计算、校验、外部客户端封装）；
+2. 不要在这里订阅主题或发布消息——那是 ``input/`` 与 ``output/`` 的职责；
+3. 需要被多处共享时用模块级单例 + ``get_xxx()``，并给测试提供 ``reset_xxx()``；
+4. 需要外部依赖（数据库、HTTP 客户端）时在构造函数里注入，默认值留给生产。
+
+服务不会自动被引擎发现，任务/工作流显式 import 即可；这样边界清晰、
+单测不需要起引擎。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+# 演示用阈值：真实项目建议放 config.Settings，避免散落在服务里
+MIN_VALUE = {{tick_interval}}
+
+
+class Policy:
+    """示例策略：给 payload 补上 ``checked_at`` 与 ``value`` 的边界处理。"""
+
+    def __init__(self, *, minimum: float = MIN_VALUE) -> None:
+        if minimum < 0:
+            raise ValueError(f"minimum must be >= 0, got {minimum}")
+        self._minimum = minimum
+
+    def apply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """返回新字典（不修改入参），并标注本服务的处理结果。"""
+        if not isinstance(payload, dict):
+            raise TypeError(f"payload must be dict, got {type(payload).__name__}")
+        result = dict(payload)
+        value = result.get("value")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            result["value"] = max(float(value), self._minimum)
+        result.setdefault("checked_by", "policy")
+        result["checked_at"] = round(time.time(), 3)
+        return result
+
+
+_POLICY: Policy | None = None
+_LOCK = threading.RLock()
+
+
+def get_policy() -> Policy:
+    """进程内单例；替换实现时只改这里，任务代码不用动。"""
+    global _POLICY
+    with _LOCK:
+        if _POLICY is None:
+            _POLICY = Policy()
+        return _POLICY
+
+
+def reset_policy() -> None:
+    """测试用：丢弃单例。"""
+    global _POLICY
+    with _LOCK:
+        _POLICY = None

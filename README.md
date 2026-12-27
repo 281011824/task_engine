@@ -3,7 +3,7 @@
 `stock_services` 任务引擎的**独立副本**。核心层零业务依赖：单机 sample 模式不需要 MySQL / Redis / Tushare；多实例协调模式需要 Redis；业务扩展（如 `business/trading`）按需引入自己的依赖（`redis`），核心代码不随之改变。
 复制整个 `task_engine/` 目录到任意 Python 3.10+ 项目即可使用。
 
-> 本轮新增三条能力：任务只需**声明**执行载体（`thread/async/process/auto`），实际载体由引擎解析决定；外部进程任务可通过**租约 + 心跳**纳入同一套监控与控制；`python cli.py new-project` 可按 `inline / external` 两种形态生成子项目骨架。
+> 本轮新增三条能力：任务只需**声明**执行载体（`thread/async/process/auto`），实际载体由引擎解析决定；外部进程任务可通过**租约 + 心跳**纳入同一套监控与控制；`python cli.py create project|module|task` 可按三种生命周期生成资源骨架。
 
 **📖 架构、教程与交付进度 →** [docs/architecture.html](docs/architecture.html)
 （整体架构 · 单机/多实例实操 · 容错与安全 · API/CLI 速查 · 45 分钟浸泡证据 · 后续路线）
@@ -12,6 +12,9 @@
 （15 分钟跑通 · 写任务 · 执行载体与外部任务 · Extension/事件总线 · 远程链路 · 多实例 · 生产部署与质量门禁）
 
 **📁 目录职责与新增文件落位 →** [docs/STRUCTURE.md](docs/STRUCTURE.md)
+
+**金融生产整改与 NO-GO 台账 →** [docs/financial-production-guidance.md](docs/financial-production-guidance.md)
+（八维审核 · 模块边界 · 易用性/复杂度门禁 · 分批整改与验收）
 
 ```
 task_engine/
@@ -45,6 +48,8 @@ task_engine/
 │       └── _lifecycle.py        │   子进程任务生命周期辅助
 ├── network/                     ← ② 网络接口模块（统一收敛 HTTP / NNG / Redis 入口）
 │   ├── transport.py             │   RunRequest / RunResult / dispatch — 协议无关的执行入口
+│   ├── pubsub.py                │   底层 local / NNG 话题传输与兼容接口
+│   ├── messaging/               │   MessageBus + 声明式路由 + Redis Stream + 控制观测页
 │   └── http/                    │   stdlib HTTP 服务端
 │       ├── api_server.py        │   APIServer REST 管理 + 业务扩展路由兜底
 │       ├── panel.html           │   单文件控制与监控面板（/panel，零构建）
@@ -64,7 +69,7 @@ task_engine/
 │   ├── network_task.py          │   示例：HTTP 请求批量抓取
 │   ├── image_task.py            │   示例：图片处理（PIL 依赖可选）
 │   ├── long_running_task.py     │   示例：长周期监控类任务
-│   ├── timed_task.py            │   示例：定时触发（非 daemon，到点退出）
+│   ├── timed_task.py            │   示例：固定间隔 / cron-like 定时窗口与错过窗口观测
 │   ├── redis_consumer.py        │   示例：Redis Stream 消费（收到消息即 dispatch）
 │   ├── nng_consumer.py          │   示例：NNG PULL 消费（跨平台）
 │   ├── nng_control.py           │   示例：NNG 控制面双向通信
@@ -95,7 +100,7 @@ task_engine/
 │   ├── monitor.py               │   HealthServer /status 轮询面板（2s 刷新）
 │   └── deploy/
 │       └── task-engine.service.example │ systemd 单元模板
-├── scaffold/                    ← 子项目脚手架（new-project，两种执行形态）
+├── scaffold/                    ← 资源脚手架（create project/module/task）
 │   ├── spec.py                  │   参数契约 + 校验（字段默认值的唯一真源）
 │   ├── config_file.py           │   project.cfg 读写（模板含全部参数注释）
 │   ├── generator.py             │   模板渲染与文件落位（只补缺失文件）
@@ -290,7 +295,7 @@ python cli.py run --config-dir /etc/task_engine   # 或 export TASK_ENGINE_CONFI
 | `coordination` | `enabled` / `redis_url` / `instance_id` / `zone` / `capacity` / `key_prefix` |
 | `logging` | `daemon` / `log_file` / `log_max_bytes` / `log_backups` |
 | `panel` | `enabled` / `refresh_interval` / `allow_engine_control` |
-| `external` | `heartbeat_interval` / `lost_factor`（外部任务租约） |
+| `external` | `heartbeat_interval` / `lost_factor` / `command_ttl_seconds`（外部任务租约与未 ACK 指令有效期） |
 
 `tasks/<name>.json` 中 **`enabled` / `params` / `note` 归你**，其余字段（`module` / `class` / `execution` / 时间戳）由引擎维护：
 
@@ -338,10 +343,44 @@ print(validate_registry('config/registry.json') or 'OK')"
 |---|---|
 | `GET /panel` | 单文件 HTML 控制台 |
 | `GET /api/v1/panel/state` | 引擎 + 服务 + 外部任务 + 配置目录的聚合快照 |
-| `GET /api/v1/config` | `engine.json` + 任务配置 + `registry.json` |
-| `GET/POST /api/v1/config/tasks/{name}` | 读取 / 修改单个任务配置（`enabled` / `params` / `note`） |
+| `GET /api/v1/config` | `engine.json` + 任务配置 + `registry.json`（**已脱敏**：token/连接串密码显示为 `***`） |
+| `GET/POST /api/v1/config/tasks/{name}` | 读取 / 修改单个任务配置（`enabled` / `params` / `note`）；读取同样脱敏，写回 `***` 会保留原值 |
 | `POST /api/v1/services/{name}/restart` | 按最新配置重建并启动该任务 |
 | `POST /api/v1/engine/stop` / `.../restart` | 停止 / 重启引擎（`allow_engine_control=false` 时返回 403） |
+| `GET /api/v1/audit` | 审计事件 + 哈希链完整性（需 `approver` 及以上；`--rbac-config` 未配置时返回 501） |
+
+### 🔒 RBAC、双人审批与防篡改审计（BATCH-4）
+
+```bash
+python run.py --api-port 8770 \
+  --rbac-config rbac.json \
+  --audit-log task_io_logs/audit.db \
+  --approvals-db task_io_logs/approvals.db
+```
+
+`rbac.json` 把 token 映射为主体与角色（`viewer < operator < approver < admin`）：
+
+```json
+{"tokens": {"tok-alice": {"subject": "alice", "roles": ["operator"]},
+            "tok-bob":   {"subject": "bob",   "roles": ["approver"]}}}
+```
+
+语义：
+
+- 动作白名单，未登记端点一律 **403**（默认拒绝）；写操作按最小角色校验；
+- 高风险动作（`engine:stop`/`engine:restart`、`service:terminate`、`task:delete`、`external:delete`）必须带 `X-Approval-Id`，且审批由**另一主体**批准、一次性核销、与动作+目标绑定、15 分钟过期；
+- 每次放行/拒绝都写入 SQLite 审计台账（`synchronous=FULL`），`detail` 落库前脱敏；`GET /api/v1/audit` 返回事件与哈希链校验结果；
+- 未传 `--rbac-config` 时启动日志会显式告警“仅单 token 鉴权，无角色/审批/审计”，不静默降级。
+
+生成审批（运维脚本直接调用台账 API，避免自审）：
+
+```python
+from task_engine.core.security import ApprovalStore
+store = ApprovalStore("task_io_logs/approvals.db")
+aid = store.request(action="engine:stop", target="/api/v1/engine/stop", requester="alice")
+store.approve(aid, "bob")   # 必须是另一个主体
+print(aid)                  # 请求时带 X-Approval-Id: <aid>
+```
 
 ---
 
@@ -361,63 +400,190 @@ print(validate_registry('config/registry.json') or 'OK')"
 | `python cli.py status` | `GET /health` + `GET /ready` + `GET /api/v1/services` + `GET /api/v1/config` | 引擎就绪检查 + **运行中任务表** + **未运行任务表**（区分 🔴 未运行 / ⚪ 已禁用） |
 | `python cli.py types` | `GET /api/v1/task-types` | 列出引擎能发现的所有任务类（Python 类路径） |
 | `python cli.py discover` | `POST /api/v1/discover` | 强制触发热发现扫描（跳过 scan_interval） |
-| `python cli.py new-project --name demo` | —（本地生成文件） | **生成外部任务子项目骨架**（见下节，不需要引擎在跑） |
+| `python cli.py create <project\|module\|task> --name demo` | —（本地生成文件） | **创建资源骨架**（见下节，不需要引擎在跑） |
 
-### 生成外部任务子项目（`new-project`）
+### 创建资源（`create project|module|task`）
 
-一条命令产出「可被引擎直接加载」的项目骨架：`config.py` + `app.py` + `tasks/` + `services/` + `tests/` + `scripts/smoke.py` + `Makefile`。
+统一命令 `python3 cli.py create <resource> --name <名字>` 按**生命周期与运行模式**产出三类骨架：
 
-**方式 A：两步（推荐）——先出配置，改完在项目目录里就地生成**
+| 资源 | 默认目录 | 运行模式 | 任务载体 |
+|---|---|---|---|
+| `project` | `packages/projects/<名字>/` | 独立进程，受引擎生命周期控制与状态监控 | `process` |
+| `module` | `packages/modules/<名字>/` | 依附引擎现有进程，完全受引擎控制 | `process` |
+| `task` | `packages/tasks/<名字>/` | 内置引擎进程，载体由引擎动态决策 | `auto` |
 
-```bash
-# 1) 在 task_engine 同级目录创建待配置项目：project.cfg + scaffold.py
-python cli.py new-project video_task --init-config
-#    输出：/opt/plugins/video_task/project.cfg（含全部参数与注释）
-#          /opt/plugins/video_task/scaffold.py（就地生成入口，已记录引擎绝对路径）
-
-# 2) 按需编辑 project.cfg（tasks / mode / 端口 / [engine] path ...）
-
-# 3) 直接进项目目录生成，不用回 task_engine、不用设 PYTHONPATH
-cd /opt/plugins/video_task && python3 scaffold.py
-#    已存在的 project.cfg / 手改过的文件默认不覆盖；加 --with-overwrite 强制刷新
-```
-
-`scaffold.py` 只是几十行的自举脚本：先找 `TASK_ENGINE_HOME`，再找生成时记录的引擎目录，最后沿上级目录找同级 `task_engine/`，找到后把 `--config project.cfg --dir <项目父目录>` 透传给 `new-project`。引擎挪过位置时：
+创建只写两类文件：`<kind>.cfg` 与 `scaffold.py`，不预置任何业务代码：
 
 ```bash
-TASK_ENGINE_HOME=/new/path/task_engine python3 scaffold.py
+python3 cli.py create module --name demo_module
+# → packages/modules/demo_module/
+#     ├── module.cfg    配置参数（含全部注释，可先改）
+#     └── scaffold.py   生成入口
+cd packages/modules/demo_module && python3 scaffold.py init
+# → 按 module.cfg 生成六层结构代码；再次执行只补缺失文件，不改配置和手写代码
 ```
 
-多余参数原样透传，例如 `python3 scaffold.py --dry-run`、`python3 scaffold.py --with-overwrite`。
-用不到也可以直接删掉它，回到方式 A' 从引擎侧生成：
+生成的目录结构（`project` 用 `run.py` + `client.py`，`module` / `task` 用 `app.py`）：
+
+| 分层 | 目录 | 职责 |
+|---|---|---|
+| 输入订阅 | `input/` | 订阅输入主题、拉取原始事件（`subscriber.py`） |
+| 服务 | `services/` | 配置单例、健康判定、总线原语、引擎扩展（inline） |
+| 数据 | `data/` | 记录模型 `Record` 与有界线程安全存储 `Store` |
+| 任务 | `tasks/` | `ThreadService` 子类与 tick/streaming 基类 |
+| 工作流 | `workflow/` | 编排「输入 → 落库 → 输出发布」，任务统一出口 |
+| 输出发布 | `output/` | 发布记录到输出主题（`PUBLISH_OUTPUT` 开关） |
+
+层次约束：任务只做计算、工作流只做编排、数据只做模型与存取，输入/输出只碰消息边界，跨层调用统一经过 `workflow`。
+
+配置文件名随资源类型变化（`project.cfg` / `module.cfg` / `task.cfg`），完整保留原有参数，并新增两个**必填**消息名：
+
+```ini
+[messages]
+input = demo_module.input    # 输入订阅消息名（必填；create 会预填 <服务前缀>.input）
+output = demo_module.output  # 输出消息名（必填；create 会预填 <服务前缀>.output）
+```
+
+配置文件里留空会在 `init` 阶段直接报错——空话题意味着消息链路没接上，不允许生成“看起来能跑”的骨架。
+
+一轮完整流程固定为「输入 → 计算 → 数据 → 输出」，由 `workflow` 组装：tick 任务每轮 `consume` 输入、`tick(records)` 计算、`complete` 落库并发布；streaming 任务持续消费输入并逐条处理。`local` 后端下 `process` 载体的资源（`project` / `module`）总线只在子进程内可见，生成时会关闭输出发布；把 `[transport] backend` 改为 `nng` 后跨进程链路才成立，输出发布不再受载体限制。`streaming` 需要共享总线，因此只允许 `task` 资源（载体 `auto`），对 `project` / `module` 会直接报错而不是静默收不到事件。
+
+### 传输后端：MessageBus（AUTO / 手动）与底层 local、NNG、Redis
+
+`core.events.EventBus` 是**进程内**发布订阅：事件只在同一 Python 进程的订阅者之间可见，既不序列化也没有压缩，更无法在 `process` 载体与外部 `project` 之间传递。A 股全行情（数千只股票 × 十几个字段，单帧上百 KB）以及逐层筛选后的流动数据，走 EventBus 只能得到“同进程单测能过、跨进程全丢”的假链路。
+
+因此生成的脚手架把消息通道抽象成 `[transport]` 段（默认 `local` 保持单测/单进程兼容）：
+
+```ini
+[transport]
+backend = auto                             # auto / local / nng / redis
+guarantee = realtime                       # realtime / reliable
+pub_address = tcp://127.0.0.1:5589         # NNG 发布监听地址（可留空）
+sub_address = tcp://127.0.0.1:5588         # NNG 上游订阅地址（可留空）
+redis_url = redis://localhost:6379/0       # reliable / redis 时必填
+redis_group = demo_messages                # Consumer Group（可留空自动派生）
+```
+
+- `local`：包装 EventBus，API 与 NNG 一致，仅同进程可见；
+- `nng`：`pynng.Pub0(listen)` + `Sub0(dial)`，`pub_address` / `sub_address` 至少填一个，订阅端按 `topic + 空格` 前缀过滤；
+- 帧格式 `<topic> SP <flag> <body>`：`flag=0` 为 UTF-8 JSON，`flag=1` 为 zlib 压缩 JSON；
+- 超过 64KB 自动压缩（实测 5000 只股票 185KB JSON → 12KB 帧），超过 64MB 抛 `MessageTooLarge`，不静默截断；
+- PUB/SUB 不持久化、慢订阅者会丢消息：业务按“最新快照”消费，需要可靠投递走引擎任务队列/Redis Stream；
+- `status()` 暴露 `published / received / bytes_out / bytes_in / compressed / decode_errors`，便于确认链路真的在跑。
+
+#### 统一 MessageBus 与控制观测
+
+新业务只依赖 `task_engine.network.messaging.MessageBus`：通道在初始化时按声明式策略绑定，稳态发布只增加一层门面调用，业务无需判断底层后端。
+
+| 语义 | AUTO | 手动覆盖 | 明确禁止 |
+|---|---|---|---|
+| `realtime` | NNG | NNG / Redis；`local` 仅旧进程内配置兼容 | 把 PUB/SUB 发送成功当成可靠处理 |
+| `reliable` | Redis Stream | Redis Stream | NNG、EventBus、本地或故障降级 |
+
+可靠订阅使用 `subscription.run_once(handler)`。handler 内的业务处理与下游可靠写入成功返回后才 XACK；临时异常保留 PENDING 并有界退避，永久异常或超过投递上限先写死信再 XACK。重投保留同一 `message_id`，业务必须幂等，接口只承诺 at-least-once。
+
+保留边界（BATCH-2A 冻结）：
+
+- 发布不使用 `XADD MAXLEN`，`maxlen` 是容量水位而不是裁剪目标；
+- 达到水位时只尝试用 `XTRIM MINID` 回收严格早于最早未确认 ID 的条目（需 Redis >= 6.2）；无法安全回收即抛 `BackpressureError`，不会删掉未确认正文；
+- 服务端探测不到 `XAUTOCLAIM` 时，可靠订阅直接失败（`RouteUnavailable`），`health()` 与扩展启动都会显示不可用，不做降级；
+- `status()["retention"] == "never_trim_unacked"`，并暴露 `capabilities`、`server_version`、容量水位与背压拒绝次数。
+
+因此 RELIABLE + Redis 的平台要求是 **Redis >= 6.2**；6.0/6.1 无法接管 PENDING，不能宣称 at-least-once。
+
+通过 JSON 声明控制面通道（示例保存为 `messaging.json`）：
+
+```json
+{
+  "channels": [
+    {"topic": "market.tick", "guarantee": "realtime", "backend": "auto"},
+    {"topic": "trade.signal", "guarantee": "reliable", "backend": "auto"}
+  ],
+  "nng": {
+    "pub_address": "tcp://127.0.0.1:5588",
+    "sub_address": "tcp://127.0.0.1:5587"
+  },
+  "redis": {
+    "url": "redis://localhost:6379/0",
+    "group": "task-engine-messages",
+    "consumer_name": "engine-a",
+    "maxlen": 100000,
+    "max_delivery": 5
+  }
+}
+```
 
 ```bash
-python cli.py new-project --config /opt/plugins/video_task/project.cfg
+python3 -m task_engine.run \
+  --extension task_engine.network.messaging.extension \
+  --messaging-config /absolute/path/messaging.json
 ```
 
-**方式 B：一步——全部用命令行参数**
+该扩展是必需扩展：配置非法或所选可靠依赖不可用会拒绝引擎启动，不会只记日志后继续运行。页面为 `http://127.0.0.1:8766/messaging`，与现有控制 API 共用端口和 `X-API-Token` 鉴权。
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/v1/messaging` | 通道、能力、健康、积压、重试、死信、ACK 与审计快照；含 `data_planes` 跨进程聚合 |
+| `GET /api/v1/messaging/instances` | 已注册数据面实例、目标代际与逐实例通道；键冲突显式返回 `complete=false` |
+| `GET /api/v1/messaging/health` | 当前通路健康；失败返回 503 |
+| `GET /api/v1/messaging/channels/{topic}/explain` | 当前路由、选择原因与待生效覆盖 |
+| `GET /api/v1/messaging/audit` | 有界路由审计窗口 |
+| `POST /api/v1/messaging/channels/{topic}/override` | body `{"backend":"auto|nng|redis"}`；原子写入声明，重启生效 |
+
+跨进程聚合口径：project 进程把 `MessageBus.snapshot()` 压成 `channels` 随心跳上报，租约记录其 `generation`；聚合键是「实例 + 代际 + topic」，`totals` 只对唯一键求和并给出 `sources`。同一 topic 的多个实例不会被加成一个数；旧代际上报返回 409，重复键或非法上报使 `complete=false`，不静默合并。未绑定租约表时 `available=false`，只显示本进程通道。
+
+同步 `RunRequest / RunResult`、交易下单、SSE、SQLite 任务状态和专门归档仍使用各自专用接口，不纳入此次通用异步消息抽象。
+
+### 完整示例：A 股全行情 → 特征 → 5 交易员 7 层筛选
+
+仓库自带一套可直接运行的三级 demo（分别在 `packages/tasks/ticker`、`packages/modules/feature`、`packages/projects/stock_screen`）：
+
+| 节点 | 类型 | 载体 | 输入 → 输出 | NNG 地址 |
+|---|---|---|---|---|
+| `ticker` | task | 引擎线程 | （无）→ `market.tick` | pub `5588` |
+| `feature` | module | process | `market.tick` → `market.feature` | sub `5588` / pub `5589` |
+| `stock_screen` | project | 外部进程 | `market.feature` → `screening.result` | sub `5589` / pub `5590` |
+
+- `ticker`：每秒用 `services/market_sim.py` 生成 300 只股票的随机游走快照（价格/涨跌幅/成交额/换手/PE/PB/均线等）；
+- `feature`：`services/indicators.py` 按 symbol 维护 20 点价格序列，计算 `mom5 / mom10 / vol20 / vol_ratio / ma_gap` 与市场宽度；
+- `stock_screen`：`services/profiles.py` 内置 5 套交易员参数，`workflow/screening.py` 固定 7 层漏斗（行业 → 价格 → 涨跌幅 → 成交额 → 换手率 → PE/PB → 动量/波动/均线），线程池并行 5 路，记录每层剩余数量与 TopN。
 
 ```bash
-python cli.py new-project video_task --tasks detect,report --mode tick
+python3 packages/run_demo.py --seconds 8
+# 启动引擎（ticker + feature）→ 启动外部 stock_screen → 订阅 screening.result 校验
+# 输出每个交易员的漏斗（7 层）与命中个股，报告写入 packages/.demo/report.json
 ```
 
-其他常用形式：
+端到端校验要求：收到 `screening.result` 且其中恰好 5 个交易员、每个漏斗 7 层；逻辑单测在 `packages/tests/test_demo_logic.py`，传输层单测在 `tests/test_pubsub.py`。
+
+常用形式：
 
 ```bash
-python cli.py new-project --init-config -              # 模板打印到终端
-python cli.py new-project video_task --dry-run         # 只列将写入的文件
-python cli.py new-project --name demo --with-overwrite # 强制刷新模板文件（会覆盖同名文件）
+python3 cli.py create project --name demo --tasks detect,report   # 指定初始任务
+python3 cli.py create task --name demo --mode streaming           # 流式任务
+python3 cli.py create module --name demo --dry-run                # 只列将写入的文件
+python3 scaffold.py init --dry-run                                # 只列将生成的代码文件
+python3 scaffold.py init --with-overwrite                         # 强制覆盖模板文件
+python3 scaffold.py check                                         # 挂载自检（只导入，不启动）
+python3 scaffold.py mount                                         # 挂载运行（自动补 PYTHONPATH）
 ```
+
+自定义方式（生成后的代码里都有 demo 与注释）：
+- **任务**：复制 `tasks/demo_task.py`，改类名/`name`，实现 `tick(records)`；落库与发布由 `workflow` 统一完成；
+- **服务**：在 `services/` 新建模块（参考 `services/policy.py`），只放纯业务能力，用单例 + `get_xxx()` 共享；
+- **工作流**：只改 `workflow/pipeline.py` 的 `run_cycle` / `Pipeline` 即可调整编排顺序与聚合策略，任务代码不动。
 
 要点：
-- 默认父目录是 **task_engine 的同级目录**，可用 `--dir` 指定；
-- `--init-config` 会同时写出 `project.cfg` 与 `scaffold.py`，后者让生成这一步可以在项目目录里完成；
-- `--config <项目名>/project.cfg` 会识别「配置文件所在目录名 == 项目名」并原地构建；
-- 生成只补齐缺失文件，配置与手改过的代码不会被悄悄覆盖；
-- 生成后在项目里 `make check` / `make up` / `make smoke` 即可验证；
-- `--execution inline`（默认）生成 `app.py`，任务注册进引擎；`--execution external`
-  生成 `run.py` + `client.py`，任务跑在独立进程但通过心跳被引擎监控（见下节）；
-- 单测在 `tests/test_scaffold.py`（模板默认值一致性、优先级、两步流程、就地生成入口的子进程执行与幂等）。
+- 默认父目录是 task_engine 同级的 `packages/{projects,modules,tasks}`，可用 `--dir` 指定；
+- 创建不落代码；`init` 才生成，且是幂等的：配置与手改过的代码默认不覆盖；
+- `scaffold.py` 先找 `TASK_ENGINE_HOME`，再找生成时记录的引擎目录，最后沿上级目录找同级 `task_engine/`；
+- inline 资源（`module` / `task`）必须由承载它的引擎进程导入，不能热插到已运行实例：用 `scaffold.py mount` 启动（或 `make up`），换包后重启；
+- `project` 是外部进程，运行 `scaffold.py mount` 即可注册到已有引擎（环境变量 `<名字大写>_ENGINE_URL` 指向引擎 API）；
+- 单测在 `tests/test_scaffold.py`、`tests/test_create_resources.py`、`tests/test_scaffold_mount.py`；
+- 旧的 `new-project` 命令已废弃，执行时只返回迁移指引。
+
+**为什么是“工作流一个轮回订阅一次 + 任务结束发布”，而不是在 `services/` 里起异步订阅/定时发布线程**：
+消息边界只允许一个所有者。放在 `workflow` 里按轮回驱动，顺序确定（输入→计算→落库→发布）、可测试（无需起引擎）、天然有背压（处理慢就自然少拉），也不会出现多个任务各自订阅造成 `max_subscribers` 冲突或重复消费；把订阅/发布放进 `services` 后台线程则会引入隐藏并发、启动顺序依赖和无法复现的时序问题。streaming 任务保留长订阅，但仍由 `workflow` 拥有订阅对象，只是跨轮回复用。
 
 ### 引擎如何发现与控制子项目
 
@@ -485,10 +651,12 @@ class DetectTask(ThreadService):
 | 方法 | 路径 | 作用 |
 |------|------|------|
 | `POST` | `/api/v1/external/tasks` | 注册，返回 `task_id`（同 `task_id` 重复注册 → 409） |
-| `POST` | `/api/v1/external/tasks/{id}/heartbeat` | 心跳 + 回传 `runs / errors / last_result` |
+| `POST` | `/api/v1/external/tasks/{id}/heartbeat` | 心跳 + 回传 `runs / errors / last_result`；可带 `generation` 与 `messaging` 数据面指标 |
 | `GET` | `/api/v1/external/tasks` | 全部外部任务（含 `lost` 判定与心跳年龄） |
-| `GET` | `/api/v1/external/tasks/{id}/commands` | 拉取并清空引擎下发的指令 |
-| `POST` | `/api/v1/external/tasks/{id}/pause\|resume\|terminate` | 排队控制指令 |
+| `GET` | `/api/v1/external/tasks/{id}/commands` | 拉取带 `command_id` / 有效期的指令；未 ACK 按同 ID 重投 |
+| `GET` | `/api/v1/external/tasks/{id}/commands/{command_id}` | 查询投递次数、ACK 状态与执行结果 |
+| `POST` | `/api/v1/external/tasks/{id}/commands/{command_id}/ack` | 执行后 ACK + 回传结果；重复 ACK 幂等 |
+| `POST` | `/api/v1/external/tasks/{id}/pause\|resume\|terminate` | 排队控制指令；可传固定 `command_id` 保证提交重试幂等 |
 | `DELETE` | `/api/v1/external/tasks/{id}` | 注销租约（正常退出时调用） |
 
 判活与边界：
@@ -496,8 +664,12 @@ class DetectTask(ThreadService):
 - 超过 **3 × 心跳周期**（引擎侧默认 5s，即 15s）没有心跳 → 状态变 `lost`；下一次心跳自动恢复；
 - 引擎**只排队指令，不直接杀进程**：`pause/resume/stop` 由外部进程拉取后自己执行；
 - 外部进程崩溃**不会被引擎自动重启**（进程不归引擎托管），引擎只如实报告 `lost`；
-- 指令队列是 **at-most-once**：指令被拉取即从队列移除，外部进程若在"拉取后、执行前"
-  崩溃，该条指令直接丢失（不会重放）；执行类的强一致语义请走持久任务队列 `jobs`；
+- 指令在同一 `task_id` 租约内 **at-least-once**：GET 只租出指令，未 ACK 时按心跳周期以同一 `command_id` 重投；
+  外部进程执行后回传 `succeeded / failed + result/error`，首次 ACK 固定结果，重复 ACK 不覆盖；
+- 指令有效期由 `external.command_ttl_seconds` 控制（默认 300s），过期不交付、首次迟到 ACK 返回 409；
+  新脚手架客户端会检查有效期并在旧引擎缺 `deliveries` 时直接报错，不静默降级；
+- 该交付与结果历史不跨引擎重启持久化；跨重启强持久执行语义仍走持久任务队列 `jobs`；
+- 数据面指标随心跳上报时必须带注册响应里的 `generation`：缺代际 400、旧代际 409；控制面按「实例+代际+topic」聚合，同一 topic 多实例不会重复计数；
 - 同名旧租约处于 `lost` 时，新进程注册会自动清掉旧行，避免面板上留幽灵条目。
 
 监控入口：`GET /status` 的 `external` 区块、`GET /api/v1/tasks` 的 `external` 字段，
@@ -1029,6 +1201,7 @@ ThreadService(
 | run_once() 抛异常 | error_count++, 连续错误计数++, delay 指数退避 |
 | 连续错误 | delay = min(delay × 2^n, max_backoff), n 从 1 到 5 |
 | 成功执行 | 连续错误计数清零（recovery_on_success=True） |
+| `stop()` 超过 `stop_timeout` | 实例标记 `abandoned`、线程保留；**同名新实例 `start()` 直接返回 `False`**（进程内同名租约，BATCH-19），直到旧线程真正退出 |
 | stop() 信号 | Event.set → wait 立即返回 → 不额外等 idle |
 | 线程 10s 内不退出 | daemon 线程被放弃，进程照退 |
 
@@ -1078,6 +1251,28 @@ while True: time.sleep(1)
 | **NNG PULL→PUB** | ✅ `Push0` | ✅ `NngConsumerTask` | ✅ 结果 PUB（必须显式 `--nng-result-pub`） | ❌ 无持久化 / 无 ACK | ❌ 无（可信内网 / VPN） |
 | NNG REP 控制面 | `list/pause/resume/term/query` | — | ✅ REP 同步回复 | — | `--auth-token` |
 
+### 通信与存储选型（长期架构决策）
+
+> 规范真源：[长期设计目标与开发准则](docs/design-guidelines.md)。新增任务、消息链路或存储前必须先确定数据类别与权威存储，不允许因为某个组件“已经安装”就把它同时当通信、队列和数据库使用。
+
+| 场景 | 默认载体 | 必须遵守的边界 |
+|---|---|---|
+| 同进程低延迟事件分发 | EventBus | 只在本进程可见；不跨进程、不持久化 |
+| 全行情、实时特征、筛选中间结果等“最新快照优先”数据 | **NNG PUB/SUB** | 允许丢旧帧、保最新；消费者重启后等待新快照，不承诺补发 |
+| 远程控制、低延迟请求/响应、明确允许丢失的任务快路径 | **NNG REQ/REP 或 PUSH/PULL** | PULL 的背压不等于持久化；进程退出后在途消息可丢失 |
+| 不允许静默丢失的任务提交、结果通知、审计消息、离线补收与重放 | **Redis Stream** | 使用 Consumer Group + PENDING + XACK；结果/状态可靠写入后才 ACK |
+| 一次性任务的权威状态、租约、重试、死信与长期查询 | **SQLite job_queue / history** | SQLite 仍是长期任务状态真源；单机单写者，不因引入 Redis 而替换 |
+| 全量历史行情与大规模分析数据 | **专门归档存储** | 采用 Parquet、ClickHouse 等按数据量和查询需求选型；NNG/Redis 只承担传输或短期缓冲 |
+| 多实例期望状态与协调 | Redis DesiredStateStore | Pub/Sub 仅作唤醒加速，轮询兜底；不能把 Redis Pub/Sub 当可靠队列 |
+
+硬性规则：
+
+- **NNG 只做实时通信，不做数据保存**；任何“不允许丢失”的数据都不能只走 NNG。
+- **Redis Pub/Sub 不等于 Redis Stream**；前者仍是 best-effort，可靠投递只能使用 Stream 或持久任务队列。
+- Redis Stream 是**有保留上限的可靠消息缓冲**，不是永久归档；必须配置 `MAXLEN`/保留策略、持久化与内存策略。
+- Redis 恢复投递和 SQLite 队列均按 **at-least-once** 设计；业务必须用 `request_id` 等稳定键去重并保证副作用幂等。
+- 全量行情需要完整留存时，先写权威归档/可靠流并携带序号，再经 NNG 分发；不能把 NNG 发布成功当作落盘成功。
+
 ### 启动引擎（服务端，本机或远程电脑）
 
 ```bash
@@ -1103,7 +1298,7 @@ python run.py --http-port 8765 --api-port 8766 \
 | `--redis-result-stream` | 结果 Stream | `task_engine:results` |
 | `--nng-bind` | 启用 NNG 入口（PULL 或 SUB bind） | 关闭 |
 | `--nng-result-pub` | 结果 PUB bind；**不填则只执行、不回传** | 关闭 |
-| `--nng-socket-type` | `pull`（可靠/背压）或 `sub`（广播） | `pull` |
+| `--nng-socket-type` | `pull`（传输背压，不持久化）或 `sub`（广播） | `pull` |
 
 > 启动期 fail-loud：依赖未安装、Redis 连不上、端口 bind 失败都会直接退出并打印原因，不会静默降级成“只跑本地任务”。
 
@@ -1165,6 +1360,7 @@ NNG 客户端在无引擎监听时会明确失败（退出码 2），不会假�
 ### 边界与注意事项（重要）
 
 - **幂等**：Redis 链路是 at-least-once（60s 未 ACK 会被 autoclaim 重投）；任务必须幂等或用 `request_id` 去重。NNG 无持久化，引擎崩溃时在途消息会丢。
+- **可靠 ACK 与去重**：`RedisConsumerTask` 已改为“结果快照持久化成功后才 `XACK`”，结果 `XADD` 或 `XACK` 失败都保留 PENDING；配置 `journal_path`（CLI `--redis-ingest-journal`，默认 `task_io_logs/ingest.db`）时用持久 inbox 以 `流名/组名:request_id` 收敛重投，重投只重放结果、不重复执行。语义仍为 at-least-once，“副作用已发生但未登记已应用”之间崩溃仍可能再执行一次，需要任务自带幂等键；详见[整改台账](docs/financial-production-guidance.md)。
 - **结果关联**：Redis 结果是**共享流**（`maxlen=10000`），客户端必须按 `request_id` 过滤；`reply_to` 字段目前未实现，不能指定每请求独立结果流。
 - **NNG 安全**：数据面没有鉴权与加密，只允许可信内网；跨公网请套 VPN / SSH 隧道，并在防火墙只放通 16400/16401。
 - **NNG PUB/SUB**：客户端先 `subscribe` 再发送，并预热 0.5s（`--warmup`）；PUB 对慢订阅者不保证不丢首批结果。结果发送超时 2s，避免慢订阅者阻塞消费线程。
@@ -1206,9 +1402,9 @@ construct_service(d, db=db, snapshots=snapshots, outputs=outputs, calendar=calen
 ## 🛡 运行容错（M-1～M-5）
 
 - **毒消息**：Redis 消费遇到坏 JSON 会记录并 ACK；合法 JSON 但非对象或构造失败会写入 `<stream>:dead` 死信 Stream 后 ACK，不再被 autoclaim 无限重投。
-- **停机**：`APIServer.stop()` 使用有界等待（5s）+ `cancel_futures`，未完成任务标记为 `ServerShutdown` error，不会无限挂起。
+- **停机**：`APIServer.stop()` 使用有界等待（5s）+ `cancel_futures`，未完成任务标记为 `ServerShutdown` error，不会无限挂起。持久队列按 `drain_timeout`（默认 5s）排空在跑任务；超时返回 `drained=False` 并记 ERROR，租约保留、重启后按 at-least-once 恢复；队列关闭后迟到写回抛 `JobQueueClosed`，不会写进已关闭的 SQLite。
 - **背压**：一次性执行待处理上限为 32，超过返回 HTTP 429。
-- **重启保护**：`ThreadService.stop()` 超时后保留线程引用并拒绝再次 `start()`，需重建实例。
+- **重启保护**：`ThreadService.stop()` 超时后保留线程引用并拒绝再次 `start()`，需重建实例；同名新实例同样被拒（进程内同名租约），直到旧线程真正退出。
 - **列表并发**：服务列表迭代统一做快照，避免动态增删时 `RuntimeError`。
 - **任务查询与指标**：`TaskManager.get_task()` 直接返回 `result`；指标口径统一为 `tasks_total == entry_count == status_sum`（当前条目数），累计注册数见 `tasks_registered_total`。
 
@@ -2118,11 +2314,15 @@ task_engine/tests/audit/
 |---|---|---|---|
 | `make audit-gate` | quick | **report-only**，产出对比表；指标失败不阻塞，基础设施错误退出 2 | ~40s |
 | `make audit-gate-full` | full | report-only，对比表写入 `/tmp/task_engine_audit_gate.json` | ~90s |
-| `make audit-gate-strict` | full ×3 | `--strict --strict-jitter --repeat 3`：阈值失败或 p99 抖动 > 30% 时退出 1 | ~5min |
+| `make audit-gate-strict` | full ×3 | `--strict --strict-jitter --with-redis --forbid-skip --repeat 3`：关键阈值、真实 Redis、SKIP 或抖动失败均退出非零 | ~5min |
+| `make quality-gate` | 全量 | Ruff lint + core 类型门禁 + audit mypy + 全量 pytest；金融/核心测试 SKIP 即失败 | ~2min |
+| `make gate` | 全量 + full ×3 | 与 CI 唯一 required 状态一致：`quality-gate` 后接 `audit-gate-strict` | 依环境 |
 | `python3 tests/audit/run_gate.py --from DIR` | — | 复用既有测量 JSON，只跑对比逻辑（秒级） | <1s |
 | `python3 tests/audit/run_gate.py --write-baseline GATE_JSON` | — | 用既有门禁产物回填 `baseline`（`threshold` 不动） | <1s |
 | `AUDIT_REDIS_URL=... python3 tests/audit/run_gate.py --with-redis` | full | 附带真实 Redis Pub/Sub 与 XADD 测量 | +15s |
 | `make type-gate` | core 目录 | mypy **增量**门禁：对比 [`scripts/type_baseline.json`](scripts/type_baseline.json)，新增类型错误即退出 1；修完用 `--update` 收紧基线 | ~3s |
+
+`quality-gate` 必须设置 `TASK_ENGINE_TEST_REDIS_URL`；`audit-gate-strict` 还必须设置 `AUDIT_REDIS_URL`。缺少真实 Redis 或出现金融 SKIP 均不能用退出码 0 冒充验证完成。
 
 门禁**不需要 pytest / 不连业务库**；除 `bench_redis.py` 外也不连 Redis（`redis_url` 指向 `127.0.0.1:1`，只构造不连接）。
 
@@ -2160,12 +2360,13 @@ task_engine/tests/audit/
 判定语义：
 
 - **report-only（默认）**：只打印 `PASS/FAIL/SKIP` 与余量列；指标失败不以退出码表达，但**基础设施错误**（测量子进程失败、slo 与结果脱节、边界用例崩溃）一律退出 2，不静默降级。
-- **`--strict`**：只把 `must-encode` 指标的**阈值失败**变成退出码 1。
+- **`--strict`**：把 `must-encode` 与已显式启用的 `env-gated` 指标的**阈值失败**变成退出码 1；`environment-sensitive` 仍只报告。
+- **`--forbid-skip`**：任何已声明指标为 SKIP 都退出 1；金融 CI 与 `--with-redis` 同时使用，禁止缺少 Redis 时假绿。
 - **`--strict-jitter`**：额外把多轮 p99 抖动超过 `policy.jitter_limit_pct`（30%）变成退出码 1。阈值和抖动是两种失效模式，分开开关，避免共享开发机噪声误挡合并。
 - **`jitter_abs_tolerance`**：单个指标可声明绝对噪声底（单位同该指标）。仅当偏差同时超过「30% 相对值」和「绝对噪声底」才判抖动超限；`evaluate`（0.5µs）与 `on_tick` 单规则（1µs）已声明，因为这两个量级已接近本机时钟/调度粒度。
 - **基础设施错误退出 2**：测量子进程失败、`slo.json` 与测量结果路径脱节、边界用例抛异常——这些必须暴露，不能当成通过。
 - **`environment-sensitive`**（CPU 干扰、并发内存路径）只报告，不参与退出码。
-- **`env-gated`**（Redis）未设置 `AUDIT_REDIS_URL` 时为 `SKIP`，不是失败。
+- **`env-gated`**（Redis）未设置 `AUDIT_REDIS_URL` 时默认为 `SKIP`；显式传 `--forbid-skip` 后即为失败。显式测量后，阈值失败也参与 `--strict` 退出码。
 - 测量值为 0 的延迟指标直接判 `FAIL`（疑似没采到样本，避免“0 延迟”假通过）。
 
 ### 最近一次复测（2026-12-21）
@@ -2203,27 +2404,28 @@ task_engine/tests/audit/
 
 因此：
 
-- 开发机 / 共享 CI runner：用默认 report-only 或 `--strict`（只看阈值），抖动列仅作参考。
-- 要严格执行「连续 3 次 p99 抖动 ≤ ±30%」时，加 `--strict-jitter` 并放到**独占 CPU（或 `taskset` 绑核、无邻居）** 的 runner 上；本机 32 核共享环境无法让全部 21 个指标稳定在 ±30% 以内。
+- 开发机可用默认 report-only 做诊断；合并凭证必须来自下方强制 CI，不能用该退出码 0 代替。
+- 「连续 3 次 p99 抖动 ≤ ±30%」只在**独占 CPU（或 `taskset` 绑核、无邻居）** 的 `gate_perf` runner 上判定；本机 32 核共享环境无法让全部 21 个指标稳定在 ±30% 以内。
 
 上表的实测中位数已通过 `--write-baseline` 回填为 `slo.json` 的 `baseline`（`baseline_protocol={profile: full, repeat: 3}`），**`threshold` 未改动**，仍锚定 2026-12-21 审计值。
 
 Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruff/mypy 接入）后单轮复跑：**21/21 PASS**，最小余量 1.91x（`memory_concurrent`），8 条边界用例无异常、无采样异常。
 
-### CI 接入（P0 报告型）
+### CI 接入（强制门禁）
 
-[`.github/workflows/audit-gate.yml`](.github/workflows/audit-gate.yml) 提供两个 job：
+[`.github/workflows/audit-gate.yml`](.github/workflows/audit-gate.yml) 提供两个执行 job 与一个聚合状态：
 
 | job | runner | 命令 | 作用 |
 |---|---|---|---|
-| `gate-quick` | `ubuntu-latest` | `--profile quick` | 每次 PR 出对比表（秒级信号），不参与抖动判定 |
-| `gate-perf` | `[self-hosted, perf]` | `--profile full --strict --strict-jitter --repeat 3` | 唯一有权判定 ±30% 抖动的环境 |
+| `quality` | `ubuntu-latest` + Redis 7.2 service | `python scripts/quality_gate.py` | Ruff、类型与全量 pytest；除仓库外示例外，任何 SKIP 都失败 |
+| `gate_perf` | `[self-hosted, perf]` + Redis 7.2 service | `--profile full --strict --strict-jitter --with-redis --forbid-skip --repeat 3` | 唯一有权判定 ±30% 抖动的环境；真实 Redis 指标也阻断 |
+| `gate` | `ubuntu-latest` | 检查两个上游 result 必须都是 `success` | 唯一应设为 branch protection required 的状态；上游失败/取消时它仍运行并失败 |
 
-两个 job 都会把表格写入 `$GITHUB_STEP_SUMMARY`，并上传 `audit-gate-*.json` / `.log` 作为 artifact。P0 阶段两者都带 `continue-on-error: true`（报告型、不阻塞合并）；要转为阻塞门禁，删除 `continue-on-error` 即可。
+执行 job 均不带 `continue-on-error`，日志写入 `$GITHUB_STEP_SUMMARY` 并上传 artifact。Redis 由隔离 service 提供，测试库为 db2，无需把业务 Redis 密码写入 CI。
 
-- 真实 Redis 指标：在仓库 Secrets 配置 `AUDIT_REDIS_URL`，并给 `gate-perf` 命令追加 `--with-redis`。
-- 非 GitHub 平台：把两个 job 的 `run` 步骤搬到对应 CI 即可，脚本本身与平台无关（仓库根即包目录，`PYTHONPATH=..`；checkout 目录名需为 `task_engine`，GitHub 默认按仓库名生成）。
-- [pyproject.toml](pyproject.toml) 里的 ruff/mypy 配置只约束 `tests/audit`；生产代码的 lint 清理属于审计报告 Phase 1，不在本轮范围。
+- 非 GitHub 平台：保持同一 `quality_gate.py` 与 full strict 命令，并确保聚合结果在上游失败/取消时为失败。
+- `ruff check .` 覆盖全仓；`scripts/type_gate.py` 约束 `core` 增量类型错误，`python -m mypy` 另检查 `tests/audit`。
+- `ruff format` 的历史漂移由 `Q-P1-03` 单独治理，不在本项借机制绿灯；性能阈值失败也不通过调阈值消除。
 
 ### 边界行为只记录、不改判
 

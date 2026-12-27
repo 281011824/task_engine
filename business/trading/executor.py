@@ -1,4 +1,4 @@
-"""订单出口：有界队列 + 独立发送线程 + 限速 + 幂等去重 + 失败即刹车。"""
+"""订单出口：有界队列 + 独立发送线程 + 限速 + 持久幂等台账 + 失败即刹车。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import logging
 import queue
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from typing import Any
+
+from task_engine.core.delivery import DeliveryJournal
 
 from .models import OrderIntent
 
@@ -17,14 +18,12 @@ log = logging.getLogger(__name__)
 
 _SENTINEL = None
 
-# 进程内 intent_id 去重窗口；跨进程/跨重启由券商侧 client_order_id 兜底。
-_MAX_SEEN_INTENTS = 4096
-
 
 class OrderExecutor:
     def __init__(
         self,
         *,
+        journal: DeliveryJournal,
         redis_url: str,
         stream: str = "trading:orders",
         dry_run: bool = True,
@@ -37,6 +36,7 @@ class OrderExecutor:
             raise ValueError("max_queue must be >= 1")
         if max_per_second <= 0:
             raise ValueError("max_per_second must be > 0")
+        self._journal = journal
         self._redis_url = redis_url
         self._stream = stream
         self.dry_run = dry_run
@@ -50,15 +50,19 @@ class OrderExecutor:
         self._lock = threading.Lock()
         self._fatal_lock = threading.Lock()
         self._fatal_reported = False
-        self._seen_lock = threading.Lock()
-        self._seen: set[str] = set()
-        self._seen_order: deque[str] = deque()
         self.sent = 0
         self.failed = 0
         self.deduped = 0
+        # 上次进程遗留、未能确认发出的意图数；只暴露不自动重放
+        self.abandoned = 0
 
     # ------------------------------------------------------------ 外部
     def start(self) -> None:
+        # 重启前登记但未发出的意图不自动补发：是否重发是资金决策，
+        # 这里只把它们标成 failed，让运维在快照里看到数量与原因。
+        self.abandoned = self._journal.fail_stale_pending(
+            "process restarted before publish", topic=self._stream
+        )
         self._thread = threading.Thread(
             target=self._run, name="order-executor", daemon=True
         )
@@ -67,27 +71,32 @@ class OrderExecutor:
     def submit(self, intent: OrderIntent) -> bool:
         """非阻塞入队；队列满返回 False，由调用方立即刹车。
 
-        同一 intent_id 重复提交只入队一次：at-least-once 重放（崩溃恢复、
-        规则重评估）不会产生第二笔订单，返回 True 以免调用方误判为刹车。
+        去重依据是持久台账里的 ``intent_id``：同键只在首次登记时入队，
+        at-least-once 重放（崩溃恢复、规则重评估）不会产生第二笔订单，
+        且该判断跨进程重启有效。上一轮发送失败（``failed``）的键允许重新登记，
+        避免运维 rearm 之后永远发不出单。
         """
-        with self._seen_lock:
-            if intent.intent_id in self._seen:
+        event = intent.to_dict(dry_run=self.dry_run)
+        if not self._journal.record_intent(intent.intent_id, self._stream, event):
+            snapshot = self._journal.intent(intent.intent_id)
+            state = "" if snapshot is None else str(snapshot["state"])
+            if state != "failed" or not self._journal.reset_for_retry(intent.intent_id):
                 self.deduped += 1
                 log.warning(
-                    "duplicate order intent suppressed: %s %s",
+                    "duplicate order intent suppressed: %s %s (state=%s)",
                     intent.intent_id,
                     intent.rule_id,
+                    state,
                 )
                 return True
         try:
             self._queue.put_nowait(intent)
         except queue.Full:
+            # 已登记但没进队列：标成 failed，允许调用方下一次重试同一个键
+            self._journal.mark_failed(
+                intent.intent_id, "order queue full", retryable=False
+            )
             return False
-        with self._seen_lock:
-            self._seen.add(intent.intent_id)
-            self._seen_order.append(intent.intent_id)
-            while len(self._seen_order) > _MAX_SEEN_INTENTS:
-                self._seen.discard(self._seen_order.popleft())
         return True
 
     def rearm(self) -> None:
@@ -99,20 +108,10 @@ class OrderExecutor:
         with self._fatal_lock:
             self._fatal_reported = False
 
-    def _forget(self, intent_id: str) -> None:
-        """发送失败时把 intent 从去重窗口摘掉。
-
-        去重是为了挡 at-least-once 重放，不是挡真正的重试：一次发送失败说明
-        订单根本没到券商，运维 rearm 之后必须允许同一个 intent_id 再发一次，
-        否则规则复位了也永远发不出单。
-        """
-        with self._seen_lock:
-            if intent_id in self._seen:
-                self._seen.discard(intent_id)
-                try:
-                    self._seen_order.remove(intent_id)
-                except ValueError:
-                    pass
+    @property
+    def pending(self) -> int:
+        """台账里尚未确认发出的意图数（含本进程在队列中的）。"""
+        return self._journal.outbox_counts()["pending"]
 
     @property
     def brake_armed(self) -> bool:
@@ -140,6 +139,9 @@ class OrderExecutor:
             event = intent.to_dict(dry_run=self.dry_run)
             event["status"] = "canceled"
             self._publish(intent.account, event)
+            self._journal.mark_failed(
+                intent.intent_id, "canceled at stop", retryable=False
+            )
             cancelled += 1
         if cancelled:
             log.warning(
@@ -172,6 +174,7 @@ class OrderExecutor:
         if self.dry_run:
             event["status"] = "dry_run"
             self._publish(intent.account, event)
+            self._mark_sent(intent.intent_id)
             self.sent += 1
             return
         try:
@@ -182,13 +185,26 @@ class OrderExecutor:
             event["error"] = type(err).__name__
             self._publish(intent.account, event)
             self.failed += 1
-            # 失败的单没到券商，放开去重窗口，rearm 后允许同一 intent 重发
-            self._forget(intent.intent_id)
+            # 失败的单没到券商：标成 failed，运维确认后可复位同一个键重发
+            if not self._journal.mark_failed(
+                intent.intent_id,
+                f"{type(err).__name__}: {err}",
+                retryable=False,
+            ):
+                log.warning(
+                    "order intent %s not found or already settled", intent.intent_id
+                )
             self._fatal("order channel send failed")
             return
         event["status"] = "submitted"
         self._publish(intent.account, event)
+        self._mark_sent(intent.intent_id)
         self.sent += 1
+
+    def _mark_sent(self, intent_id: str) -> None:
+        if not self._journal.mark_sent(intent_id):
+            # 直接调用 _dispatch（未先登记）时不阻断发送，但必须留下痕迹
+            log.warning("order intent %s not found or already settled", intent_id)
 
     def _xadd(self, event: dict[str, Any]) -> None:
         client = self._redis()

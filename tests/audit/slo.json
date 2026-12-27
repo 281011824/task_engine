@@ -8,11 +8,11 @@
   "policy": {
     "mode": "report-only",
     "jitter_limit_pct": 30,
-    "note": "threshold = 目标机型实测基线 × 1.5~2 容差，不是优化目标值；优化目标见审计报告 Phase 1+。默认只报告不阻塞合并，--strict 才让 must-encode 失败变成非零退出。",
+    "note": "threshold = 目标机型实测基线 × 1.5~2 容差，不是优化目标值；优化目标见审计报告 Phase 1+。默认只报告不阻塞合并，CI 使用 --strict 与 --forbid-skip 强制阻断。",
     "classes": {
       "must-encode": "低延迟主链路的关键指标；--strict 下失败即非零退出",
       "environment-sensitive": "受机器负载/网络影响大，只报告不参与退出码",
-      "env-gated": "需要 AUDIT_REDIS_URL 才测量，默认跳过"
+      "env-gated": "需要 AUDIT_REDIS_URL 才测量；显式启用后失败参与 --strict，金融路径禁止 SKIP"
     }
   },
   "metrics": [

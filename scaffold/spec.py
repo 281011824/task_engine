@@ -1,4 +1,4 @@
-"""项目规格：``new-project`` 的全部可配置项、默认值与校验规则。
+"""资源规格：``create project|module|task`` 的全部可配置项、默认值与校验规则。
 
 设计约束：
 
@@ -27,12 +27,49 @@ EXECUTION_INLINE = "inline"
 EXECUTION_EXTERNAL = "external"
 EXECUTIONS = (EXECUTION_INLINE, EXECUTION_EXTERNAL)
 
+# 三类资源对应三种生命周期与运行模式：
+#   project — 独立进程运行，由任务引擎统一控制与监控（execution = external，process 载体）
+#   module  — 依附任务引擎现有进程执行，完全受引擎控制（execution = inline，process 载体）
+#   task    — 内置于任务引擎，线程/进程载体由引擎动态决策（execution = inline，载体 auto）
+RESOURCE_PROJECT = "project"
+RESOURCE_MODULE = "module"
+RESOURCE_TASK = "task"
+RESOURCES = (RESOURCE_PROJECT, RESOURCE_MODULE, RESOURCE_TASK)
+
+RESOURCE_CONFIG_NAMES = {
+    RESOURCE_PROJECT: "project.cfg",
+    RESOURCE_MODULE: "module.cfg",
+    RESOURCE_TASK: "task.cfg",
+}
+# 默认生成位置：相对 task_engine 的同级目录 packages/
+RESOURCE_PACKAGE_DIRS = {
+    RESOURCE_PROJECT: "packages/projects",
+    RESOURCE_MODULE: "packages/modules",
+    RESOURCE_TASK: "packages/tasks",
+}
+RESOURCE_EXECUTIONS = {
+    RESOURCE_PROJECT: EXECUTION_EXTERNAL,
+    RESOURCE_MODULE: EXECUTION_INLINE,
+    RESOURCE_TASK: EXECUTION_INLINE,
+}
+
 MIN_INTERVAL = 0.1  # 引擎调度下限：core/base.py 里 delay = max(raw_delay, 0.1)
+
+# 消息传输后端：local 仅进程内；auto 按投递保证选择 nng / redis
+TRANSPORT_LOCAL = "local"
+TRANSPORT_NNG = "nng"
+TRANSPORT_AUTO = "auto"
+TRANSPORT_REDIS = "redis"
+TRANSPORTS = (TRANSPORT_LOCAL, TRANSPORT_NNG, TRANSPORT_AUTO, TRANSPORT_REDIS)
+GUARANTEE_REALTIME = "realtime"
+GUARANTEE_RELIABLE = "reliable"
+GUARANTEES = (GUARANTEE_REALTIME, GUARANTEE_RELIABLE)
 MAX_INTERVAL = 3600.0
 MIN_HEARTBEAT = 0.5
 MAX_HEARTBEAT = 300.0
 MAX_PORT = 65535
 MAX_NAME_LENGTH = 40
+MAX_TOPIC_LENGTH = 64
 
 # 任务文件名会被引擎扫描，这些名字有特殊含义或会与引擎内部模块冲突
 RESERVED_TASK_NAMES = frozenset(
@@ -44,9 +81,6 @@ RESERVED_PROJECT_NAMES = frozenset(
 )
 
 _IDENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-
-# 脚手架自己写下的「待配置」标记文件；判断目录是否非空时要忽略它
-SCAFFOLD_MARKER = "project.cfg"
 
 
 class ScaffoldError(RuntimeError):
@@ -106,12 +140,55 @@ class ProjectSpec:
     with_readme: bool = True
     with_gitignore: bool = True
     overwrite: bool = False
+    # 资源类型：决定默认目录、配置文件名与运行形态（project / module / task）
+    resource: str = RESOURCE_PROJECT
+    # 消息名：留空时按服务前缀派生（<prefix>.input / <prefix>.output）
+    input_topic: str = ""
+    output_topic: str = ""
+    # 消息传输：默认保留 local；auto 按 guarantee 选择 nng / redis
+    transport: str = TRANSPORT_LOCAL
+    guarantee: str = GUARANTEE_REALTIME
+    pub_address: str = ""
+    sub_address: str = ""
+    redis_url: str = ""
+    redis_group: str = ""
 
     # ---------------------------------------------------------------- 派生属性
     @property
     def prefix(self) -> str:
         """服务名/主题/路由前缀；未显式指定时与项目名一致。"""
         return self.service_prefix or self.name
+
+    @property
+    def config_name(self) -> str:
+        """该资源类型的配置文件文件名（project.cfg / module.cfg / task.cfg）。"""
+        return RESOURCE_CONFIG_NAMES.get(self.resource, f"{self.resource}.cfg")
+
+    @property
+    def resolved_input_topic(self) -> str:
+        """生效的输入订阅消息名；未显式配置时按服务前缀派生。"""
+        return self.input_topic.strip() or f"{self.prefix}.input"
+
+    @property
+    def resolved_output_topic(self) -> str:
+        """生效的输出消息名；未显式配置时按服务前缀派生。"""
+        return self.output_topic.strip() or f"{self.prefix}.output"
+
+    @property
+    def task_carrier(self) -> str:
+        """生成的任务类 ``execution`` 值。
+
+        project / module 的资源体本身跑在独立进程里，任务载体固定为
+        ``process``；内置 task 交给引擎在线程 / 异步 / 进程之间动态决策。
+        """
+        if self.is_external or self.resource == RESOURCE_MODULE:
+            return "process"
+        return "auto"
+
+    @property
+    def create_command(self) -> str:
+        """可复现该资源的创建命令（写进 README 与错误提示）。"""
+        return f"python3 cli.py create {self.resource} --name {self.name}"
 
     @property
     def env_prefix(self) -> str:
@@ -168,6 +245,16 @@ def _check_identifier(value: str, *, label: str, errors: list[str]) -> None:
         errors.append(f"{label} 太长（{len(value)} > {MAX_NAME_LENGTH}）：{value!r}")
 
 
+def _check_topic(value: str, *, label: str, errors: list[str]) -> None:
+    """消息名必须非空、无空白、长度受控，便于跨节点对齐与日志检索。"""
+    if not value:
+        errors.append(f"{label} 不能为空：在配置 [messages] 填写，或用命令行参数覆盖")
+    elif any(char.isspace() for char in value):
+        errors.append(f"{label} 不能包含空白字符：{value!r}")
+    elif len(value) > MAX_TOPIC_LENGTH:
+        errors.append(f"{label} 太长（{len(value)} > {MAX_TOPIC_LENGTH}）：{value!r}")
+
+
 def validate(spec: ProjectSpec) -> list[str]:
     """校验参数的合法性（不碰文件系统），返回全部错误。"""
     errors: list[str] = []
@@ -206,10 +293,60 @@ def validate(spec: ProjectSpec) -> list[str]:
         errors.append(
             f"execution 只能是 {' / '.join(EXECUTIONS)}，实际为 {spec.execution!r}"
         )
-    if spec.execution == EXECUTION_EXTERNAL and spec.mode == MODE_STREAMING:
+    if spec.transport not in TRANSPORTS:
         errors.append(
-            "execution=external 只支持 mode=tick：外部进程与引擎不共享事件总线，"
-            "streaming 任务在独立进程里收不到事件"
+            f"transport 只能是 {' / '.join(TRANSPORTS)}，实际为 {spec.transport!r}"
+        )
+    if spec.guarantee not in GUARANTEES:
+        errors.append(
+            f"guarantee 只能是 {' / '.join(GUARANTEES)}，实际为 {spec.guarantee!r}"
+        )
+    if spec.guarantee == GUARANTEE_RELIABLE and spec.transport in (
+        TRANSPORT_LOCAL,
+        TRANSPORT_NNG,
+    ):
+        errors.append("guarantee=reliable 时 transport 只能是 auto / redis")
+
+    needs_nng = spec.transport == TRANSPORT_NNG or (
+        spec.transport == TRANSPORT_AUTO and spec.guarantee == GUARANTEE_REALTIME
+    )
+    if needs_nng:
+        if not spec.pub_address.strip() and not spec.sub_address.strip():
+            errors.append(
+                "transport=nng 或 auto+realtime 时 pub_address / sub_address 至少填一个"
+            )
+        for label, address in (
+            ("pub_address", spec.pub_address),
+            ("sub_address", spec.sub_address),
+        ):
+            if address.strip() and "://" not in address:
+                errors.append(
+                    f"{label} 需要 scheme（如 tcp://127.0.0.1:5588）：{address!r}"
+                )
+
+    needs_redis = spec.transport == TRANSPORT_REDIS or (
+        spec.transport == TRANSPORT_AUTO and spec.guarantee == GUARANTEE_RELIABLE
+    )
+    redis_url = spec.redis_url.strip()
+    if needs_redis and not redis_url:
+        errors.append("transport=redis 或 auto+reliable 时 redis_url 不能为空")
+    if redis_url and not redis_url.startswith(("redis://", "rediss://")):
+        errors.append("redis_url 必须使用 redis:// 或 rediss:// scheme")
+
+    local_bus = spec.transport == TRANSPORT_LOCAL
+    if (
+        local_bus
+        and spec.execution == EXECUTION_EXTERNAL
+        and spec.mode == MODE_STREAMING
+    ):
+        errors.append(
+            "execution=external + transport=local 只支持 mode=tick：外部进程与引擎"
+            "不共享事件总线；需要流式请把 [transport] backend 改为 nng"
+        )
+    elif local_bus and spec.mode == MODE_STREAMING and spec.task_carrier == "process":
+        errors.append(
+            "mode=streaming + process 载体 + transport=local 收不到事件（主题在子进程里）；"
+            "请改用 mode=tick，或把 [transport] backend 改为 nng"
         )
     if not MIN_HEARTBEAT <= spec.heartbeat_interval <= MAX_HEARTBEAT:
         errors.append(
@@ -237,6 +374,18 @@ def validate(spec: ProjectSpec) -> list[str]:
     if not spec.python.strip():
         errors.append("python 不能为空")
 
+    if spec.resource not in RESOURCES:
+        errors.append(
+            f"资源类型只能是 {' / '.join(RESOURCES)}，实际为 {spec.resource!r}"
+        )
+    _check_topic(spec.input_topic, label="输入订阅消息名", errors=errors)
+    _check_topic(spec.output_topic, label="输出消息名", errors=errors)
+    if (
+        spec.input_topic.strip()
+        and spec.input_topic.strip() == spec.output_topic.strip()
+    ):
+        errors.append(f"输入订阅消息名与输出消息名不能相同（都是 {spec.input_topic}）")
+
     return errors
 
 
@@ -247,10 +396,10 @@ def validate_target(spec: ProjectSpec) -> list[str]:
     if root.exists() and not root.is_dir():
         errors.append(f"目标路径已存在且不是目录：{root}")
     elif root.is_dir() and not spec.overwrite:
-        # 有 project.cfg 说明是本工具建的项目目录：允许「增量补全」，不报非空
-        has_marker = (root / SCAFFOLD_MARKER).is_file()
+        # 有本类型的配置文件说明是本工具建的目录：允许「增量补全」，不报非空
+        has_marker = (root / spec.config_name).is_file()
         leftovers = [
-            item.name for item in root.iterdir() if item.name != SCAFFOLD_MARKER
+            item.name for item in root.iterdir() if item.name != spec.config_name
         ]
         if leftovers and not has_marker:
             errors.append(
@@ -279,15 +428,30 @@ __all__ = [
     "EXECUTIONS",
     "EXECUTION_EXTERNAL",
     "EXECUTION_INLINE",
+    "GUARANTEES",
+    "GUARANTEE_REALTIME",
+    "GUARANTEE_RELIABLE",
     "MAX_HEARTBEAT",
     "MAX_INTERVAL",
+    "MAX_TOPIC_LENGTH",
     "MIN_HEARTBEAT",
     "MIN_INTERVAL",
     "MODES",
     "MODE_STREAMING",
     "MODE_TICK",
+    "RESOURCES",
+    "RESOURCE_CONFIG_NAMES",
+    "RESOURCE_EXECUTIONS",
+    "RESOURCE_MODULE",
+    "RESOURCE_PACKAGE_DIRS",
+    "RESOURCE_PROJECT",
+    "RESOURCE_TASK",
+    "TRANSPORTS",
+    "TRANSPORT_AUTO",
+    "TRANSPORT_LOCAL",
+    "TRANSPORT_NNG",
+    "TRANSPORT_REDIS",
     "ProjectSpec",
-    "SCAFFOLD_MARKER",
     "ScaffoldError",
     "TaskEntry",
     "preflight_warnings",

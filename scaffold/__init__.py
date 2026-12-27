@@ -1,10 +1,10 @@
-"""外部任务子项目脚手架：一条命令生成可被 task_engine 直接加载的项目。
+"""资源脚手架：一条命令生成可被 task_engine 直接加载的 project / module / task。
 
 对外入口（推荐走引擎 CLI）::
 
-    python cli.py new-project --init-config      # 写出带注释的配置模板
-    python cli.py new-project --name demo        # 纯命令行参数
-    python cli.py new-project --config project.cfg   # 配置文件 + 命令行覆盖
+    python cli.py create project --name demo   # 独立进程运行
+    python cli.py create module  --name demo   # 依附引擎现有进程
+    python cli.py create task    --name demo   # 内置引擎，载体动态决策
 
 也可以直接::
 

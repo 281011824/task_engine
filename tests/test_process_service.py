@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -72,6 +73,27 @@ class QuickTask(ThreadService):
     finally:
         svc.stop()
     assert svc.alive is False
+
+
+def test_future_timed_task_does_not_run_on_process_wakeup() -> None:
+    # 目标窗口固定在约两分钟后；旧实现启动即执行，60 秒唤醒还会重复执行。
+    now = datetime.now()
+    svc = ProcessService(
+        name="future-timed",
+        class_path="task_engine.tasks.timed_task.TimedTask",
+        kwargs={"schedule": "hourly", "minute_offset": (now.minute + 2) % 60},
+        idle_seconds=0.1,
+        start_timeout=20.0,
+        heartbeat_timeout=20.0,
+        log_level=logging.WARNING,
+    )
+    try:
+        assert svc.start() is True
+        time.sleep(0.6)
+        assert svc.snapshot()["runs"] == 0
+        assert svc.snapshot()["last_result"] is None
+    finally:
+        svc.stop()
 
 
 def test_crashed_child_is_restarted(tmp_path: Path) -> None:

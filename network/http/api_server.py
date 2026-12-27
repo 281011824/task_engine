@@ -36,7 +36,11 @@
     POST   /api/v1/external/tasks/{id}/heartbeat     心跳 + 回传 runs/errors/last_result
     GET    /api/v1/external/tasks                    全部外部任务（含 lost 判定）
     GET    /api/v1/external/tasks/{id}               单个外部任务
-    GET    /api/v1/external/tasks/{id}/commands      拉取并清空待执行指令
+    GET    /api/v1/external/tasks/{id}/commands      租出待执行/待重投指令
+    GET    /api/v1/external/tasks/{id}/commands/{command_id}
+                                                     查询投递与执行结果
+    POST   /api/v1/external/tasks/{id}/commands/{command_id}/ack
+                                                     ACK + 回传执行结果
     POST   /api/v1/external/tasks/{id}/pause|resume|terminate|stop
     DELETE /api/v1/external/tasks/{id}               注销租约
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -57,6 +61,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 from task_engine.core.coordination.models import (
     TASK_STATUS_ACTIVE,
@@ -65,6 +70,10 @@ from task_engine.core.coordination.models import (
 )
 from task_engine.core.events import utc_ms_now
 from task_engine.core.external import (
+    ExternalCommandConflict,
+    ExternalCommandExpired,
+    ExternalCommandNotFound,
+    ExternalLeaseStale,
     ExternalTaskError,
     ExternalTaskExists,
     ExternalTaskNotFound,
@@ -80,6 +89,7 @@ from task_engine.core.task_levels import (
     normalize_level,
     priority_for_level,
 )
+from task_engine.network.messaging.dataplane import parse_report
 
 from ...core.base import ThreadService
 
@@ -175,6 +185,7 @@ class APIServer:
         engine_info: dict[str, Any] | None = None,
         engine_control: dict[str, Any] | None = None,
         service_control: dict[str, Any] | None = None,
+        security: Any = None,
     ) -> None:
         self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
         # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），写错直接拒绝启动
@@ -218,6 +229,8 @@ class APIServer:
             if job_store is not None
             else None
         )
+        # L-P1-02：最近一次停机的排空结果（None = 未停机；drained=False 表示有任务被放弃写回）
+        self._job_stop_report: Any = None
         self._host = host
         self._port = port
         self._actual_port = 0
@@ -225,6 +238,12 @@ class APIServer:
         self._preload_modules = preload_modules or ["task_engine.tasks"]
         self._task_manager = task_manager  # 可选 — 运行时任务状态管理
         self._auth_token = auth_token  # 🔒 鉴权 token：空串 = 禁用（开发态兼容）
+        # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计；None = 未启用（显式告警）
+        self._security = security
+        if security is None:
+            logger.warning(
+                "APIServer: security gate disabled — RBAC/approval/audit not enforced"
+            )
         self._registry = registry  # 可选 — 热发现注册表（动态任务类型）
         # 🆕 多实例协调：store 非空即进入"期望状态"模式，写操作走 CAS desired
         self._store = store
@@ -284,6 +303,49 @@ class APIServer:
                 # 恒时比较，避免通过响应时间逐字节猜 token（本地/内网风险 LOW，但零成本）
                 return hmac.compare_digest(header_val, token)
 
+            def _request_token(self) -> str:
+                """取请求携带的 token（X-API-Token 优先，其次 Bearer）。"""
+                token = self.headers.get("X-API-Token") or ""
+                if token:
+                    return token
+                auth = self.headers.get("Authorization", "")
+                return auth[7:] if auth.startswith("Bearer ") else ""
+
+            def _guard(self, path: str, method: str) -> bool:
+                """鉴权 + RBAC + 审批 + 审计的单一入口；返回是否放行。
+
+                - 未配置 ``security``：保持旧的单 token 行为（兼容）；
+                - 已配置：主体由 token 映射解析，未知 token 一律 401；
+                  角色不足或审批无效一律 403 并写审计。
+                """
+                gate = server_ref._security
+                if gate is None:
+                    if path.startswith("/api/v1/") and not self._is_authenticated():
+                        self._send_auth_required()
+                        return False
+                    return True
+                decision = gate.evaluate(
+                    method=method,
+                    path=path,
+                    token=self._request_token(),
+                    approval_id=self.headers.get("X-Approval-Id", ""),
+                    target=path,
+                )
+                if decision.allowed:
+                    return True
+                if decision.status == 401:
+                    self._send_auth_required()
+                else:
+                    self._send_json(
+                        403,
+                        {
+                            "error": "forbidden",
+                            "action": decision.action,
+                            "reason": decision.reason,
+                        },
+                    )
+                return False
+
             def _send_auth_required(self) -> None:
                 self._send_json(401, {"error": "authentication required"})
 
@@ -330,12 +392,13 @@ class APIServer:
 
                 # 🔒 H-2 修复：读接口同样需要鉴权（防止 last_result / 任务结果泄露）
                 #    仅保留 /api /api/v1 /api/v1/ 三个无数据的发现入口公开
-                if (
-                    path.startswith("/api/v1/")
-                    and path != "/api/v1/"
-                    and not self._is_authenticated()
-                ):
-                    self._send_auth_required()
+                if path.startswith("/api/v1/") and path != "/api/v1/":
+                    if not self._guard(path, "GET"):
+                        return
+
+                # /api/v1/audit → 审计事件 + 链完整性（需要 approver 及以上）
+                if path == "/api/v1/audit":
+                    server_ref._handle_audit(self)
                     return
 
                 # /api/v1/workers → Worker 池视图（Phase 2）
@@ -527,6 +590,11 @@ class APIServer:
                         server_ref._handle_external_commands(
                             self, rest[: -len("/commands")]
                         )
+                    elif "/commands/" in rest:
+                        task_id, command_id = rest.split("/commands/", 1)
+                        server_ref._handle_external_command_detail(
+                            self, task_id, command_id
+                        )
                     else:
                         server_ref._handle_external_detail(self, rest)
 
@@ -584,9 +652,8 @@ class APIServer:
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
 
-                # 🔒 State-changing endpoint — auth required
-                if path.startswith("/api/v1/") and not self._is_authenticated():
-                    self._send_auth_required()
+                # 🔒 State-changing endpoint — auth + RBAC + approval + audit
+                if path.startswith("/api/v1/") and not self._guard(path, "POST"):
                     return
 
                 # 业务扩展路由（自行读取 body）；未命中再走内置路由
@@ -630,6 +697,18 @@ class APIServer:
                             self, rest[: -len("/heartbeat")], payload
                         )
                         return
+                    if "/commands/" in rest and rest.endswith("/ack"):
+                        task_id, command_id = rest[: -len("/ack")].split(
+                            "/commands/", 1
+                        )
+                        ok, payload = self._read_json()
+                        if not ok:
+                            self._send_json(400, payload)
+                            return
+                        server_ref._handle_external_command_ack(
+                            self, task_id, command_id, payload
+                        )
+                        return
                     for suffix, command in (
                         ("/pause", "pause"),
                         ("/resume", "resume"),
@@ -637,8 +716,12 @@ class APIServer:
                         ("/stop", "stop"),
                     ):
                         if rest.endswith(suffix):
+                            ok, payload = self._read_json_optional()
+                            if not ok:
+                                self._send_json(400, payload)
+                                return
                             server_ref._handle_external_control(
-                                self, rest[: -len(suffix)], command
+                                self, rest[: -len(suffix)], command, payload
                             )
                             return
 
@@ -883,9 +966,8 @@ class APIServer:
             def do_DELETE(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
 
-                # 🔒 State-changing endpoint — auth required
-                if path.startswith("/api/v1/") and not self._is_authenticated():
-                    self._send_auth_required()
+                # 🔒 State-changing endpoint — auth + RBAC + approval + audit
+                if path.startswith("/api/v1/") and not self._guard(path, "DELETE"):
                     return
 
                 if path.startswith("/api/v1/external/tasks/"):
@@ -941,9 +1023,19 @@ class APIServer:
     def stop(self) -> None:
         """M-2：有界等待在跑任务，取消排队任务，未完成统一标记 error，避免挂死退出。"""
         self._stop_event.set()  # 让 SSE 连接在 1s 内退出循环
-        # Phase 3：停止领取新任务；在跑任务保留租约，重启后按 at-least-once 恢复
+        # Phase 3 / L-P1-02：先停领取，再按 drain_timeout 排空在跑任务；
+        # 超时则把被放弃的 job 显式记录出来（租约保留，重启按 at-least-once 恢复），
+        # 调用方据此知道此刻是否已可以安全关闭持久队列。
         if self._job_runner is not None:
-            self._job_runner.stop()
+            report = self._job_runner.stop()
+            self._job_stop_report = report
+            if not report.drained:
+                logger.error(
+                    "APIServer.stop: job queue 未排空（%d 个任务仍在执行：%s）；"
+                    "租约保留，重启后按 at-least-once 恢复",
+                    len(report.abandoned),
+                    ",".join(job_id[:8] for job_id in report.abandoned),
+                )
         # 不再 wait=True——阻塞型 run_once 会让进程永远退不出去
         self._executor.shutdown(wait=False, cancel_futures=True)
         with self._inflight_lock:
@@ -1225,7 +1317,7 @@ class APIServer:
         if self._config_store is None:
             handler._send_json(404, {"error": "config store not configured"})
             return
-        raw = self._config_store.load_task_raw(name)
+        raw = self._config_store.load_task_raw(name, redact_sensitive=True)
         if raw is None:
             handler._send_json(404, {"error": "task config not found", "name": name})
             return
@@ -1336,7 +1428,7 @@ class APIServer:
 
     def _handle_external_commands(self, handler, task_id: str) -> None:
         try:
-            commands = self._external.pop_commands(task_id)
+            deliveries = self._external.pull_commands(task_id)
         except ExternalTaskNotFound:
             handler._send_json(
                 404,
@@ -1347,7 +1439,92 @@ class APIServer:
                 },
             )
             return
-        handler._send_json(200, {"task_id": task_id, "commands": commands})
+        for item in deliveries:
+            self._audit_external_command(
+                handler,
+                action="external:command:deliver",
+                task_id=task_id,
+                detail={
+                    "command_id": item["command_id"],
+                    "command": item["command"],
+                    "deliveries": item["deliveries"],
+                    "expires_at": item["expires_at"],
+                },
+            )
+        handler._send_json(
+            200,
+            {
+                "task_id": task_id,
+                # 旧客户端仍可读 commands；新客户端必须使用 deliveries + ACK。
+                "commands": [item["command"] for item in deliveries],
+                "deliveries": deliveries,
+            },
+        )
+
+    def _handle_external_command_detail(
+        self, handler, task_id: str, command_id: str
+    ) -> None:
+        try:
+            record = self._external.get_command(task_id, command_id)
+        except (ExternalTaskNotFound, ExternalCommandNotFound):
+            handler._send_json(
+                404,
+                {
+                    "error": "external command not found",
+                    "task_id": task_id,
+                    "command_id": command_id,
+                },
+            )
+            return
+        handler._send_json(200, record)
+
+    def _handle_external_command_ack(
+        self, handler, task_id: str, command_id: str, payload: dict
+    ) -> None:
+        if not isinstance(payload, dict):
+            handler._send_json(400, {"error": "payload must be a JSON object"})
+            return
+        error = payload.get("error")
+        if error is not None and not isinstance(error, str):
+            handler._send_json(400, {"error": "error must be a string"})
+            return
+        try:
+            record = self._external.ack_command(
+                task_id,
+                command_id,
+                outcome=payload.get("outcome"),
+                result=payload.get("result"),
+                error=error,
+            )
+        except (ExternalTaskNotFound, ExternalCommandNotFound):
+            handler._send_json(
+                404,
+                {
+                    "error": "external command not found",
+                    "task_id": task_id,
+                    "command_id": command_id,
+                },
+            )
+            return
+        except (ExternalCommandConflict, ExternalCommandExpired) as exc:
+            handler._send_json(409, {"error": str(exc)})
+            return
+        except ExternalTaskError as exc:
+            handler._send_json(400, {"error": str(exc)})
+            return
+        self._audit_external_command(
+            handler,
+            action="external:command:ack",
+            task_id=task_id,
+            detail={
+                "command_id": command_id,
+                "command_outcome": record["outcome"],
+                "result": record["result"],
+                "error": record["error"],
+                "ack_replayed": record["ack_replayed"],
+            },
+        )
+        handler._send_json(200, record)
 
     def _handle_external_register(self, handler, payload: dict) -> None:
         if not isinstance(payload, dict):
@@ -1394,6 +1571,24 @@ class APIServer:
         if status is not None and not isinstance(status, str):
             handler._send_json(400, {"error": "status must be a string"})
             return
+        generation = body.get("generation")
+        if generation is not None and (
+            isinstance(generation, bool) or not isinstance(generation, int)
+        ):
+            handler._send_json(400, {"error": "generation must be an integer"})
+            return
+        messaging = body.get("messaging")
+        if messaging is not None:
+            try:
+                messaging = parse_report(messaging)
+            except ValueError as exc:
+                handler._send_json(400, {"error": str(exc)})
+                return
+            if generation is None:
+                handler._send_json(
+                    400, {"error": "messaging requires generation（目标代际）"}
+                )
+                return
         try:
             record = self._external.heartbeat(
                 task_id,
@@ -1401,6 +1596,8 @@ class APIServer:
                 runs=body.get("runs"),
                 errors=body.get("errors"),
                 last_result=body.get("last_result"),
+                generation=generation,
+                messaging=messaging,
             )
         except ExternalTaskNotFound:
             handler._send_json(
@@ -1412,24 +1609,73 @@ class APIServer:
                 },
             )
             return
+        except ExternalLeaseStale as exc:
+            handler._send_json(409, {"error": str(exc)})
+            return
         except (ExternalTaskError, TypeError, ValueError) as exc:
             handler._send_json(400, {"error": str(exc)})
             return
         handler._send_json(200, record)
 
-    def _handle_external_control(self, handler, task_id: str, command: str) -> None:
+    def _handle_external_control(
+        self, handler, task_id: str, command: str, payload: dict
+    ) -> None:
+        if not isinstance(payload, dict):
+            handler._send_json(400, {"error": "payload must be a JSON object"})
+            return
+        command_id = payload.get("command_id")
+        if command_id is not None and not isinstance(command_id, str):
+            handler._send_json(400, {"error": "command_id must be a string"})
+            return
         try:
-            record = self._external.enqueue_command(task_id, command)
+            record = self._external.enqueue_command(
+                task_id, command, command_id=command_id
+            )
         except ExternalTaskNotFound:
             handler._send_json(
                 404, {"error": "external task not found", "task_id": task_id}
             )
             return
+        except ExternalCommandConflict as exc:
+            handler._send_json(409, {"error": str(exc)})
+            return
         except ExternalTaskError as exc:
             handler._send_json(400, {"error": str(exc)})
             return
-        logger.info("external task %s queued command %s", task_id, command)
+        command_record = record["command"]
+        self._audit_external_command(
+            handler,
+            action="external:command:enqueue",
+            task_id=task_id,
+            detail={
+                "command_id": command_record["command_id"],
+                "command": command_record["command"],
+                "created_at": command_record["created_at"],
+                "expires_at": command_record["expires_at"],
+                "replayed": record["replayed"],
+            },
+        )
+        logger.info(
+            "external task %s queued command %s (%s)",
+            task_id,
+            command,
+            command_record["command_id"],
+        )
         handler._send_json(202, record)
+
+    def _audit_external_command(
+        self, handler, *, action: str, task_id: str, detail: dict
+    ) -> None:
+        gate = self._security
+        if gate is None:
+            return
+        gate.record_event(
+            token=handler._request_token(),
+            action=action,
+            target=f"/api/v1/external/tasks/{task_id}/commands/{detail['command_id']}",
+            outcome="allowed",
+            detail=detail,
+        )
 
     def _handle_external_delete(self, handler, task_id: str) -> None:
         if not task_id:
@@ -1441,6 +1687,33 @@ class APIServer:
             )
             return
         handler._send_json(200, {"task_id": task_id, "status": "unregistered"})
+
+    def _handle_audit(self, handler) -> None:
+        """GET /api/v1/audit — 审计事件 + 哈希链完整性（统一观测入口）。"""
+        gate = self._security
+        if gate is None:
+            handler._send_json(
+                501,
+                {
+                    "error": "security gate not configured",
+                    "hint": "start engine with --rbac to enable RBAC/approval/audit",
+                },
+            )
+            return
+        query = parse_qs(handler.path.split("?", 1)[1] if "?" in handler.path else "")
+        try:
+            limit = int(query.get("limit", ["100"])[0])
+        except ValueError:
+            limit = 100
+        action = query.get("action", [None])[0]
+        actor = query.get("actor", [None])[0]
+        handler._send_json(
+            200,
+            {
+                "events": gate.audit_events(limit=limit, action=action, actor=actor),
+                "stats": gate.audit_stats(),
+            },
+        )
 
     def _handle_workers(self, handler) -> None:
         """GET /api/v1/workers — Worker 池视图。"""

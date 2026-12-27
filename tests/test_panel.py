@@ -128,6 +128,31 @@ def test_panel_page_is_served(panel_api) -> None:
     assert "/api/v1/panel/state" in body
 
 
+def test_config_endpoints_never_echo_secrets(panel_api) -> None:
+    """SEC-P1-01：面板/配置读接口不得回显 token 与连接串密码。"""
+    base, store, _events = panel_api
+    (store.root / "engine.json").write_text(
+        json.dumps(
+            {
+                "server": {"auth_token": "tok-panel-secret"},
+                "coordination": {"redis_url": "redis://:s3cret@127.0.0.1:6379/0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for path in (
+        "/api/v1/config",
+        "/api/v1/panel/state",
+        "/api/v1/config/tasks/panel_task",
+    ):
+        status, payload = _call("GET", f"{base}{path}")
+        assert status == 200, path
+        text = json.dumps(payload, ensure_ascii=False)
+        assert "tok-panel-secret" not in text, path
+        assert "s3cret" not in text, path
+
+
 def test_panel_state_aggregates_engine_services_and_config(panel_api) -> None:
     base, store, _events = panel_api
 

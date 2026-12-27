@@ -1,7 +1,11 @@
 """周期任务基类：把「调度细节」与「业务 tick()」隔开。
 
-继承它只需实现 ``tick()``：返回值自动写进引擎的 ``last_result``，
-执行周期来自 ``config.Settings.tick_interval``。
+一轮完整流程由工作流组装，任务只负责中间的计算：
+
+    input（订阅输入） → tasks.tick()（业务计算） → output（发布输出）
+
+继承它只需实现 ``tick(records)``；``records`` 是本轮从输入订阅拉到的事件
+（可能为空列表），返回值自动落库、发布并写进引擎的 ``last_result``。
 """
 
 from __future__ import annotations
@@ -11,11 +15,13 @@ from typing import Any
 
 from task_engine import ThreadService
 
+from {{name}}.data.models import Record
 from {{name}}.services import runtime
+from {{name}}.workflow.pipeline import get_pipeline
 
 
 class IntervalTask(ThreadService, ABC):
-    """每 ``tick_interval`` 秒执行一次。"""
+    """每 ``tick_interval`` 秒执行一次，每次都是「输入 → 计算 → 输出」一轮。"""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -27,7 +33,9 @@ class IntervalTask(ThreadService, ABC):
 
     def run_once(self) -> dict[str, Any]:
         self._ticks += 1
-        payload = self.tick()
+        # 工作流保证顺序：先取输入，再算，最后落库 + 发布
+        record = get_pipeline().run_cycle(self.name, self.tick)
+        payload = record.payload
         payload.setdefault("task", self.name)
         payload.setdefault("tick", self._ticks)
         runtime.mark_run(self.name)
@@ -37,8 +45,8 @@ class IntervalTask(ThreadService, ABC):
         return payload
 
     @abstractmethod
-    def tick(self) -> dict[str, Any]:
-        """一轮业务逻辑；返回值必须可被 JSON 序列化。"""
+    def tick(self, records: list[Record]) -> dict[str, Any]:
+        """一轮业务逻辑；``records`` 是本轮输入事件，返回值必须可 JSON 序列化。"""
 
     def status(self) -> dict[str, Any]:
         return {"mode": "tick", "ticks": self._ticks}

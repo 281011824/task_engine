@@ -1,4 +1,4 @@
-"""pytest 夹具：注入搜索路径（本项目 + 引擎），每个用例前后重置运行时。"""
+"""pytest 夹具：注入搜索路径（本项目 + 引擎），每个用例前后重置运行时与工作流。"""
 
 from __future__ import annotations
 
@@ -14,11 +14,40 @@ for _path in (str(ENGINE_PARENT), str(PROJECT_ROOT.parent)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from task_engine.network.messaging.adapters.nng import LocalAdapter  # noqa: E402
+from task_engine.network.messaging.policy import REDIS_CAPABILITIES  # noqa: E402
+
 from {{name}}.services import runtime  # noqa: E402
+from {{name}}.services import transport as transport_service  # noqa: E402
+from {{name}}.services.transport import reset_transport  # noqa: E402
+from {{name}}.workflow.pipeline import reset_pipeline  # noqa: E402
+
+
+class _ReliableLocalAdapter(LocalAdapter):
+    """测试用内存适配器：声明 Redis 能力，不要求开发机启动 Redis。"""
+
+    backend = "redis"
+    capabilities = REDIS_CAPABILITIES
+
+
+_CREATE_BUS = transport_service.create_bus
+
+
+def _create_test_bus(raw: dict) -> object:
+    return _CREATE_BUS(raw, adapters={"redis": _ReliableLocalAdapter()})
 
 
 @pytest.fixture(autouse=True)
-def clean_runtime() -> Iterator[None]:
+def clean_runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     runtime.reset()
+    reset_pipeline()
+    reset_transport()
+    settings = runtime.settings()
+    if settings.transport == "redis" or (
+        settings.transport == "auto" and settings.guarantee == "reliable"
+    ):
+        monkeypatch.setattr(transport_service, "create_bus", _create_test_bus)
     yield
+    reset_pipeline()
+    reset_transport()
     runtime.reset()

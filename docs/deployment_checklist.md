@@ -18,7 +18,7 @@ cd $ENGINE
 | # | 检查项 | 命令 | 通过标准 |
 |---|---|---|---|
 | 1.1 | Lint | `$PY -m ruff check .` | `All checks passed!` |
-| 1.2 | 全量测试 | `PYTHONPATH=/opt/plugins $PY -m pytest -q` | 0 failed（`redis not available` 的 skip 属正常） |
+| 1.2 | 统一质量门禁 | `TASK_ENGINE_TEST_REDIS_URL=... $PY scripts/quality_gate.py` | 退出码 0；0 failed，金融/核心测试不得 skip |
 | 1.3 | 类型门禁（core 增量） | `$PY scripts/type_gate.py` | 退出码 0，无 `✗` 行 |
 | 1.4 | 审计脚本类型 | `$PY -m mypy` | `Success: no issues found` |
 | 1.5 | 语法编译 | `$PY -m compileall -q core network tasks run.py cli.py` | 无输出 |

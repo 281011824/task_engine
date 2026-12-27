@@ -1,159 +1,485 @@
-"""任务 6 — 定时任务（cron-like 或 固定间隔）。
+"""任务 6 — 定时任务（cron-like 或固定间隔）。
 
-两种模式：
-  ① cron-like — 在整分钟 / 整点 / 特定时间点触发（schedule 枚举）
-  ② 固定间隔 — 每 interval 秒跑一次，永不停止（interval 参数）
-
-零外部依赖（只用 datetime）。
+调度语义：
+- 执行循环先询问 ``_should_execute``，未到期只等待，不执行业务；
+- 每小时/每天选择最近的未来窗口，不跳过尚未到达的当次窗口；
+- 进程或暂停导致错过多个窗口时，按 ``misfire_policy`` 处理：
+  ``collapse_to_latest``（默认）跳过旧窗口、只执行最近一个已到期窗口；
+  ``skip`` 跳过所有错过窗口只执行当前；
+  ``backfill`` 逐个补跑所有错过窗口（每个独立幂等）；
+- 配置 ``ledger_path`` 时用持久窗口台账保证跨重启 exactly-once；
+  未配置时仅进程内去重，日志显式告警；
+- 显式 ``timezone`` 时用 ``zoneinfo`` 处理 DST：跳过的窗口不产生 fire_id，
+  重复的窗口以 UTC offset 区分；
+- ``deadline_seconds`` 过期的窗口标为 ``skipped`` 并计数，不静默丢弃。
 """
 
 from __future__ import annotations
 
-import time
+import logging
+import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
-from task_engine import ThreadService
+from task_engine import TaskParams, ThreadService
+from task_engine.core.scheduling import WindowLedger
+
+log = logging.getLogger(__name__)
 
 
-# cron-like 触发频率枚举
 class Schedule:
-    EVERY_MINUTE = "every_minute"  # 整分钟 :00
-    EVERY_5_MINUTES = "every_5_minutes"  # :00, :05, :10, ...
-    HOURLY = "hourly"  # 整点 HH:00:00
-    DAILY = "daily"  # 每天 00:00:00
+    EVERY_MINUTE = "every_minute"
+    EVERY_5_MINUTES = "every_5_minutes"
+    HOURLY = "hourly"
+    DAILY = "daily"
+
+
+class MisfirePolicy:
+    COLLAPSE = "collapse_to_latest"
+    SKIP = "skip"
+    BACKFILL = "backfill"
+
+
+@dataclass(frozen=True)
+class TimedParams(TaskParams):
+    schedule: str = Schedule.EVERY_MINUTE
+    custom_hour: int = 0
+    custom_minute: int = 0
+    minute_offset: int = 0
+    min_trigger_gap: float = 5.0
+    interval: float | None = None
+    label: str = "timed"
+    timezone: str | None = None
+    deadline_seconds: float | None = None
+    misfire_policy: str = MisfirePolicy.COLLAPSE
+    ledger_path: str | None = None
+
+    def __post_init__(self) -> None:
+        schedules = {
+            "",
+            Schedule.EVERY_MINUTE,
+            Schedule.EVERY_5_MINUTES,
+            Schedule.HOURLY,
+            Schedule.DAILY,
+        }
+        if self.schedule not in schedules:
+            raise ValueError(f"unsupported schedule: {self.schedule}")
+        if self.interval is not None and self.interval <= 0:
+            raise ValueError("interval must be > 0")
+        if not 0 <= self.custom_hour <= 23:
+            raise ValueError("custom_hour must be between 0 and 23")
+        if not 0 <= self.custom_minute <= 59:
+            raise ValueError("custom_minute must be between 0 and 59")
+        if not 0 <= self.minute_offset <= 59:
+            raise ValueError("minute_offset must be between 0 and 59")
+        if self.min_trigger_gap < 0:
+            raise ValueError("min_trigger_gap must be >= 0")
+        if not self.label:
+            raise ValueError("label must not be empty")
+        if self.deadline_seconds is not None and self.deadline_seconds <= 0:
+            raise ValueError("deadline_seconds must be > 0")
+        policies = {MisfirePolicy.COLLAPSE, MisfirePolicy.SKIP, MisfirePolicy.BACKFILL}
+        if self.misfire_policy not in policies:
+            raise ValueError(f"unsupported misfire_policy: {self.misfire_policy}")
+        if self.timezone is not None:
+            try:
+                import zoneinfo
+
+                zoneinfo.ZoneInfo(self.timezone)
+            except Exception as exc:
+                raise ValueError(f"invalid timezone {self.timezone!r}: {exc}") from exc
 
 
 class TimedTask(ThreadService):
-    """定时任务 — 两种模式合一。
-
-    用法 A — cron-like（默认）::
-
-        TimedTask(schedule=Schedule.EVERY_MINUTE)   # 每整分钟触发一次
-        TimedTask(schedule=Schedule.HOURLY, minute_offset=30)  # 每小时 :30 分
-        TimedTask(schedule=Schedule.DAILY, custom_hour=3)      # 每天凌晨 3 点
-
-    用法 B — 固定间隔不停跑::
-
-        TimedTask(interval=2.0)                      # 每 2 秒跑一次
-        TimedTask(interval=10.0, label="heartbeat") # 监控心跳，每 10 秒
-    """
+    """通用定时任务：固定间隔或按点触发，到点返回触发时间戳。"""
 
     name = "timed"
+    params_schema = TimedParams
 
-    def __init__(
-        self,
-        *,
-        # ---- cron-like 参数 ----
-        schedule: str = Schedule.EVERY_MINUTE,
-        custom_hour: int = 0,  # daily 时指定小时
-        minute_offset: int = 0,  # hourly 时指定分钟偏移
-        min_trigger_gap: float = 5.0,  # 防重复触发阈值（秒）
-        # ---- 固定间隔参数 ----
-        interval: float | None = None,  # 不为 None 时 → 固定间隔模式
-        # ---- 通用 ----
-        label: str = "timed",  # 标识，last_result / 日志里用
-        **kwargs,
-    ):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        params = self.params
+        if not isinstance(params, TimedParams):
+            raise TypeError("timed requires params_schema=TimedParams")
+        self._interval = params.interval
+        self._schedule = params.schedule
+        self._custom_hour = params.custom_hour
+        self._custom_minute = params.custom_minute
+        self._minute_offset = params.minute_offset
+        self._label = params.label
+        self._timezone_name = params.timezone
+        self._tz = None
+        if self._timezone_name is not None:
+            import zoneinfo
 
-        self._interval = interval  # None → cron-like, 有值 → 固定间隔
-        self._schedule = schedule
-        self._custom_hour = custom_hour
-        self._minute_offset = minute_offset
-        self._min_trigger_gap = min_trigger_gap
-        self._label = label
-
-        # 固定间隔模式自动把防重复阈值设为 interval 本身（确保每轮都跑）
-        if self._interval is not None:
-            self._min_trigger_gap = max(self._interval, 0.05)
-
-        self._last_trigger_ts: float | None = None
-        self._trigger_count = 0
-
-    # ------------------------------------------------------------- 调度核心
-    def _next_trigger(self) -> datetime:
-        """计算 cron-like 模式下的下一个触发时刻。"""
-        now = datetime.now().replace(microsecond=0)
-
-        if self._schedule == Schedule.EVERY_MINUTE:
-            next_t = now.replace(second=0) + timedelta(minutes=1)
-        elif self._schedule == Schedule.EVERY_5_MINUTES:
-            bucket = (now.minute // 5 + 1) * 5
-            next_t = now.replace(minute=bucket % 60, second=0)
-            if bucket >= 60:
-                next_t += timedelta(hours=1)
-        elif self._schedule == Schedule.HOURLY:
-            next_t = now.replace(minute=self._minute_offset, second=0) + timedelta(
-                hours=1
-            )
-        elif self._schedule == Schedule.DAILY:
-            next_t = now.replace(
-                hour=self._custom_hour, minute=0, second=0
-            ) + timedelta(days=1)
-        else:
-            next_t = now.replace(second=0) + timedelta(minutes=1)
-
-        return next_t
-
-    # ------------------------------------------------------------- idle_seconds
-    def idle_seconds(self) -> float:
-        """决定下一次 run_once 之前 sleep 多久。
-
-        固定间隔模式 → 直接返回 interval
-        cron-like 模式 → 返回"到下一个触发时刻还有多少秒"（最小 0.5s 防空转）
-        """
-        if self._interval is not None:
-            return max(self._interval, 0.05)
-        next_t = self._next_trigger()
-        return max((next_t - datetime.now()).total_seconds(), 0.5)
-
-    # ------------------------------------------------------------- 执行
-    def run_once(self):
-        """每次引擎 wake 都会调用；内部判断是否真到了触发条件。"""
-        now_ts = time.time()
-
-        # cron-like 模式才有"防重复触发"检查；固定间隔模式 interval 本身就保证了
-        if self._interval is None and self._last_trigger_ts is not None:
-            elapsed = now_ts - self._last_trigger_ts
-            if elapsed < self._min_trigger_gap:
-                self.logger.debug(
-                    "timed[%s]: skip (last_trigger=%.0fs ago)", self._label, elapsed
+            self._tz = zoneinfo.ZoneInfo(self._timezone_name)
+        self._deadline_seconds = params.deadline_seconds
+        self._misfire_policy = params.misfire_policy
+        self._ledger: WindowLedger | None = None
+        if params.ledger_path is not None:
+            try:
+                self._ledger = WindowLedger(params.ledger_path)
+                self.logger.info(
+                    "timed_task: persistent window ledger %s (task=%s)",
+                    self._ledger.path,
+                    self._task_key,
                 )
-                return
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                raise RuntimeError(
+                    f"timed_task: cannot open window ledger at {params.ledger_path}: {exc}"
+                ) from exc
+        else:
+            self.logger.warning(
+                "timed_task: no ledger_path — cross-restart exactly-once not guaranteed"
+            )
 
-        # 真正触发
-        self._last_trigger_ts = now_ts
+        self._trigger_count = 0
+        self._next_fire_at: datetime | None = None
+        self._pending_fire_id: str | None = None
+        self._pending_missed = 0
+        self._pending_backfill: list[str] = []
+        self._last_fire_id: str | None = None
+        self._missed_windows = 0
+        self._skipped_windows = 0
+        self._reset_schedule(self._now())
+
+    # ------------------------------------------------------------ 时间基准
+    def _now(self) -> datetime:
+        if self._tz is not None:
+            return datetime.now(self._tz)
+        return datetime.now()
+
+    def _window_iso(self, dt: datetime) -> str:
+        """窗口键：带时区信息（如有时），保证 DST 重复窗口可区分。"""
+        return dt.isoformat(timespec="milliseconds")
+
+    def _is_valid_local(self, dt: datetime) -> bool:
+        """检测本地时间是否真实存在（DST 跳过的窗口不存在）。"""
+        if self._tz is None or dt.tzinfo is None:
+            return True
+        from datetime import timezone as _tz_utc
+
+        utc = dt.astimezone(_tz_utc.utc)
+        back = utc.astimezone(self._tz)
+        return back.replace(tzinfo=None) == dt.replace(tzinfo=None)
+
+    def _next_valid_window(
+        self, candidate: datetime, step_hours: float = 1.0
+    ) -> datetime:
+        """如果 candidate 在 DST 跳过的区间，向后推进到第一个存在的窗口。
+
+        步长取 ``min(step_hours, 1.0)``：DST 空隙最长 2 小时，用小时级步长就能
+        跨过“整段不存在的本地时间”。若按调度周期步进（例如 daily 的 24 小时），
+        02:30 落在空隙里会被直接推到第二天，等于整日不执行——对金融日切任务是
+        数据缺口，因此这里不跟随调度周期。
+        """
+        step = timedelta(hours=min(step_hours, 1.0))
+        result = candidate
+        # DST 跳过最多 2 小时；按最小步长计算最大迭代次数
+        max_iterations = max(48, int(2.0 / (step.total_seconds() / 3600.0)) + 2)
+        for _ in range(max_iterations):
+            if self._is_valid_local(result):
+                return result
+            result += step
+        # 理论上不应到达；fail-loud 而非返回不存在的时间
+        raise ValueError(f"cannot find valid local window after {candidate}")
+
+    # ------------------------------------------------------------ 窗口计算
+    def _reset_schedule(self, now: datetime) -> None:
+        self._next_fire_at = self._calculate_next_fire(now)
+        self._pending_fire_id = None
+        self._pending_missed = 0
+        self._pending_backfill = []
+
+    def _calculate_next_fire(self, now: datetime) -> datetime:
+        """选择严格晚于 now 的最近窗口。"""
+        if self._interval is not None:
+            return now + timedelta(seconds=self._interval)
+        if self._schedule == Schedule.EVERY_5_MINUTES:
+            minutes = 5 - (now.minute % 5)
+            candidate = now.replace(second=0, microsecond=0) + timedelta(
+                minutes=minutes
+            )
+            return self._next_valid_window(candidate, step_hours=5 / 60)
+        if self._schedule == Schedule.HOURLY:
+            candidate = now.replace(minute=self._minute_offset, second=0, microsecond=0)
+            if candidate <= now:
+                candidate += timedelta(hours=1)
+            return self._next_valid_window(candidate, step_hours=1.0)
+        if self._schedule == Schedule.DAILY:
+            candidate = now.replace(
+                hour=self._custom_hour,
+                minute=self._custom_minute,
+                second=0,
+                microsecond=0,
+            )
+            if candidate <= now:
+                candidate += timedelta(days=1)
+            return self._next_valid_window(candidate, step_hours=24.0)
+
+        # EVERY_MINUTE；空 schedule 且未指定 interval 保持整分钟兜底。
+        candidate = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        return self._next_valid_window(candidate, step_hours=1 / 60)
+
+    def _window_seconds(self) -> float:
+        if self._interval is not None:
+            return self._interval
+        return {
+            Schedule.EVERY_MINUTE: 60.0,
+            Schedule.EVERY_5_MINUTES: 300.0,
+            Schedule.HOURLY: 3600.0,
+            Schedule.DAILY: 86_400.0,
+        }.get(self._schedule, 60.0)
+
+    @property
+    def _task_key(self) -> str:
+        return f"{self.name}/{self._label}"
+
+    # ------------------------------------------------------------ 到期判定
+    def _should_execute(self) -> bool:
+        """到期才允许执行循环调用业务；未到期时不改变触发状态。"""
+        now = self._now()
+        if self._next_fire_at is None:
+            self._reset_schedule(now)
+        if self._next_fire_at is None or now < self._next_fire_at:
+            return False
+
+        scheduled = self._next_fire_at
+        step = self._window_seconds()
+        elapsed = max(0.0, (now - scheduled).total_seconds())
+        missed = int(elapsed // step)
+
+        # 收集所有已到期窗口（从最早到最近）
+        due_windows: list[datetime] = []
+        for i in range(missed + 1):
+            w = scheduled + timedelta(seconds=step * i)
+            if w <= now:
+                due_windows.append(w)
+
+        # deadline 过滤：过期窗口标为 skipped
+        if self._deadline_seconds is not None:
+            valid: list[datetime] = []
+            for w in due_windows:
+                age = (now - w).total_seconds()
+                if age > self._deadline_seconds:
+                    skipped_ok = True
+                    if self._ledger is not None:
+                        skipped_ok = self._ledger.skip_window(
+                            self._task_key,
+                            self._window_iso(w),
+                            f"deadline expired: age={age:.1f}s > {self._deadline_seconds}s",
+                        )
+                    if skipped_ok:
+                        self._skipped_windows += 1
+                    self.logger.info(
+                        "timed_task: skip window %s (deadline expired, age=%.1fs)",
+                        self._window_iso(w),
+                        age,
+                    )
+                else:
+                    valid.append(w)
+            due_windows = valid
+
+        if not due_windows:
+            # 所有窗口都过期或被跳过
+            self._next_fire_at = scheduled + timedelta(seconds=step * (missed + 1))
+            return False
+
+        # 按 misfire_policy 处理
+        if self._misfire_policy == MisfirePolicy.SKIP:
+            # 只执行最近窗口，跳过其余
+            for w in due_windows[:-1]:
+                skipped_ok = True
+                if self._ledger is not None:
+                    skipped_ok = self._ledger.skip_window(
+                        self._task_key,
+                        self._window_iso(w),
+                        "misfire_policy=skip",
+                    )
+                if skipped_ok:
+                    self._skipped_windows += 1
+            effective = due_windows[-1]
+            self._pending_backfill = []
+        elif self._misfire_policy == MisfirePolicy.BACKFILL:
+            # 逐个补跑所有窗口
+            effective = due_windows[-1]
+            self._pending_backfill = [self._window_iso(w) for w in due_windows[:-1]]
+        else:
+            # collapse_to_latest：只执行最近窗口，累计错过数
+            effective = due_windows[-1]
+            self._pending_backfill = []
+            for w in due_windows[:-1]:
+                if self._ledger is not None:
+                    self._ledger.skip_window(
+                        self._task_key,
+                        self._window_iso(w),
+                        "misfire_policy=collapse_to_latest",
+                    )
+
+        actual_missed = len(due_windows) - 1
+        self._missed_windows += actual_missed
+        self._pending_missed = actual_missed
+        self._pending_fire_id = self._window_iso(effective)
+        self._next_fire_at = effective + timedelta(seconds=step)
+        return True
+
+    # ------------------------------------------------------------ 执行
+    def run_once(self) -> dict[str, Any]:
+        """执行一次业务；直接调用 execute_once 仍保留手动调试/强制触发语义。"""
+        fired_at = self._now()
+        is_manual = self._pending_fire_id is None
+        fire_id = self._pending_fire_id or fired_at.isoformat(timespec="milliseconds")
+        missed = self._pending_missed if not is_manual else 0
+        backfill = list(self._pending_backfill)
+        self._pending_fire_id = None
+        self._pending_missed = 0
+        self._pending_backfill = []
+
+        # 台账登记：窗口触发才登记；手动触发不登记（避免与窗口 fire_id 冲突）
+        if self._ledger is not None and not is_manual:
+            window_start = fire_id  # fire_id 就是 window_start（ISO 格式）
+            outcome = self._ledger.begin_window(self._task_key, window_start)
+            if outcome == "applied":
+                self.logger.info(
+                    "timed_task: window %s already applied, skipping", window_start
+                )
+                result: dict[str, Any] = {
+                    "mode": "interval" if self._interval is not None else "cron",
+                    "triggered_at": fired_at.isoformat(timespec="seconds"),
+                    "fire_id": fire_id,
+                    "scheduled_at": fire_id,
+                    "trigger_count": self._trigger_count,
+                    "label": self._label,
+                    "missed_windows": 0,
+                    "misfire_policy": self._misfire_policy,
+                    "skipped": True,
+                    "reason": "already_applied",
+                    "next_schedule": (
+                        self._next_fire_at.isoformat(timespec="seconds")
+                        if self._next_fire_at
+                        else None
+                    ),
+                }
+                self.last_result = result
+                return dict(result)
+            if outcome == "skipped":
+                self.logger.info(
+                    "timed_task: window %s already skipped, not re-executing",
+                    window_start,
+                )
+                result = {
+                    "mode": "interval" if self._interval is not None else "cron",
+                    "triggered_at": fired_at.isoformat(timespec="seconds"),
+                    "fire_id": fire_id,
+                    "scheduled_at": fire_id,
+                    "trigger_count": self._trigger_count,
+                    "label": self._label,
+                    "missed_windows": 0,
+                    "misfire_policy": self._misfire_policy,
+                    "skipped": True,
+                    "reason": "already_skipped",
+                    "next_schedule": (
+                        self._next_fire_at.isoformat(timespec="seconds")
+                        if self._next_fire_at
+                        else None
+                    ),
+                }
+                self.last_result = result
+                return dict(result)
+
+        # 执行 backfill（如果有）
+        backfill_results: list[dict[str, Any]] = []
+        if backfill and self._ledger is not None:
+            for bf_id in backfill:
+                bf_outcome = self._ledger.begin_window(self._task_key, bf_id)
+                if bf_outcome == "new":
+                    self._trigger_count += 1
+                    bf_result = {
+                        "fire_id": bf_id,
+                        "trigger_count": self._trigger_count,
+                        "backfill": True,
+                    }
+                    self._ledger.complete_window(self._task_key, bf_id, bf_result)
+                    backfill_results.append(bf_result)
+                else:
+                    self.logger.info(
+                        "timed_task: backfill window %s already %s", bf_id, bf_outcome
+                    )
+
+        self._last_fire_id = fire_id
         self._trigger_count += 1
 
+        result = {
+            "mode": "interval" if self._interval is not None else "cron",
+            "triggered_at": fired_at.isoformat(timespec="seconds"),
+            "fire_id": fire_id,
+            "scheduled_at": fire_id,
+            "trigger_count": self._trigger_count,
+            "label": self._label,
+            "missed_windows": missed,
+            "misfire_policy": self._misfire_policy,
+            "next_schedule": (
+                self._next_fire_at.isoformat(timespec="seconds")
+                if self._next_fire_at
+                else None
+            ),
+        }
+        if backfill_results:
+            result["backfill_executed"] = len(backfill_results)
+            result["backfill_fire_ids"] = [r["fire_id"] for r in backfill_results]
         if self._interval is not None:
-            # 固定间隔模式
-            self.last_result = {
-                "mode": "interval",
-                "triggered_at": datetime.now().isoformat(timespec="seconds"),
-                "interval_s": self._interval,
-                "trigger_count": self._trigger_count,
-                "label": self._label,
-            }
-            self.logger.info(
-                "timed[%s]: triggered (interval=%.1fs, count=%d)",
-                self._label,
-                self._interval,
-                self._trigger_count,
-            )
+            result["interval_s"] = self._interval
         else:
-            # cron-like 模式
-            next_t = self._next_trigger()
-            self.last_result = {
-                "mode": "cron",
-                "triggered_at": datetime.now().isoformat(timespec="seconds"),
-                "next_schedule": next_t.isoformat(timespec="seconds"),
-                "schedule_type": self._schedule,
-                "trigger_count": self._trigger_count,
-                "label": self._label,
-            }
-            self.logger.info(
-                "timed[%s]: triggered (%s) — next=%s",
-                self._label,
-                self._schedule,
-                next_t.strftime("%H:%M:%S"),
-            )
+            result["schedule_type"] = self._schedule
+        if self._timezone_name is not None:
+            result["timezone"] = self._timezone_name
+
+        # 台账确认：先落 applied，再返回结果；手动触发不登记
+        if self._ledger is not None and not is_manual:
+            completed = self._ledger.complete_window(self._task_key, fire_id, result)
+            if not completed:
+                # 窗口记录不存在：begin_window 未正确创建，fail-loud
+                raise RuntimeError(
+                    f"timed_task: complete_window failed for {fire_id} "
+                    "(window record missing after begin_window)"
+                )
+
+        self.last_result = result
+        return dict(result)
+
+    # ------------------------------------------------------------ 观测与生命周期
+    def idle_seconds(self) -> float:
+        """距离下一窗口的秒数；调用本身不推进窗口。"""
+        if self._next_fire_at is None:
+            self._reset_schedule(self._now())
+        assert self._next_fire_at is not None
+        return max(0.05, (self._next_fire_at - self._now()).total_seconds())
+
+    def snapshot(self) -> dict[str, Any]:
+        snap = super().snapshot()
+        schedule_snap: dict[str, Any] = {
+            "type": "interval" if self._interval is not None else self._schedule,
+            "trigger_count": self._trigger_count,
+            "next_fire_at": (
+                self._next_fire_at.isoformat() if self._next_fire_at else None
+            ),
+            "last_fire_id": self._last_fire_id,
+            "missed_windows": self._missed_windows,
+            "skipped_windows": self._skipped_windows,
+            "misfire_policy": self._misfire_policy,
+            "time_basis": self._timezone_name or "local_naive",
+        }
+        if self._deadline_seconds is not None:
+            schedule_snap["deadline_seconds"] = self._deadline_seconds
+        if self._ledger is not None:
+            schedule_snap["ledger"] = self._ledger.stats(self._task_key)
+        snap["schedule"] = schedule_snap
+        return snap
+
+    def stop(self) -> None:
+        """关闭窗口台账。"""
+        if self._ledger is not None:
+            self._ledger.close()
+            self._ledger = None
+        super().stop()

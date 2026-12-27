@@ -1,0 +1,66 @@
+"""数据模块（存储）：线程安全、有界的内存记录存储。
+
+职责边界：
+* 只做存取（分配序号、保留最近 N 条），不做业务判断、不发消息；
+* 需要落盘/换用外部存储时替换本类实现即可，工作流不需要改。
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import deque
+from dataclasses import replace
+from typing import Any
+
+from {{name}}.data.models import Record
+
+DEFAULT_MAX_ITEMS = 200
+
+
+class Store:
+    """按任务保留最近 ``max_items`` 条记录；``latest`` 取最后一条。"""
+
+    def __init__(self, *, max_items: int = DEFAULT_MAX_ITEMS) -> None:
+        if max_items < 1:
+            raise ValueError(f"max_items must be >= 1, got {max_items}")
+        self._lock = threading.RLock()
+        self._max_items = max_items
+        self._items: deque[Record] = deque(maxlen=max_items)
+        self._seq = 0
+
+    def put(self, record: Record) -> Record:
+        """写入一条记录并分配自增序号，返回带序号的记录。"""
+        if not isinstance(record, Record):
+            raise TypeError(f"record must be Record, got {type(record).__name__}")
+        with self._lock:
+            self._seq += 1
+            stored = replace(record, seq=self._seq)
+            self._items.append(stored)
+            return stored
+
+    def latest(self, task: str) -> Record | None:
+        """某任务最近一条记录；没有则返回 None。"""
+        with self._lock:
+            for record in reversed(self._items):
+                if record.task == task:
+                    return record
+            return None
+
+    def snapshot(self) -> dict[str, Any]:
+        """存储概览：总量、序号水位、各任务最新记录。"""
+        with self._lock:
+            latest: dict[str, dict[str, Any]] = {}
+            for record in self._items:
+                latest[record.task] = record.to_payload()
+            return {
+                "count": len(self._items),
+                "seq": self._seq,
+                "max_items": self._max_items,
+                "latest": latest,
+            }
+
+    def clear(self) -> None:
+        """清空存储（测试与热重启用）。"""
+        with self._lock:
+            self._items.clear()
+            self._seq = 0

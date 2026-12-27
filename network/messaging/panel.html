@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Task Engine · 消息控制与观测</title>
+<style>
+:root{--bg:#0d1117;--surface:#151b23;--elev:#1a2230;--line:#27303d;--text:#e6edf3;--muted:#8b98a9;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#58a6ff;--accent-soft:rgba(88,166,255,.14);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}button,input,select{font:inherit;color:var(--text)}button,select,input{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 10px}button{cursor:pointer;background:var(--elev)}button:hover{border-color:var(--accent);color:var(--accent)}button:disabled{opacity:.5;cursor:wait}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.primary{background:var(--accent-soft);border-color:var(--accent)}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:14px 20px;background:rgba(13,17,23,.95);border-bottom:1px solid var(--line)}h1{font-size:16px;margin:0;letter-spacing:.03em}.subtitle{font-size:12px;color:var(--muted);margin-left:8px}.toolbar{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.toolbar input{width:180px}.toggle{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}.toggle input{width:auto}
+main{max-width:1500px;margin:0 auto;padding:18px 20px 40px}.banner{padding:10px 14px;margin-bottom:12px;border:1px solid var(--bad);border-radius:10px;background:rgba(248,81,73,.08);color:#ffb3ad}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:14px}.kpi,.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px}.kpi{padding:12px 14px}.kpi .value{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}.kpi .label{font-size:12px;color:var(--muted)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.muted{color:var(--muted)}.mono{font-family:var(--mono)}
+.panel{overflow:hidden;margin-bottom:14px}.panel-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;border-bottom:1px solid var(--line)}.panel-head h2{font-size:14px;margin:0}.panel-head .hint{font-size:12px;color:var(--muted)}.panel-head .spacer{margin-left:auto}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:1040px}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:var(--muted);background:rgba(255,255,255,.02)}tr:last-child td{border-bottom:0}.topic{font-family:var(--mono);font-weight:600}.pill{display:inline-block;padding:1px 8px;border:1px solid var(--line);border-radius:999px;font-size:11px;color:var(--muted);margin:1px 3px 1px 0}.pill.ok{border-color:rgba(63,185,80,.5)}.pill.warn{border-color:rgba(210,153,34,.5)}.pill.bad{border-color:rgba(248,81,73,.5)}.route-reason{font-size:12px;color:var(--muted);max-width:230px}.control{display:flex;gap:6px;align-items:center;min-width:230px}.control select{max-width:120px}.control button{font-size:12px}.pending{font-size:12px;margin-top:6px}.empty{padding:28px;text-align:center;color:var(--muted)}details{font-size:12px}summary{cursor:pointer;color:var(--accent)}pre{white-space:pre-wrap;word-break:break-word;max-width:420px;max-height:300px;overflow:auto;padding:10px;background:var(--bg);border-radius:8px;color:#c9d5e3;font:12px/1.5 var(--mono)}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.health-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;padding:12px}.health-card{border:1px solid var(--line);border-radius:8px;padding:10px}.health-card h3{margin:0 0 8px;font-size:13px}.audit-actions{display:flex;gap:10px;align-items:center}.toast{position:fixed;right:18px;bottom:18px;z-index:20;display:grid;gap:8px}.toast div{max-width:420px;padding:10px 14px;background:var(--elev);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px}.toast .error{border-left-color:var(--bad)}footer{color:var(--muted);font-size:12px;text-align:center}a{color:var(--accent)}
+@media(max-width:760px){header{padding:12px}.toolbar{margin-left:0;width:100%}.toolbar input{flex:1;min-width:150px}main{padding:12px}.grid{grid-template-columns:1fr}.subtitle{display:block;margin:2px 0 0}.panel-head .spacer{margin-left:0}}
+</style>
+</head>
+<body>
+<header>
+  <h1>MESSAGE BUS<span class="subtitle">消息控制与观测</span></h1>
+  <a href="/panel">返回任务面板</a>
+  <div class="toolbar">
+    <label class="muted" for="token">API Token</label>
+    <input id="token" type="password" autocomplete="off" placeholder="可选">
+    <label class="toggle"><input id="auto" type="checkbox" checked> 自动刷新</label>
+    <button id="refresh" class="primary">立即刷新</button>
+  </div>
+</header>
+<main>
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <section class="kpis" aria-label="消息链路摘要">
+    <div class="kpi"><div id="kpi-health" class="value">—</div><div class="label">总体健康</div></div>
+    <div class="kpi"><div id="kpi-channels" class="value">—</div><div class="label">声明通道</div></div>
+    <div class="kpi"><div id="kpi-pending" class="value">—</div><div class="label">PENDING</div></div>
+    <div class="kpi"><div id="kpi-retries" class="value">—</div><div class="label">重试</div></div>
+    <div class="kpi"><div id="kpi-dead" class="value">—</div><div class="label">死信</div></div>
+  </section>
+
+  <section class="panel" aria-labelledby="channels-title">
+    <div class="panel-head">
+      <h2 id="channels-title">通道路由</h2>
+      <span class="hint">AUTO 仅读取声明语义；手动覆盖持久化后重启生效，不在线拆改订阅</span>
+      <span class="spacer"></span><span id="updated" class="hint" aria-live="polite">尚未刷新</span>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>主题</th><th>语义 / 范围</th><th>当前路由</th><th>可靠投递与积压</th><th>通路指标</th><th>下一代路由</th></tr></thead>
+      <tbody id="channels"><tr><td colspan="6" class="empty" role="status">加载中…</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <div class="grid">
+    <section class="panel" aria-labelledby="health-title">
+      <div class="panel-head"><h2 id="health-title">后端健康</h2><span class="hint">Redis 故障只暴露失败，不降级到 NNG</span></div>
+      <div id="health" class="health-list"><div class="empty">加载中…</div></div>
+    </section>
+    <section class="panel" aria-labelledby="contract-title">
+      <div class="panel-head"><h2 id="contract-title">交付契约</h2></div>
+      <pre>REALTIME → 默认 NNG；允许丢失旧快照，不提供业务 ACK。
+RELIABLE → 仅 Redis Stream；at-least-once + 稳定 message_id。
+处理顺序 → handler 业务与下游提交 → XACK。
+临时异常 → PENDING / autoclaim / 有界重试。
+永久异常或超过投递上限 → 死信写入成功 → XACK。
+重放与修复 → 必须保证业务幂等；禁止把消息层当作长期状态真源。</pre>
+    </section>
+  </div>
+
+  <section class="panel" aria-labelledby="audit-title">
+    <div class="panel-head"><h2 id="audit-title">路由审计</h2><span class="hint">有界内存记录； dropped 表示超出观察窗口的旧记录数</span></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>动作</th><th>主题</th><th>详情</th></tr></thead>
+      <tbody id="audit"><tr><td colspan="4" class="empty">暂无审计记录</td></tr></tbody>
+    </table></div>
+  </section>
+  <footer>消息契约 v1 · 可靠语义为 at-least-once，不宣称 exactly-once · <span id="audit-dropped">0</span> 条旧审计已移出窗口</footer>
+</main>
+<div id="toast" class="toast" aria-live="polite"></div>
+<script>
+(() => {
+"use strict";
+const $ = (selector) => document.querySelector(selector);
+const state = {snapshot:null, timer:null, loading:false};
+const token = $("#token");
+token.value = localStorage.getItem("task_engine_token") || "";
+token.addEventListener("change", () => {localStorage.setItem("task_engine_token", token.value.trim()); refresh();});
+function node(tag, className, text) {const item=document.createElement(tag);if(className)item.className=className;if(text!==undefined)item.textContent=String(text);return item;}
+function toast(message, error=false) {const item=node("div",error?"error":"",message);$("#toast").appendChild(item);setTimeout(()=>item.remove(),4500);}
+async function api(path, options={}) {const headers={...(options.headers||{})};if(token.value.trim())headers["X-API-Token"]=token.value.trim();if(options.body!==undefined)headers["Content-Type"]="application/json";const response=await fetch(path,{...options,headers});const text=await response.text();let payload;try{payload=text?JSON.parse(text):{};}catch(_){payload={error:text||`HTTP ${response.status}`};}if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);return payload;}
+function pill(text, kind="") {return node("span",`pill ${kind}`,text);}
+function redisSubscriptions(channel) {return channel.selected_backend==="redis"?(channel.metrics.subscriptions||[]):[];}
+function totals(snapshot) {let pending=0,retries=0,dead=0;for(const channel of snapshot.channels||[]){for(const sub of redisSubscriptions(channel)){pending+=Number(sub.pending||0);retries+=Number(sub.retries||0);dead+=Number(sub.dead_letters||0);}}return{pending,retries,dead};}
+function renderKpis(snapshot) {const values=totals(snapshot);const health=$("#kpi-health");health.textContent=snapshot.healthy?"健康":"异常";health.className=`value ${snapshot.healthy?"ok":"bad"}`;$("#kpi-channels").textContent=snapshot.channels.length;$("#kpi-pending").textContent=values.pending;$("#kpi-retries").textContent=values.retries;$("#kpi-dead").textContent=values.dead;}
+function metricDetails(channel) {const details=node("details");details.appendChild(node("summary","","查看"));details.appendChild(node("pre","",JSON.stringify(channel.metrics,null,2)));return details;}
+function reliableCell(channel) {const cell=node("td");const subscriptions=redisSubscriptions(channel);if(channel.guarantee!=="reliable"){cell.appendChild(node("span","muted","实时快照；无业务 ACK"));return cell;}if(!subscriptions.length){cell.appendChild(node("span","muted","尚未创建订阅"));return cell;}for(const sub of subscriptions){const line=node("div","mono",`depth ${sub.depth??"—"} · pending ${sub.pending??"—"} · retry ${sub.retries??0}`);const second=node("div","muted",`dead ${sub.dead_letters??0} · ack_fail ${sub.ack_failures??0} · max ${sub.max_delivery??"—"}`);cell.append(line,second);if(sub.last_error)cell.appendChild(node("div","bad",sub.last_error));}return cell;}
+function overrideControl(channel) {const cell=node("td");const form=node("div","control");const select=node("select");select.setAttribute("aria-label",`${channel.topic} 下一代通路`);for(const backend of ["auto","nng","redis"]){const option=node("option","",backend);option.value=backend;option.disabled=backend==="nng"&&channel.guarantee==="reliable";select.appendChild(option);}if(channel.selected_backend==="local"){const option=node("option","","local");option.value="local";select.appendChild(option);}select.value=channel.pending_backend||channel.requested_backend;const button=node("button","primary","暂存");button.addEventListener("click",async()=>{button.disabled=true;try{const result=await api(`/api/v1/messaging/channels/${encodeURIComponent(channel.topic)}/override`,{method:"POST",body:JSON.stringify({backend:select.value})});toast(result.restart_required?"已写入声明；重启后生效":"配置已与当前路由一致");await refresh();}catch(error){toast(error.message,true);}finally{button.disabled=false;}});form.append(select,button);cell.appendChild(form);if(channel.restart_required){cell.appendChild(node("div","pending warn",`已暂存 ${channel.pending_backend} → ${channel.pending_selected_backend}；重启生效`));}return cell;}
+function renderChannels(snapshot) {const body=$("#channels");body.replaceChildren();if(!snapshot.channels.length){const row=node("tr");const cell=node("td","empty","未声明消息通道");cell.colSpan=6;row.appendChild(cell);body.appendChild(row);return;}for(const channel of snapshot.channels){const row=node("tr");row.appendChild(node("td","topic",channel.topic));const semantics=node("td");semantics.append(pill(channel.guarantee.toUpperCase(),channel.guarantee==="reliable"?"warn":""),pill(channel.scope));row.appendChild(semantics);const route=node("td");route.append(pill(channel.selected_backend,channel.healthy?"ok":"bad"),node("div","",channel.healthy?"健康":"异常"));route.appendChild(node("div","route-reason",channel.reason));row.appendChild(route);row.appendChild(reliableCell(channel));const metrics=node("td");metrics.appendChild(metricDetails(channel));row.appendChild(metrics);row.appendChild(overrideControl(channel));body.appendChild(row);}}
+function renderHealth(snapshot) {const root=$("#health");root.replaceChildren();for(const [name,health] of Object.entries(snapshot.health.backends||{})){const card=node("section","health-card");const title=node("h3","",`${name} · ${health.ok?"健康":"异常"}`);title.classList.add(health.ok?"ok":"bad");card.appendChild(title);card.appendChild(node("pre","",JSON.stringify(health,null,2)));root.appendChild(card);}if(!root.children.length)root.appendChild(node("div","empty","无已选通路"));}
+function renderAudit(snapshot) {const body=$("#audit");body.replaceChildren();const records=[...(snapshot.audit||[])].reverse();for(const record of records){const row=node("tr");row.appendChild(node("td","mono",record.ts));row.appendChild(node("td","",record.action));row.appendChild(node("td","topic",record.topic||"—"));const details=node("td");details.appendChild(node("pre","",JSON.stringify(record.details,null,2)));row.appendChild(details);body.appendChild(row);}if(!records.length){const row=node("tr");const cell=node("td","empty","暂无审计记录");cell.colSpan=4;row.appendChild(cell);body.appendChild(row);}$("#audit-dropped").textContent=snapshot.audit_dropped||0;}
+function render(snapshot){state.snapshot=snapshot;renderKpis(snapshot);renderChannels(snapshot);renderHealth(snapshot);renderAudit(snapshot);$("#updated").textContent=`更新于 ${new Date().toLocaleTimeString()}`;$("#banner").hidden=true;}
+async function refresh(){if(state.loading)return;state.loading=true;$("#refresh").disabled=true;try{render(await api("/api/v1/messaging"));}catch(error){const banner=$("#banner");banner.hidden=false;banner.textContent=`消息观测不可用：${error.message}`;}finally{state.loading=false;$("#refresh").disabled=false;}}
+function schedule(){clearInterval(state.timer);state.timer=setInterval(()=>{if($("#auto").checked&&!document.hidden)refresh();},2000);}
+$("#refresh").addEventListener("click",refresh);$("#auto").addEventListener("change",()=>{if($("#auto").checked)refresh();});document.addEventListener("visibilitychange",()=>{if(!document.hidden&&$("#auto").checked)refresh();});schedule();refresh();
+})();
+</script>
+</body>
+</html>

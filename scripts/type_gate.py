@@ -50,7 +50,22 @@ def run_mypy() -> dict[str, int]:
     if proc.returncode not in (0, 1):
         print(proc.stdout or proc.stderr, file=sys.stderr)
         raise SystemExit(2)
-    return _parse_counts(proc.stdout)
+
+    counts = _parse_counts(proc.stdout)
+    if not proc.stdout.strip() or (proc.returncode == 1 and not counts):
+        print(
+            "类型门禁失败：mypy 未返回可解析的检查报告，禁止按 0 errors 通过。",
+            file=sys.stderr,
+        )
+        detail = (proc.stderr or proc.stdout).strip()
+        if detail:
+            print(detail, file=sys.stderr)
+        print(
+            f"请确认当前解释器已安装 mypy：{sys.executable} -m pip install mypy",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    return counts
 
 
 def load_baseline() -> dict[str, int]:

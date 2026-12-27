@@ -4,7 +4,9 @@
 
     POST   /api/v1/external/tasks                    注册 → task_id
     POST   /api/v1/external/tasks/{id}/heartbeat     心跳 + runs/errors/last_result
-    GET    /api/v1/external/tasks/{id}/commands      拉取并清空指令
+    GET    /api/v1/external/tasks/{id}/commands      拉取带 ID/有效期的指令
+    POST   /api/v1/external/tasks/{id}/commands/{command_id}/ack
+                                                     执行后 ACK + 回传结果
     DELETE /api/v1/external/tasks/{id}               注销
 
 所有失败都抛 ``EngineError``，调用方必须显式处理 —— 不静默吞掉。
@@ -32,10 +34,16 @@ class EngineClient:
         self._token = token
         self._timeout = timeout
         self._task_id: str | None = None
+        self._generation: int | None = None
 
     @property
     def task_id(self) -> str | None:
         return self._task_id
+
+    @property
+    def generation(self) -> int | None:
+        """租约代际；数据面指标上报必须带上它，旧值会被引擎拒绝。"""
+        return self._generation
 
     # ------------------------------------------------------------------ 内部
     def _request(
@@ -84,6 +92,8 @@ class EngineClient:
         task_id = record.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             raise EngineError(f"注册响应缺少 task_id：{record}")
+        generation = record.get("generation")
+        self._generation = generation if isinstance(generation, int) else None
         self._task_id = task_id
         return task_id
 
@@ -94,33 +104,73 @@ class EngineClient:
         runs: int | None = None,
         errors: int | None = None,
         last_result: Any = None,
+        messaging: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self._task_id is None:
             raise EngineError("尚未注册：先调用 register()")
         payload: dict[str, Any] = {"status": status}
+        if self._generation is not None:
+            payload["generation"] = self._generation
         if runs is not None:
             payload["runs"] = runs
         if errors is not None:
             payload["errors"] = errors
         if last_result is not None:
             payload["last_result"] = last_result
+        if messaging is not None:
+            if self._generation is None:
+                raise EngineError(
+                    "引擎未返回 generation，无法安全上报数据面指标（拒绝无代际写入）"
+                )
+            payload["messaging"] = messaging
         return self._request(
             "POST", f"/api/v1/external/tasks/{self._task_id}/heartbeat", payload
         )
 
-    def commands(self) -> list[str]:
-        """取走待执行指令（引擎侧取走即清空）。"""
+    def _command_page(self) -> dict[str, Any]:
         if self._task_id is None:
             raise EngineError("尚未注册：先调用 register()")
-        payload = self._request(
-            "GET", f"/api/v1/external/tasks/{self._task_id}/commands"
-        )
-        commands = payload.get("commands") or []
+        return self._request("GET", f"/api/v1/external/tasks/{self._task_id}/commands")
+
+    def commands(self) -> list[str]:
+        """旧客户端兼容入口；不会 ACK，新代码应使用 command_deliveries()。"""
+        commands = self._command_page().get("commands") or []
         return [str(item) for item in commands]
+
+    def command_deliveries(self) -> list[dict[str, Any]]:
+        """拉取待执行/待重投指令；旧引擎缺 deliveries 时 fail-closed。"""
+        deliveries = self._command_page().get("deliveries")
+        if not isinstance(deliveries, list):
+            raise EngineError("引擎不支持 command ACK 协议：响应缺少 deliveries")
+        required = {"command_id", "command", "expires_at"}
+        if any(
+            not isinstance(item, dict) or not required <= item.keys()
+            for item in deliveries
+        ):
+            raise EngineError("指令投递响应缺少 command_id/command/expires_at")
+        return [dict(item) for item in deliveries]
+
+    def ack_command(
+        self,
+        command_id: str,
+        *,
+        outcome: str,
+        result: Any = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        """回传执行结果；重复 ACK 由引擎按 command_id 幂等处理。"""
+        if self._task_id is None:
+            raise EngineError("尚未注册：先调用 register()")
+        return self._request(
+            "POST",
+            f"/api/v1/external/tasks/{self._task_id}/commands/{command_id}/ack",
+            {"outcome": outcome, "result": result, "error": error},
+        )
 
     def unregister(self) -> None:
         """注销租约；未注册时是空操作，失败抛 EngineError。"""
         task_id, self._task_id = self._task_id, None
+        self._generation = None
         if task_id is None:
             return
         self._request("DELETE", f"/api/v1/external/tasks/{task_id}")

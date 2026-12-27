@@ -57,6 +57,9 @@ task_engine/
 | 内容 | 示例 |
 |------|------|
 | 协议无关执行入口 | `transport.py`：`RunRequest` / `RunResult` / `dispatch()` |
+| 底层话题传输 | `pubsub.py`：local / NNG 帧、压缩、传输统计（兼容接口） |
+| 统一消息门面 | `messaging/`：MessageBus、声明式路由、NNG / Redis Stream 适配 |
+| 消息控制观测 | `messaging/extension.py`、`messaging/panel.html`（`GET /messaging`）、`messaging/dataplane.py`（跨进程唯一键聚合） |
 | HTTP 服务端 | `http/api_server.py`、`http/health.py`、`http/sse.py` |
 | 控制与监控面板 | `http/panel.html`（由 `GET /panel` 直接返回，无构建链） |
 
@@ -77,6 +80,7 @@ task_engine/
 |------|------|
 | 上手与教程 | `README.md`、`../README.md` |
 | 架构与设计 | `architecture.html`、`multi-instance-coordination.html`、`STRUCTURE.md` |
+| 长期设计目标与开发准则 | `design-guidelines.md`（通信、可靠投递、持久化与归档的规范真源） |
 | 运维清单 | `deployment_checklist.md` |
 | 审计 / 复盘 / 测试报告 | `task-engine-audit*.html`、`test_report_*.md` |
 | 设计 Spec 与冒烟报告归档 | `specs/`（原仓库根 `specs/` 整体迁入） |

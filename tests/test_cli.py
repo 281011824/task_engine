@@ -384,12 +384,29 @@ class TestMainRouting:
 
     # -- 引擎未启动提示 --------------------------------------------------
     def test_engine_down_global(self, capsys):
-        rc = main(["list"])
+        rc = main(
+            [
+                "--health-url",
+                "127.0.0.1:1",
+                "--api-url",
+                "127.0.0.1:1",
+                "list",
+            ]
+        )
         assert rc == 1
         assert "引擎未启动" in capsys.readouterr().out
 
     def test_engine_down_task(self, capsys):
-        rc = main(["hello_world", "status"])
+        rc = main(
+            [
+                "--health-url",
+                "127.0.0.1:1",
+                "--api-url",
+                "127.0.0.1:1",
+                "hello_world",
+                "status",
+            ]
+        )
         assert rc == 1
         assert "引擎未启动" in capsys.readouterr().out
 
@@ -663,7 +680,7 @@ class TestEngineClientAgainstRealHealthServer:
 
     def test_list_against_health_server(self, health_server):
         port = health_server._actual_port
-        c = EngineClient(api_url="127.0.0.1:8766", health_url=f"127.0.0.1:{port}")
+        c = EngineClient(api_url="127.0.0.1:1", health_url=f"127.0.0.1:{port}")
         # APIServer 没开 → 自动回退 HealthServer
         result = c.list_services()
         # probe 存在（fixture 创建了 _FakeService 但没 start，alive 为 False）

@@ -20,6 +20,7 @@ from task_engine.business.trading.engine import evaluate
 from task_engine.business.trading.executor import OrderExecutor
 from task_engine.business.trading.extension import TradingExtension, _optional_positive
 from task_engine.business.trading.models import OrderIntent, Rule, Tick, parse_rule
+from task_engine.core.delivery import DeliveryJournal
 from task_engine.core.events import EventBus, utc_ms_now
 from task_engine.core.extensions import ExtensionContext, RouteRegistry
 from task_engine.network.http.api_server import APIServer
@@ -38,6 +39,10 @@ def _rule(**overrides) -> Rule:
         **overrides,
     }
     return parse_rule(payload)
+
+
+def _journal(tmp_path, name: str = "orders.db") -> DeliveryJournal:
+    return DeliveryJournal(tmp_path / name)
 
 
 def _tick(price: float) -> Tick:
@@ -185,9 +190,10 @@ def test_store_roundtrip(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------- dry-run 执行器
-def test_executor_dry_run_publishes_event() -> None:
+def test_executor_dry_run_publishes_event(tmp_path) -> None:
     events: list[tuple[str, dict]] = []
     executor = OrderExecutor(
+        journal=_journal(tmp_path),
         redis_url="redis://127.0.0.1:1/0",
         stream="test:orders",
         dry_run=True,
@@ -218,9 +224,10 @@ def test_executor_dry_run_publishes_event() -> None:
     assert events[0][1]["client_order_id"] == "i1"
 
 
-def test_executor_dedupes_same_intent_id() -> None:
+def test_executor_dedupes_same_intent_id(tmp_path) -> None:
     events: list[tuple[str, dict]] = []
     executor = OrderExecutor(
+        journal=_journal(tmp_path),
         redis_url="redis://127.0.0.1:1/0",
         stream="test:orders",
         dry_run=True,
@@ -252,9 +259,91 @@ def test_executor_dedupes_same_intent_id() -> None:
     assert [payload["status"] for _, payload in events] == ["dry_run"]
 
 
-def test_fatal_brake_rearms_after_resume(monkeypatch) -> None:
+def test_executor_dedupe_survives_restart(tmp_path) -> None:
+    """去重依据是持久台账：重启后同一个 intent_id 仍不得产生第二笔订单。"""
+    events: list[tuple[str, dict]] = []
+    journal_path = tmp_path / "orders.db"
+    intent = OrderIntent(
+        intent_id="durable-key",
+        rule_id="r1",
+        account="acc",
+        symbol=SYMBOL,
+        side="sell",
+        qty=100,
+        order_type="market",
+        reason="stop_loss",
+        trigger_price=95.0,
+        ts_engine=utc_ms_now(),
+    )
+    first = OrderExecutor(
+        journal=DeliveryJournal(journal_path),
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=True,
+        publish=lambda account, payload: events.append((account, payload)),
+    )
+    first.start()
+    try:
+        assert first.submit(intent) is True
+        _wait_until(lambda: len(events) == 1)
+    finally:
+        first.stop()
+
+    second = OrderExecutor(
+        journal=DeliveryJournal(journal_path),
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=True,
+        publish=lambda account, payload: events.append((account, payload)),
+    )
+    second.start()
+    try:
+        assert second.submit(intent) is True  # 幂等成功，但不再发送
+        time.sleep(0.1)
+    finally:
+        second.stop()
+    assert second.deduped == 1
+    assert len(events) == 1
+
+
+def test_restart_does_not_replay_unpublished_intent(tmp_path) -> None:
+    """重启前登记但未发出的意图：只标 failed 并计数，绝不自动补发。"""
+    journal_path = tmp_path / "orders.db"
+    journal = DeliveryJournal(journal_path)
+    journal.record_intent("leftover", "test:orders", {"intent_id": "leftover"})
+    journal.close()
+
+    events: list[tuple[str, dict]] = []
+    executor = OrderExecutor(
+        journal=DeliveryJournal(journal_path),
+        redis_url="redis://127.0.0.1:1/0",
+        stream="test:orders",
+        dry_run=True,
+        publish=lambda account, payload: events.append((account, payload)),
+    )
+    executor.start()
+    try:
+        time.sleep(0.1)
+        assert executor.abandoned == 1
+        assert executor.pending == 0
+    finally:
+        executor.stop()
+    assert events == []
+
+    check = DeliveryJournal(journal_path)
+    try:
+        snapshot = check.intent("leftover")
+        assert snapshot is not None
+        assert snapshot["state"] == "failed"
+        assert "restarted" in snapshot["last_error"]
+    finally:
+        check.close()
+
+
+def test_fatal_brake_rearms_after_resume(tmp_path, monkeypatch) -> None:
     halts: list[str] = []
     executor = OrderExecutor(
+        journal=_journal(tmp_path),
         redis_url="redis://127.0.0.1:1/0",
         stream="test:orders",
         dry_run=False,
@@ -526,9 +615,10 @@ def test_price_anomaly_is_dropped_without_poisoning_baseline(tmp_path) -> None:
         runtime.stop()
 
 
-def test_executor_stop_with_full_queue_does_not_block() -> None:
+def test_executor_stop_with_full_queue_does_not_block(tmp_path) -> None:
     events: list[tuple[str, dict]] = []
     executor = OrderExecutor(
+        journal=_journal(tmp_path),
         redis_url="redis://127.0.0.1:1/0",
         stream="test:orders",
         dry_run=True,
@@ -1116,10 +1206,11 @@ def test_rearm_after_successful_dispatch_sends_new_order(tmp_path) -> None:
         runtime.stop()
 
 
-def test_failed_dispatch_releases_dedupe_window() -> None:
+def test_failed_dispatch_releases_dedupe_window(tmp_path) -> None:
     """发送失败的单没到券商，rearm 后同一个 intent_id 必须能重发。"""
     events: list[dict] = []
     executor = OrderExecutor(
+        journal=_journal(tmp_path),
         redis_url="redis://127.0.0.1:1/0",
         stream="test:orders",
         dry_run=False,

@@ -101,6 +101,7 @@ footer{padding-top:22px;border-top:1px solid var(--line);display:flex;justify-co
     <a href="#task-guide"><span>03</span>任务开发教程</a>
     <div class="nav-label">Architecture</div>
     <a href="#architecture"><span>04</span>整体架构</a>
+    <a href="#messaging-storage"><span>04.1</span>通信与存储</a>
     <a href="#flows"><span>05</span>启动与收敛链路</a>
     <a href="#coordination"><span>06</span>多实例协调</a>
     <div class="nav-label">Operate</div>
@@ -113,14 +114,14 @@ footer{padding-top:22px;border-top:1px solid var(--line);display:flex;justify-co
     <a href="#filetree"><span>12</span>目录导航</a>
     <a href="#production"><span>13</span>上线检查</a>
   </nav>
-  <div class="side-note"><b>DOCUMENT STATUS</b>基于当前工作区代码与 2026-12-14 回归、双实例 E2E、45 分钟 staging 浸泡结果；2026-12-23 补充执行载体、外部任务租约、脚手架与外部引用。</div>
+  <div class="side-note"><b>DOCUMENT STATUS</b>基于当前工作区代码与 2026-12-14 回归、双实例 E2E、45 分钟 staging 浸泡结果；2026-12-23 补充执行载体、外部任务租约、脚手架与外部引用；2026-12-26 固化 NNG / Redis Stream / SQLite / 行情归档职责。</div>
 </aside>
 <main>
 <section id="summary" class="hero reveal">
   <div class="kicker">Architecture · Handbook · Delivery</div>
   <h1>任务执行，<br><em>从线程到集群。</em></h1>
   <p class="hero-copy"><strong>task_engine</strong> 是一个可独立运行的 Python 后台任务引擎：以 <code>ThreadService</code> 为执行单元，以自动发现和反射注入降低接入成本，再向子进程隔离、热发现、统一控制 API 与 Redis 多实例协调逐层扩展。这份文档同时回答三个问题：<strong>现在是什么架构、怎么使用、开发到哪一步。</strong></p>
-  <div class="meta"><span>Python 3.10+</span><span>sample runner 已验证</span><span>更新于 2026-12-23</span><span class="chip ok">STAGING SOAK · PASS</span></div>
+  <div class="meta"><span>Python 3.10+</span><span>sample runner 已验证</span><span>更新于 2026-12-26</span><span class="chip ok">STAGING SOAK · PASS</span></div>
   <div class="metrics">
     <div class="metric"><b>46</b><span>pytest 核心 20 + 协调 26</span></div>
     <div class="metric"><b>45 min</b><span>真实 Redis / 子进程浸泡</span></div>
@@ -129,6 +130,7 @@ footer{padding-top:22px;border-top:1px solid var(--line);display:flex;justify-co
   </div>
   <div class="callout"><b>依赖边界：</b>单机 sample 模式不需要 MySQL、Redis 或 Tushare；真正跨进程、跨节点协调时必须提供 <code>--redis-url</code>。多实例执行语义为 <strong>at-least-once</strong>，业务任务必须幂等。</div>
   <div class="callout"><b>2026-12-21 架构更新：</b>引擎已重构为「通用核心 <code>core/</code> + 业务扩展 <code>business/</code>」两层，具体业务（如交易）通过 <code>Extension</code> 挂载。最新分层、事件总线与扩展契约以 <a href="../README.md">README《分层架构》</a> 与 <code>core/extensions.py</code> 为准。</div>
+  <div class="callout"><b>2026-12-26 通信与存储决策：</b>实时通信继续使用 NNG；数据保存与可靠投递使用 Redis Stream；长期任务状态保留 SQLite；全量历史行情进入专门归档存储。NNG 已成为远程任务必选依赖，但不因此获得存储职责。</div>
 </section>
 
 <section id="quickstart">
@@ -194,7 +196,7 @@ python run.py --isolation</code></pre>
   <div class="arch" role="img" aria-label="task_engine 分层架构：入口、组合层、协调控制面、本地数据面、业务任务与可观测层">
     <div class="arch-row"><div class="arch-label">ENTRY</div><div class="arch-nodes">
       <div class="node"><b>HTTP API</b><span>服务管理 / 一次性执行 / 任务类型</span></div>
-      <div class="node"><b>Redis / NNG</b><span>统一 RunRequest / RunResult 通道</span></div>
+      <div class="node"><b>Redis Stream / NNG</b><span>可靠投递与短期缓冲 / 实时通信与最新快照</span></div>
       <div class="node"><b>CLI</b><span>run.py / cli.py / examples / scripts</span></div>
     </div></div>
     <div class="arch-row"><div class="arch-label">COMPOSITION</div><div class="arch-nodes">
@@ -219,6 +221,24 @@ python run.py --isolation</code></pre>
     </div></div>
   </div>
   <div class="callout"><b>核心边界：</b>Leader 不直接操作远端进程，只写 assignment / desired；Agent 只管理分配给本实例的任务。单轮对账失败不改变正确性，下一轮通过幂等对账继续收敛。</div>
+  <h3 id="messaging-storage">通信与存储：四类职责不得混用</h3>
+  <p>本决策自 2026-12-26 起约束新增设计。通信是否成功、消息是否可靠投递、业务状态是否持久化、历史数据是否可归档，是四个不同问题。</p>
+  <div class="grid two">
+    <div class="card"><span class="tag">REALTIME / NNG</span><h3>实时通信与最新快照</h3><p>用于全行情、特征、筛选中间结果、远程控制和允许丢失的快路径。PUB/SUB 可丢旧帧；PUSH/PULL 有传输背压但不持久化；任何 NNG 模式都没有业务 ACK、消费位点或离线重放。</p></div>
+    <div class="card"><span class="tag">RELIABLE / REDIS STREAM</span><h3>可靠投递与短期消息保存</h3><p>用于不允许静默丢失的任务提交、结果通知、审计消息、离线补收和跨服务解耦。必须采用 Consumer Group、PENDING、autoclaim 与 XACK；Redis Pub/Sub 只能做 best-effort 通知，不能替代 Stream。</p></div>
+  </div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>数据类别</th><th>权威载体</th><th>传输方式</th><th>禁止事项</th></tr></thead>
+    <tbody>
+      <tr><td>实时行情 / 特征最新快照</td><td>无长期权威副本，或外部归档</td><td>NNG PUB/SUB</td><td>把收到一帧等同于已保存；要求 NNG 补发历史</td></tr>
+      <tr><td>可靠任务与结果消息</td><td>Redis Stream（有界热缓冲）+ 业务持久存储</td><td>XADD / XREADGROUP</td><td>结果未可靠写入就 XACK；使用 Redis Pub/Sub 冒充可靠队列</td></tr>
+      <tr><td>一次性任务状态与历史</td><td>SQLite job_queue / history</td><td>引擎内部队列或可靠入口</td><td>因引入 Redis 而复制出第二份任务状态真源</td></tr>
+      <tr><td>全量历史行情</td><td>Parquet、ClickHouse 等专门归档存储</td><td>NNG / Redis 仅作采集与缓冲</td><td>长期堆积在 Redis 内存或只保存在 NNG 在途缓冲</td></tr>
+      <tr><td>多实例协调事实</td><td>Redis DesiredStateStore</td><td>CAS + TTL + Pub/Sub 唤醒 + 轮询</td><td>把 Pub/Sub 唤醒事件当唯一协调事实</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout warn"><b>可靠 ACK 顺序：</b><code>XREADGROUP → dispatch → 结果快照落 inbox 台账 → 结果 XADD → XACK</code>。结果 XADD 或 XACK 失败都保留 PENDING，重投由 inbox 收敛为一次执行并重放结果。执行与恢复均为 at-least-once：副作用已发生但尚未登记已应用时崩溃仍可能再执行一次，业务必须自带 <code>request_id</code> 等幂等键，不得宣称 exactly-once。</div>
+  <div class="callout"><b>规范真源：</b><a href="design-guidelines.md">长期设计目标与开发准则</a> 规定数据分类、保留策略、幂等、背压、故障注入和评审门禁；架构变更与该准则冲突时，先更新设计Spec并显式评审，不得静默例外。</div>
 </section>
 
 <section id="flows">
@@ -328,8 +348,10 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
       <tr><td><code>POST /api/v1/discover</code></td><td colspan="2">立即扫描可信任务目录</td></tr>
       <tr><td><code>POST /api/v1/external/tasks</code></td><td colspan="2">注册外部任务租约，返回 task_id；同 id 重复 409</td></tr>
       <tr><td><code>POST .../external/tasks/{id}/heartbeat</code></td><td colspan="2">心跳 + 回传 runs / errors / last_result；3 个周期无心跳标记 lost</td></tr>
-      <tr><td><code>GET .../external/tasks[/{id}[/commands]]</code></td><td colspan="2">租约列表 / 单条详情 / 拉取并清空控制指令</td></tr>
-      <tr><td><code>POST .../external/tasks/{id}/pause|resume|terminate</code></td><td colspan="2">排队指令，由外部进程自行执行（引擎不直接杀进程）</td></tr>
+      <tr><td><code>GET .../external/tasks[/{id}[/commands]]</code></td><td colspan="2">租约列表 / 单条详情 / 拉取带 command_id、有效期的控制指令；未 ACK 按同 ID 重投</td></tr>
+      <tr><td><code>GET .../external/tasks/{id}/commands/{command_id}</code></td><td colspan="2">查询指令投递次数、ACK 状态与执行结果</td></tr>
+      <tr><td><code>POST .../external/tasks/{id}/commands/{command_id}/ack</code></td><td colspan="2">执行后确认；重复 ACK 幂等，首次结果不可覆盖</td></tr>
+      <tr><td><code>POST .../external/tasks/{id}/pause|resume|terminate</code></td><td colspan="2">排队指令，由外部进程自行执行（引擎不直接杀进程）；可传 command_id 保证提交重试幂等</td></tr>
       <tr><td><code>GET /panel</code></td><td colspan="2">单文件控制与监控面板（任务 / 外部任务 / 配置三个视图）</td></tr>
       <tr><td><code>GET /api/v1/panel/state</code></td><td colspan="2">引擎 + 服务 + 外部任务 + 配置目录的聚合快照（面板轮询用）</td></tr>
       <tr><td><code>GET|POST /api/v1/config[/tasks/{name}]</code></td><td colspan="2">读取 / 修改任务 enabled / params / note</td></tr>
@@ -390,8 +412,8 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
     <div class="card"><span class="tag">HYGIENE</span><h3>0 异常日志</h3><p>五段节点日志共 3246 行，0 ERROR、0 Traceback；仅 1 个硬杀后的预期观测滞后样本。</p></div>
   </div>
   <div class="doc-links">
-    <a href="soak-report-2026-12-14.md">浸泡原始报告</a>
     <a href="multi-instance-coordination.html">多实例协调设计</a>
+    <a href="design-guidelines.md">长期设计目标与开发准则</a>
     <a href="task-engine-architecture-summary-2026-postfix.html">整改与交付进度报告</a>
     <a href="../README.md">README 完整教程</a>
   </div>

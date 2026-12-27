@@ -1,0 +1,150 @@
+"""声明式 JSON 配置；仅在系统边界做结构与取值校验。"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from task_engine.network.messaging.adapters.nng import LocalAdapter, NngAdapter
+from task_engine.network.messaging.adapters.redis_stream import RedisStreamAdapter
+from task_engine.network.messaging.bus import MessageBus
+from task_engine.network.messaging.errors import CapabilityError, RouteUnavailable
+from task_engine.network.messaging.policy import (
+    Backend,
+    ChannelPolicy,
+    Guarantee,
+    Scope,
+)
+
+
+def read_config(path: str | Path) -> dict[str, Any]:
+    config_path = Path(path)
+    with config_path.open(encoding="utf-8") as handle:
+        raw = json.load(handle)
+    if not isinstance(raw, dict):
+        raise ValueError("messaging config must be a JSON object")
+    channels = raw.get("channels")
+    if not isinstance(channels, list) or not channels:
+        raise ValueError("messaging config requires a non-empty channels list")
+    for index, channel in enumerate(channels):
+        if not isinstance(channel, dict):
+            raise ValueError(f"channels[{index}] must be an object")
+        unknown = set(channel) - {"topic", "guarantee", "scope", "backend"}
+        if unknown:
+            raise ValueError(f"channels[{index}] unknown keys: {sorted(unknown)}")
+    return raw
+
+
+def _selection(policy: ChannelPolicy, requested: Backend) -> Backend:
+    if requested == Backend.AUTO:
+        return Backend.REDIS if policy.guarantee == Guarantee.RELIABLE else Backend.NNG
+    if policy.guarantee == Guarantee.RELIABLE and requested != Backend.REDIS:
+        raise CapabilityError(
+            f"{policy.topic}: RELIABLE 手动通路只能是 redis，不能降级到 {requested.value}"
+        )
+    if requested == Backend.LOCAL and policy.scope != Scope.IN_PROCESS:
+        raise CapabilityError(f"{policy.topic}: local 仅允许 in_process")
+    return requested
+
+
+def create_bus(
+    raw: dict[str, Any], *, adapters: dict[str, Any] | None = None
+) -> MessageBus:
+    policies: list[ChannelPolicy] = []
+    overrides: dict[str, str] = {}
+    selected: set[Backend] = set()
+    for item in raw["channels"]:
+        policy = ChannelPolicy(
+            topic=str(item.get("topic", "")),
+            guarantee=Guarantee(str(item.get("guarantee", "realtime")).lower()),
+            scope=Scope(str(item.get("scope", "cross_process")).lower()),
+        )
+        requested = Backend(str(item.get("backend", "auto")).lower())
+        policies.append(policy)
+        overrides[policy.topic] = requested.value
+        selected.add(_selection(policy, requested))
+
+    available = dict(adapters or {})
+    if adapters is None:
+        try:
+            if Backend.NNG in selected:
+                settings = raw.get("nng", {})
+                if not isinstance(settings, dict):
+                    raise ValueError("nng settings must be an object")
+                available[Backend.NNG.value] = NngAdapter(
+                    pub_address=str(settings.get("pub_address", "")),
+                    sub_address=str(settings.get("sub_address", "")),
+                )
+            if Backend.REDIS in selected:
+                settings = raw.get("redis", {})
+                if not isinstance(settings, dict):
+                    raise ValueError("redis settings must be an object")
+                options = {
+                    key: settings[key]
+                    for key in (
+                        "url",
+                        "stream_prefix",
+                        "group",
+                        "consumer_name",
+                        "maxlen",
+                        "dead_letter_maxlen",
+                        "max_delivery",
+                        "claim_min_idle_ms",
+                        "claim_interval",
+                    )
+                    if key in settings
+                }
+                available[Backend.REDIS.value] = RedisStreamAdapter(**options)
+            if Backend.LOCAL in selected:
+                available[Backend.LOCAL.value] = LocalAdapter()
+        except Exception:
+            for adapter in available.values():
+                adapter.close()
+            raise
+    missing = [item.value for item in selected if item.value not in available]
+    if missing:
+        raise RouteUnavailable(f"以下所选通路未配置：{sorted(missing)}")
+    return MessageBus(policies, available, overrides=overrides)
+
+
+def load_bus(path: str | Path) -> MessageBus:
+    return create_bus(read_config(path))
+
+
+def validate_backend_config(raw: dict[str, Any], backend: str) -> None:
+    """校验下一代通路声明；当前代际无需提前创建它的网络连接。"""
+    selected = Backend(str(backend).lower())
+    if selected == Backend.NNG:
+        settings = raw.get("nng", {})
+        if not isinstance(settings, dict) or not (
+            str(settings.get("pub_address", "")).strip()
+            or str(settings.get("sub_address", "")).strip()
+        ):
+            raise RouteUnavailable("下一代 NNG 通路需要 pub_address 或 sub_address")
+    elif selected == Backend.REDIS:
+        settings = raw.get("redis", {})
+        if not isinstance(settings, dict) or not str(settings.get("url", "")).strip():
+            raise RouteUnavailable("下一代 Redis 通路需要 url")
+
+
+def persist_override(path: str | Path, topic: str, backend: str) -> dict[str, Any]:
+    """原子更新配置文件；运行中通道仍使用旧代际，重启后才读取此值。"""
+    config_path = Path(path)
+    raw = read_config(config_path)
+    requested = Backend(str(backend).lower()).value
+    for channel in raw["channels"]:
+        if channel.get("topic") == topic:
+            channel["backend"] = requested
+            break
+    else:
+        raise KeyError(topic)
+    temporary = config_path.with_name(f".{config_path.name}.tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(raw, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, config_path)
+    return raw

@@ -13,7 +13,7 @@ def test_metadata_and_status() -> None:
     assert task.name == "{{service_name}}"
     status = task.status()
     assert status["mode"] == "streaming"
-    assert status["topic"] == "{{prefix}}.input"
+    assert status["topic"] == "{{input_topic}}"
 
 
 def test_step_without_events_returns_zero() -> None:

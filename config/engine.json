@@ -49,6 +49,7 @@
   },
   "external": {
     "heartbeat_interval": 5.0,
-    "lost_factor": 3.0
+    "lost_factor": 3.0,
+    "command_ttl_seconds": 300.0
   }
 }

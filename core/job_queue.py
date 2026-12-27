@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -122,6 +123,16 @@ class QueueFull(RuntimeError):
         self.limit = limit
 
 
+class JobQueueClosed(RuntimeError):
+    """队列已关闭：停机 sequence 走完后仍在收尾的执行线程必须显式失败。
+
+    旧实现直接 `sqlite3.Connection.close()`，迟到的写回会抛
+    `sqlite3.ProgrammingError: Cannot operate on a closed database`，
+    看起来像 bug 而不是"停机已放弃这条写回"。这里把它变成有名字的错误，
+    调用方据此保留租约、让重启按 at-least-once 恢复。
+    """
+
+
 class JobQueueStore:
     """SQLite 持久队列；所有方法线程安全。"""
 
@@ -139,26 +150,26 @@ class JobQueueStore:
         self._last_capacity_check = 0.0
         self._enq_since_check = 0
         self._lock = threading.RLock()
+        self._closed = False  # L-P1-02：关闭后所有读写显式抛 JobQueueClosed
         self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
-        self._conn.row_factory = sqlite3.Row
-        with self._lock, self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._conn.execute("PRAGMA busy_timeout=5000")
-            self._conn.executescript(_SCHEMA)
+        self._db.row_factory = sqlite3.Row
+        with self._lock, self._db:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.executescript(_SCHEMA)
             columns = {
-                row[1]
-                for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
+                row[1] for row in self._db.execute("PRAGMA table_info(jobs)").fetchall()
             }
             if "priority" not in columns:
-                self._conn.execute(
+                self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
                 )
             if "level" not in columns:
-                self._conn.execute(
+                self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN level TEXT NOT NULL DEFAULT 'normal'"
                 )
-                self._conn.execute(
+                self._db.execute(
                     """
                     UPDATE jobs SET level = CASE
                         WHEN priority >= 30 THEN 'emg'
@@ -169,29 +180,29 @@ class JobQueueStore:
                     END
                     """
                 )
-            self._conn.execute(
+            self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_priority_claim "
                 "ON jobs (status, available_at, priority DESC, created_at)"
             )
             # 兼容旧库：补 seq / heartbeat_at 列，并按创建时间回填 seq
             if "seq" not in columns:
-                self._conn.execute("ALTER TABLE jobs ADD COLUMN seq INTEGER")
+                self._db.execute("ALTER TABLE jobs ADD COLUMN seq INTEGER")
             if "heartbeat_at" not in columns:
-                self._conn.execute("ALTER TABLE jobs ADD COLUMN heartbeat_at REAL")
-                self._conn.execute(
+                self._db.execute("ALTER TABLE jobs ADD COLUMN heartbeat_at REAL")
+                self._db.execute(
                     "UPDATE jobs SET heartbeat_at = "
                     "COALESCE(finished_at, started_at, created_at)"
                 )
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_seq ON jobs (seq)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_seq ON jobs (seq)")
             self._backfill_seq_locked()
-            seq_row = self._conn.execute(
+            seq_row = self._db.execute(
                 "SELECT value FROM meta WHERE key = 'job_seq'"
             ).fetchone()
             if seq_row is None:
-                max_seq = self._conn.execute(
+                max_seq = self._db.execute(
                     "SELECT COALESCE(MAX(seq), 0) FROM jobs"
                 ).fetchone()[0]
-                self._conn.execute(
+                self._db.execute(
                     "INSERT INTO meta (key, value) VALUES ('job_seq', ?)",
                     (int(max_seq or 0),),
                 )
@@ -199,37 +210,48 @@ class JobQueueStore:
 
     def _backfill_seq_locked(self) -> None:
         """给升级前没有 seq 的历史任务按创建时间补号；必须持有事务。"""
-        missing = self._conn.execute(
+        missing = self._db.execute(
             "SELECT COUNT(*) FROM jobs WHERE seq IS NULL"
         ).fetchone()[0]
         if not missing:
             return
-        rows = self._conn.execute(
+        rows = self._db.execute(
             "SELECT id FROM jobs ORDER BY created_at, id"
         ).fetchall()
-        self._conn.executemany(
+        self._db.executemany(
             "UPDATE jobs SET seq = ? WHERE id = ?",
             [(index, row["id"]) for index, row in enumerate(rows, 1)],
         )
 
     def _next_seq_locked(self) -> int:
         """取下一个单调递增的任务序号；持久化在 meta 表，不受清理影响。"""
-        row = self._conn.execute(
+        row = self._db.execute(
             "SELECT value FROM meta WHERE key = 'job_seq'"
         ).fetchone()
         if row is None:
             seq = 1
-            self._conn.execute(
+            self._db.execute(
                 "INSERT INTO meta (key, value) VALUES ('job_seq', ?)", (seq,)
             )
             return seq
         seq = int(row["value"]) + 1
-        self._conn.execute("UPDATE meta SET value = ? WHERE key = 'job_seq'", (seq,))
+        self._db.execute("UPDATE meta SET value = ? WHERE key = 'job_seq'", (seq,))
         return seq
 
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def _db(self) -> sqlite3.Connection:
+        """唯一连接出口：关闭后抛 ``JobQueueClosed``，而不是 sqlite3 的裸异常。"""
+        if self._closed:
+            raise JobQueueClosed(f"job queue {self._path} is closed")
+        return self._conn
 
     def enqueue(
         self,
@@ -265,10 +287,10 @@ class JobQueueStore:
                 pending = self.pending_count()
                 if pending >= self._max_queue:
                     raise QueueFull(pending, self._max_queue)
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._db.execute("BEGIN IMMEDIATE")
             try:
                 seq = self._next_seq_locked()
-                self._conn.execute(
+                self._db.execute(
                     """
                     INSERT INTO jobs
                         (id, seq, label, class_path, service_name, kwargs_json,
@@ -292,9 +314,9 @@ class JobQueueStore:
                     ),
                 )
                 self._prune_locked()
-                self._conn.commit()
+                self._db.commit()
             except Exception:
-                self._conn.rollback()
+                self._db.rollback()
                 raise
         return job_id
 
@@ -342,9 +364,9 @@ class JobQueueStore:
         now = time.time()
         token = uuid.uuid4().hex
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._db.execute("BEGIN IMMEDIATE")
             try:
-                row = self._conn.execute(
+                row = self._db.execute(
                     """
                     SELECT * FROM jobs
                      WHERE status = 'pending' AND available_at <= ?
@@ -363,9 +385,9 @@ class JobQueueStore:
                     (now,),
                 ).fetchone()
                 if row is None:
-                    self._conn.commit()
+                    self._db.commit()
                     return None
-                self._conn.execute(
+                self._db.execute(
                     """
                     UPDATE jobs
                        SET status = 'running', attempts = attempts + 1,
@@ -375,9 +397,9 @@ class JobQueueStore:
                     """,
                     (now, now, now + lease_seconds, token, row["id"]),
                 )
-                self._conn.commit()
+                self._db.commit()
             except Exception:
-                self._conn.rollback()
+                self._db.rollback()
                 raise
         claimed = dict(row)
         claimed["status"] = "running"
@@ -391,8 +413,8 @@ class JobQueueStore:
 
     def renew(self, job_id: str, token: str, lease_seconds: float) -> bool:
         now = time.time()
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
+        with self._lock, self._db:
+            cursor = self._db.execute(
                 """
                 UPDATE jobs SET lease_until = ?, heartbeat_at = ?
                  WHERE id = ? AND lease_token = ? AND status = 'running'
@@ -403,8 +425,8 @@ class JobQueueStore:
 
     def succeed(self, job_id: str, token: str, result: Any) -> bool:
         now = time.time()
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
+        with self._lock, self._db:
+            cursor = self._db.execute(
                 """
                 UPDATE jobs
                    SET status = 'succeeded', finished_at = ?, heartbeat_at = ?,
@@ -421,19 +443,19 @@ class JobQueueStore:
         """失败：未超次数 → 回到 pending；否则 → dead。返回新状态。"""
         now = time.time()
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._db.execute("BEGIN IMMEDIATE")
             try:
-                row = self._conn.execute(
+                row = self._db.execute(
                     "SELECT attempts, max_attempts FROM jobs "
                     "WHERE id = ? AND lease_token = ? AND status = 'running'",
                     (job_id, token),
                 ).fetchone()
                 if row is None:
-                    self._conn.commit()
+                    self._db.commit()
                     return None
                 if int(row["attempts"]) >= int(row["max_attempts"]):
                     status = "dead"
-                    self._conn.execute(
+                    self._db.execute(
                         """
                         UPDATE jobs
                            SET status = 'dead', finished_at = ?, heartbeat_at = ?,
@@ -446,7 +468,7 @@ class JobQueueStore:
                 else:
                     status = "pending"
                     delay = min(2 ** (int(row["attempts"]) - 1) * 5, 60)
-                    self._conn.execute(
+                    self._db.execute(
                         """
                         UPDATE jobs
                            SET status = 'pending', available_at = ?,
@@ -464,9 +486,9 @@ class JobQueueStore:
                             token,
                         ),
                     )
-                self._conn.commit()
+                self._db.commit()
             except Exception:
-                self._conn.rollback()
+                self._db.rollback()
                 raise
         return status
 
@@ -475,9 +497,9 @@ class JobQueueStore:
         now = time.time()
         recovered: list[str] = []
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._db.execute("BEGIN IMMEDIATE")
             try:
-                rows = self._conn.execute(
+                rows = self._db.execute(
                     "SELECT id, attempts, max_attempts FROM jobs "
                     "WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?",
                     (now,),
@@ -485,7 +507,7 @@ class JobQueueStore:
                 for row in rows:
                     recovered.append(row["id"])
                     if int(row["attempts"]) >= int(row["max_attempts"]):
-                        self._conn.execute(
+                        self._db.execute(
                             """
                             UPDATE jobs
                                SET status = 'dead', finished_at = ?,
@@ -497,7 +519,7 @@ class JobQueueStore:
                             (now, row["id"]),
                         )
                     else:
-                        self._conn.execute(
+                        self._db.execute(
                             """
                             UPDATE jobs
                                SET status = 'pending', available_at = ?,
@@ -508,17 +530,17 @@ class JobQueueStore:
                             """,
                             (now, row["id"]),
                         )
-                self._conn.commit()
+                self._db.commit()
             except Exception:
-                self._conn.rollback()
+                self._db.rollback()
                 raise
         return recovered
 
     def expire_all_running(self) -> int:
         """启动时强制回收上一个 Manager 遗留的 running 任务（单 Manager 场景）。"""
         now = time.time()
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
+        with self._lock, self._db:
+            cursor = self._db.execute(
                 "UPDATE jobs SET lease_until = ? WHERE status = 'running'",
                 (now - 1,),
             )
@@ -526,7 +548,7 @@ class JobQueueStore:
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute(
+            row = self._db.execute(
                 "SELECT * FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
         return self._to_api(row) if row is not None else None
@@ -539,11 +561,11 @@ class JobQueueStore:
             raise ValueError(f"status must be one of {sorted(allowed)}, got {status!r}")
         with self._lock:
             if status is None:
-                rows = self._conn.execute(
+                rows = self._db.execute(
                     "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = self._db.execute(
                     "SELECT * FROM jobs WHERE status = ? "
                     "ORDER BY created_at DESC LIMIT ?",
                     (status, limit),
@@ -553,8 +575,8 @@ class JobQueueStore:
     def requeue(self, job_id: str) -> bool:
         """把死信任务重新放回 pending；保留原 max_attempts，重置尝试次数。"""
         now = time.time()
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
+        with self._lock, self._db:
+            cursor = self._db.execute(
                 """
                 UPDATE jobs
                    SET status = 'pending', attempts = 0, available_at = ?,
@@ -580,8 +602,8 @@ class JobQueueStore:
             level = level_for_priority(priority)
         else:
             raise ValueError("reprioritize needs priority or level")
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
+        with self._lock, self._db:
+            cursor = self._db.execute(
                 "UPDATE jobs SET priority = ?, level = ? "
                 "WHERE id = ? AND status = 'pending'",
                 (priority, level, job_id),
@@ -590,7 +612,7 @@ class JobQueueStore:
 
     def pending_count(self) -> int:
         with self._lock:
-            row = self._conn.execute(
+            row = self._db.execute(
                 "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('pending', 'running')"
             ).fetchone()
         return int(row["n"])
@@ -599,7 +621,7 @@ class JobQueueStore:
         """按状态统计任务数（指标用）；未出现的状态补 0，便于导出固定族。"""
         result = dict.fromkeys(_STATUSES, 0)
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._db.execute(
                 "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
             ).fetchall()
         for row in rows:
@@ -607,7 +629,16 @@ class JobQueueStore:
         return result
 
     def close(self) -> None:
+        """关闭 SQLite 连接；重复调用是安全的。
+
+        L-P1-02：先置 ``_closed`` 再关连接。仍在收尾的执行线程之后的写回会拿到
+        ``JobQueueClosed``（调用方据此保留租约），不会撞上
+        ``sqlite3.ProgrammingError``。
+        """
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()
 
     @staticmethod
@@ -662,13 +693,13 @@ class JobQueueStore:
         if self._enqueues_since_prune < _PRUNE_EVERY:
             return
         self._enqueues_since_prune = 0
-        row = self._conn.execute(
+        row = self._db.execute(
             "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('succeeded', 'dead')"
         ).fetchone()
         overflow = int(row["n"]) - _MAX_TERMINAL_JOBS
         if overflow <= 0:
             return
-        self._conn.execute(
+        self._db.execute(
             """
             DELETE FROM jobs
              WHERE id IN (
@@ -680,6 +711,19 @@ class JobQueueStore:
             """,
             (overflow,),
         )
+
+
+@dataclass(frozen=True)
+class StopReport:
+    """``JobRunner.stop()`` 的结果：停机是否真正排空。
+
+    - ``drained=True``：所有在跑任务都已写回终态，此时关闭 SQLite 是安全的。
+    - ``drained=False``：``drain_timeout`` 内仍有任务在跑，``abandoned`` 列出
+      被放弃写回的 job id；它们的租约被保留，重启后按 at-least-once 恢复。
+    """
+
+    drained: bool
+    abandoned: tuple[str, ...] = ()
 
 
 class JobRunner:
@@ -695,11 +739,14 @@ class JobRunner:
         max_attempts: int = 3,
         poll_interval: float = 0.5,
         recover_on_start: bool = True,
+        drain_timeout: float = 5.0,
     ) -> None:
         if concurrency < 1:
             raise ValueError(f"concurrency must be >= 1, got {concurrency}")
         if lease_seconds <= 0:
             raise ValueError(f"lease_seconds must be > 0, got {lease_seconds}")
+        if drain_timeout <= 0:
+            raise ValueError(f"drain_timeout must be > 0, got {drain_timeout}")
         self._store = store
         self._execute = execute
         self._concurrency = concurrency
@@ -707,6 +754,7 @@ class JobRunner:
         self._max_attempts = max_attempts
         self._poll = poll_interval
         self._recover_on_start = recover_on_start
+        self._drain_timeout = float(drain_timeout)
         self._recover_interval = max(lease_seconds / 3.0, 0.5)
         self._last_recover = 0.0
         self._stop_event = threading.Event()
@@ -739,18 +787,49 @@ class JobRunner:
         """有新任务入队或任务完成时唤醒调度线程，避免等轮询间隔。"""
         self._wake.set()
 
-    def stop(self) -> None:
+    def active_jobs(self) -> tuple[str, ...]:
+        """当前仍在执行的 job id（停机排障 / 测试断言用）。"""
+        with self._active_lock:
+            return tuple(sorted(self._active))
+
+    def stop(self, drain_timeout: float | None = None) -> StopReport:
+        """停止领取 → 排空在跑任务 → 超时则显式升级，返回可判定的停机结果。
+
+        旧实现只盲等 2s 就返回，调用方随后关闭 SQLite，仍在跑的执行线程再写回
+        就会撞上 ``sqlite3.ProgrammingError``，任务终态也没人知道。现在的顺序：
+
+        1. 置 ``_stop_event``：不再 claim 新任务（`_pump` 首行即检查）；
+        2. join 调度线程（不再有新 job 进入 `_active`）；
+        3. 按 ``drain_timeout`` 等 `_active` 清空 —— 正常停机在这里排空；
+        4. 超时则**升级为显式失败**：返回 ``drained=False`` + 被放弃的 job id，
+           由调用方决定是否继续关库。被放弃任务的租约保持不变，
+           重启后按 at-least-once 恢复（这是既有语义，不是静默丢失）。
+        """
+        timeout = self._drain_timeout if drain_timeout is None else float(drain_timeout)
+        if timeout <= 0:
+            raise ValueError(f"drain_timeout must be > 0, got {timeout}")
         self._stop_event.set()
         self._wake.set()
         if self._thread is not None:
             self._thread.join(2.0)
-        # 给在跑任务一点时间写回结果；超时后保留租约，重启按 at-least-once 恢复
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._active_lock:
-                if not self._active:
-                    break
+                idle = not self._active
+            if idle:
+                return StopReport(drained=True)
             time.sleep(0.05)
+        abandoned = self.active_jobs()
+        if abandoned:
+            logger.error(
+                "job queue drain timed out after %.1fs: %d job(s) still running (%s); "
+                "保留租约，重启后按 at-least-once 恢复",
+                timeout,
+                len(abandoned),
+                ",".join(job_id[:8] for job_id in abandoned),
+            )
+            return StopReport(drained=False, abandoned=abandoned)
+        return StopReport(drained=True)
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -762,6 +841,10 @@ class JobRunner:
                 self._recover_if_due()
                 self._renew_active()
                 self._pump()
+            except JobQueueClosed:
+                # 停机收尾阶段队列已关闭：调度线程安静退出，不刷栈
+                logger.debug("job runner stopped: queue closed")
+                break
             except Exception:
                 logger.exception("job runner loop failed")
 
@@ -834,12 +917,22 @@ class JobRunner:
                     f"{type(exc).__name__}: {exc}",
                 )
                 logger.info("job %s -> %s", job_id, status)
+            except JobQueueClosed:
+                logger.warning(
+                    "job %s 失败结果未落盘：队列已关闭，租约保留待重启恢复", job_id
+                )
             except Exception:
                 logger.exception("job %s fail bookkeeping failed", job_id)
         else:
             try:
                 if not self._store.succeed(job_id, token, result):
                     logger.warning("job %s completion ignored (stale lease)", job_id)
+            except JobQueueClosed:
+                logger.warning(
+                    "job %s 成功结果未落盘：停机超过 drain_timeout 且队列已关闭，"
+                    "租约保留，重启后按 at-least-once 恢复",
+                    job_id,
+                )
             except Exception:
                 logger.exception("job %s success bookkeeping failed", job_id)
         finally:

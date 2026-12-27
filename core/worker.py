@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from .base import ThreadService
 from .registry import build_service_kwargs
@@ -34,6 +34,11 @@ _HEARTBEAT_INTERVAL = 1.0
 _COMMAND_TIMEOUT = 10.0
 _RUN_TIMEOUT = 300.0
 _MAX_RESTARTS = 3
+
+
+class _PendingEntry(TypedDict):
+    event: threading.Event
+    result: dict[str, Any] | None
 
 
 class RemoteService:
@@ -114,7 +119,7 @@ class WorkerProcess:
         )
 
         self._lock = threading.RLock()
-        self._pending: dict[str, dict[str, Any]] = {}
+        self._pending: dict[str, _PendingEntry] = {}
         self._proxies: dict[str, RemoteService] = {}
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
@@ -261,7 +266,7 @@ class WorkerProcess:
 
     def _request(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         req_id = uuid.uuid4().hex
-        entry = {"event": threading.Event(), "result": None}
+        entry: _PendingEntry = {"event": threading.Event(), "result": None}
         with self._lock:
             self._pending[req_id] = entry
         try:

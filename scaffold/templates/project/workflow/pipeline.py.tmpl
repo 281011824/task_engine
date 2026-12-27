@@ -1,0 +1,180 @@
+"""工作流模块：编排输入、业务计算、落库与输出，并界定可靠 ACK。
+
+realtime 保留原来的批量 tick；reliable 在 Subscription handler 内逐条完成
+「输入落库 → compute([record]) / handle(payload) → complete 输出发布」，handler
+成功返回后适配器才 ACK。进程内的有界 message_id 去重只抑制本进程重投；重启后
+仍需业务持久幂等，本模块不宣称 exactly-once。
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import deque
+from collections.abc import Callable
+from typing import Any
+
+from task_engine.network.messaging import Message
+
+from {{name}}.data.models import Record
+from {{name}}.data.store import Store
+from {{name}}.input.subscriber import Subscriber
+from {{name}}.output.publisher import Publisher
+
+DEDUPE_CAPACITY = 1000
+
+
+class Pipeline:
+    """一条固定的处理链：订阅器 + 存储 + 发布器 + 有界重投去重。"""
+
+    def __init__(
+        self,
+        *,
+        subscriber: Subscriber | None = None,
+        store: Store | None = None,
+        publisher: Publisher | None = None,
+    ) -> None:
+        self.subscriber = subscriber or Subscriber()
+        self.store = store or Store()
+        self.publisher = publisher or Publisher()
+        self._completed = 0
+        self._dedupe_order: deque[tuple[str, str]] = deque()
+        self._dedupe_keys: set[tuple[str, str]] = set()
+        self._duplicates = 0
+        self._dedupe_lock = threading.Lock()
+
+    def _is_duplicate(self, task: str, message_id: str) -> bool:
+        key = (task, message_id)
+        with self._dedupe_lock:
+            if key not in self._dedupe_keys:
+                return False
+            self._duplicates += 1
+            return True
+
+    def _remember(self, task: str, message_id: str) -> None:
+        key = (task, message_id)
+        with self._dedupe_lock:
+            if len(self._dedupe_order) >= DEDUPE_CAPACITY:
+                self._dedupe_keys.remove(self._dedupe_order.popleft())
+            self._dedupe_order.append(key)
+            self._dedupe_keys.add(key)
+
+    def _process_message(
+        self,
+        task: str,
+        message: Message,
+        compute_record: Callable[[Record], dict[str, Any]],
+    ) -> Record | None:
+        if self._is_duplicate(task, message.message_id):
+            return None
+        record = self.store.put(Record.from_payload(task, message.payload))
+        completed = self.complete(task, compute_record(record))
+        # 仅在完整业务处理与输出发布后记录；失败重投仍可再次进入 handler。
+        self._remember(task, message.message_id)
+        return completed
+
+    def consume(self, task: str) -> list[Record]:
+        """realtime 批量输入；reliable 调用会由 Subscriber.poll 明确拒绝。"""
+        records: list[Record] = []
+        for payload in self.subscriber.poll():
+            records.append(self.store.put(Record.from_payload(task, payload)))
+        return records
+
+    def complete(self, task: str, payload: dict[str, Any]) -> Record:
+        """任务产出的标准出口：先落库，再按配置发布。"""
+        record = self.store.put(Record.from_payload(task, payload))
+        self.publisher.publish(record)
+        self._completed += 1
+        return record
+
+    def process(
+        self,
+        task: str,
+        compute_one: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> int:
+        """逐条执行 streaming 的 ``handle(payload)``，返回实际处理的新消息数。"""
+        processed = 0
+
+        def handler(message: Message) -> None:
+            nonlocal processed
+            completed = self._process_message(
+                task,
+                message,
+                lambda record: compute_one(record.to_payload()),
+            )
+            if completed is not None:
+                processed += 1
+
+        self.subscriber.consume(handler)
+        return processed
+
+    def run_cycle(
+        self,
+        task: str,
+        compute: Callable[[list[Record]], dict[str, Any]],
+    ) -> Record:
+        """执行 tick；reliable 逐条计算并完成后再 ACK，空输入仍计算空列表。"""
+        if self.subscriber.guarantee == "reliable":
+            latest: Record | None = None
+            received = 0
+
+            def handler(message: Message) -> None:
+                nonlocal latest, received
+                received += 1
+                completed = self._process_message(
+                    task,
+                    message,
+                    lambda record: compute([record]),
+                )
+                if completed is not None:
+                    latest = completed
+
+            self.subscriber.consume(handler)
+            if received == 0:
+                # 真正无输入时保持原有 tick 语义。
+                return self.complete(task, compute([]))
+            if latest is None:
+                # 全部为已处理重投：确认输入，但不得再计算或发布空结果。
+                latest = self.store.latest(task)
+                if latest is None:
+                    raise RuntimeError("去重状态存在，但找不到对应的已完成记录")
+            return latest
+
+        records = self.consume(task)
+        return self.complete(task, compute(records))
+
+    def status(self) -> dict[str, Any]:
+        with self._dedupe_lock:
+            dedupe = {
+                "duplicates": self._duplicates,
+                "size": len(self._dedupe_keys),
+                "capacity": DEDUPE_CAPACITY,
+            }
+        return {
+            "completed": self._completed,
+            "dedupe": dedupe,
+            "input": self.subscriber.status(),
+            "output": self.publisher.status(),
+            "store": self.store.snapshot(),
+        }
+
+
+_PIPELINE: Pipeline | None = None
+_LOCK = threading.RLock()
+
+
+def get_pipeline() -> Pipeline:
+    """进程内单例：任务与扩展共用同一条工作流。"""
+    global _PIPELINE
+    with _LOCK:
+        if _PIPELINE is None:
+            _PIPELINE = Pipeline()
+        return _PIPELINE
+
+
+def reset_pipeline() -> None:
+    """测试用：关闭订阅并丢弃单例。"""
+    global _PIPELINE
+    with _LOCK:
+        if _PIPELINE is not None:
+            _PIPELINE.subscriber.close()
+        _PIPELINE = None

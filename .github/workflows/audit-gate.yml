@@ -1,59 +1,83 @@
 name: audit-gate
 
-# P0 阶段：报告型门禁，不阻塞合并（两个 job 都带 continue-on-error）。
-# 需要阻塞时：删除 continue-on-error，并把共享 runner 的 quick job 降级为仅报告。
-# 性能数值只在 self-hosted [perf] runner 上有效；共享 runner 的绝对数不参与抖动判定。
-# 仓库根目录 = task_engine 包目录；PYTHONPATH=.. 指向其父目录，使 import task_engine 生效。
+# quality 与 gate_perf 都是强制检查；gate 是唯一需要设为 required 的聚合状态。
+# 性能数值只在 self-hosted [perf] runner 上参与抖动判定。
+# 仓库根目录 = task_engine 包目录；PYTHONPATH=.. 指向其父目录。
 
 on:
   pull_request:
   workflow_dispatch:
 
 jobs:
-  gate-quick:
-    name: SLO gate (quick, report-only)
+  quality:
+    name: Quality + full tests (no financial skip)
     runs-on: ubuntu-latest
-    continue-on-error: true
+    services:
+      redis:
+        image: redis:7.2
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Install runtime deps
-        run: python -m pip install --upgrade pip redis
-      - name: Run quick gate
+      - name: Install test and quality deps
+        run: >-
+          python -m pip install --upgrade pip
+          'redis>=5,<7' 'pynng>=0.9,<1' pytest mypy ruff
+      - name: Run unified quality gate
         env:
           PYTHONPATH: ..
+          TASK_ENGINE_TEST_REDIS_URL: redis://127.0.0.1:6379/2
+          AUDIT_REDIS_URL: redis://127.0.0.1:6379/2
         run: |
           set -o pipefail
-          python tests/audit/run_gate.py --profile quick \
-            --out "$RUNNER_TEMP/audit-gate-quick.json" 2>&1 \
-            | tee "$RUNNER_TEMP/audit-gate-quick.log"
+          python scripts/quality_gate.py 2>&1 \
+            | tee "$RUNNER_TEMP/quality-gate.log"
       - name: Publish summary
         if: always()
-        run: cat "$RUNNER_TEMP/audit-gate-quick.log" >> "$GITHUB_STEP_SUMMARY"
+        run: cat "$RUNNER_TEMP/quality-gate.log" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: audit-gate-quick
-          path: ${{ runner.temp }}/audit-gate-quick.*
+          name: quality-gate
+          path: ${{ runner.temp }}/quality-gate.log
 
-  gate-perf:
+  gate_perf:
     name: SLO gate (full + jitter, self-hosted)
     runs-on: [self-hosted, perf]
-    continue-on-error: true
+    services:
+      redis:
+        image: redis:7.2
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      - name: Preflight
-        run: python3 -c "import redis; print('redis ok')"
-      # 需要真实 Redis 指标时：在仓库 Secrets 配置 AUDIT_REDIS_URL 并加 --with-redis
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install test and quality deps
+        run: >-
+          python -m pip install --upgrade pip
+          'redis>=5,<7' 'pynng>=0.9,<1' pytest mypy ruff
       - name: Run full gate (strict thresholds + jitter, 3 rounds)
         env:
           PYTHONPATH: ..
+          TASK_ENGINE_TEST_REDIS_URL: redis://127.0.0.1:6379/2
+          AUDIT_REDIS_URL: redis://127.0.0.1:6379/2
         run: |
           set -o pipefail
-          python3 tests/audit/run_gate.py --profile full \
-            --strict --strict-jitter --repeat 3 \
+          python tests/audit/run_gate.py --profile full \
+            --strict --strict-jitter --with-redis --forbid-skip --repeat 3 \
             --out /tmp/task_engine_audit_gate.json 2>&1 \
             | tee /tmp/task_engine_audit_gate.log
       - name: Publish summary
@@ -66,3 +90,17 @@ jobs:
           path: |
             /tmp/task_engine_audit_gate.json
             /tmp/task_engine_audit_gate.log
+
+  gate:
+    name: Required quality gate
+    needs: [quality, gate_perf]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      QUALITY_RESULT: ${{ needs.quality.result }}
+      PERF_RESULT: ${{ needs.gate_perf.result }}
+    steps:
+      - name: Fail unless every required check succeeded
+        run: |
+          echo "quality=$QUALITY_RESULT gate_perf=$PERF_RESULT"
+          [[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" ]]

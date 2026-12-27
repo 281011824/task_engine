@@ -1,0 +1,62 @@
+"""输出发布模块：只负责把记录交给 MessageBus，不做业务转换。
+
+``PUBLISH_OUTPUT`` 仅限制 local + process/external 的兼容形态，避免把不可见的
+进程内发布冒充跨节点交付；NNG / Redis / auto 不受此开关限制。``publish`` 仍返回
+bool，False 表示按配置或通路能力跳过，实际发布异常直接抛出。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from task_engine.network.messaging import MessageBus
+
+from {{name}}.data.models import Record
+from {{name}}.services import bus, runtime
+from {{name}}.services.transport import get_message_bus
+
+log = logging.getLogger(__name__)
+
+PUBLISH_OUTPUT = {{publish_output}}
+
+
+class Publisher:
+    """输出主题发布器；``publish`` 返回值表示是否真的发出。"""
+
+    def __init__(self, *, message_bus: MessageBus | None = None) -> None:
+        self._message_bus = message_bus or get_message_bus()
+        self._topic = bus.output_topic()
+        self._backend = str(self._message_bus.explain(self._topic)["selected_backend"])
+        self._published = 0
+        self._skipped = 0
+
+    def publish(self, record: Record) -> bool:
+        """发布一条记录；配置不允许时返回 False（不抛异常，但会记日志）。"""
+        if not isinstance(record, Record):
+            raise TypeError(f"record must be Record, got {type(record).__name__}")
+        cross_process = runtime.settings().transport != "local"
+        if not cross_process and not PUBLISH_OUTPUT:
+            self._skipped += 1
+            log.debug(
+                "输出发布已关闭（local 总线的 process 载体），跳过 %s", record.task
+            )
+            return False
+        if not self._message_bus.can_publish(self._topic):
+            self._skipped += 1
+            if runtime.settings().guarantee == "reliable":
+                raise RuntimeError(f"可靠输出通路不可用，禁止继续确认输入：{self._topic}")
+            log.debug("输出通道当前不可发布，跳过 %s", record.task)
+            return False
+        self._message_bus.publish(self._topic, record.to_payload())
+        self._published += 1
+        return True
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "topic": self._topic,
+            "backend": self._backend,
+            "local_enabled": PUBLISH_OUTPUT,
+            "published": self._published,
+            "skipped": self._skipped,
+        }

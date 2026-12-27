@@ -63,3 +63,105 @@ def test_with_overrides_only_applies_explicit_values() -> None:
     assert with_overrides(base) == base
     assert with_overrides(base, tick_interval=5.0).tick_interval == 5.0
     assert with_overrides(base, http_port=9999).http_port == 9999
+
+
+def test_message_topics_have_defaults_and_env_override() -> None:
+    base = Settings()
+    assert base.input_topic and base.output_topic
+    assert base.input_topic != base.output_topic
+
+    settings = from_env(
+        {
+            "{{env_prefix}}INPUT_TOPIC": "other.input",
+            "{{env_prefix}}OUTPUT_TOPIC": "other.output",
+        }
+    )
+    assert settings.input_topic == "other.input"
+    assert settings.output_topic == "other.output"
+
+
+def test_blank_or_duplicate_topic_is_rejected() -> None:
+    with pytest.raises(ValueError, match="input_topic"):
+        Settings(input_topic="  ")
+    with pytest.raises(ValueError, match="不能相同"):
+        Settings(input_topic="same.topic", output_topic="same.topic")
+
+
+def test_transport_backend_is_validated() -> None:
+    assert Settings().transport == "{{transport}}"
+    assert Settings().guarantee == "{{guarantee}}"
+
+    with pytest.raises(ValueError, match="transport"):
+        Settings(transport="unknown")
+    with pytest.raises(ValueError, match="guarantee"):
+        Settings(guarantee="unknown")
+    with pytest.raises(ValueError, match="pub_address"):
+        Settings(
+            transport="nng",
+            guarantee="realtime",
+            pub_address="",
+            sub_address="",
+        )
+    nng = Settings(
+        transport="nng",
+        guarantee="realtime",
+        pub_address="tcp://127.0.0.1:5588",
+        sub_address="tcp://127.0.0.1:5587",
+    )
+    assert nng.pub_address.endswith("5588")
+
+
+def test_auto_and_reliable_transport_validation() -> None:
+    reliable = Settings(
+        transport="auto",
+        guarantee="reliable",
+        redis_url="redis://127.0.0.1:6379/0",
+    )
+    assert reliable.redis_url.startswith("redis://")
+    tls = Settings(
+        transport="redis",
+        guarantee="realtime",
+        redis_url="rediss://127.0.0.1:6379/0",
+    )
+    assert tls.redis_url.startswith("rediss://")
+
+    for backend in ("local", "nng"):
+        with pytest.raises(ValueError, match="reliable"):
+            Settings(
+                transport=backend,
+                guarantee="reliable",
+                pub_address="tcp://127.0.0.1:5588",
+                redis_url="redis://127.0.0.1:6379/0",
+            )
+    with pytest.raises(ValueError, match="redis_url"):
+        Settings(transport="auto", guarantee="reliable", redis_url="")
+    with pytest.raises(ValueError, match="redis_url"):
+        Settings(redis_url="127.0.0.1:6379")
+    with pytest.raises(ValueError, match="pub_address"):
+        Settings(transport="auto", guarantee="realtime", pub_address="", sub_address="")
+
+
+def test_reliable_settings_env_and_overrides() -> None:
+    settings = from_env(
+        {
+            "{{env_prefix}}TRANSPORT": "auto",
+            "{{env_prefix}}GUARANTEE": "reliable",
+            "{{env_prefix}}REDIS_URL": "redis://127.0.0.1:6379/2",
+            "{{env_prefix}}REDIS_GROUP": "workers",
+        }
+    )
+    assert settings.transport == "auto"
+    assert settings.guarantee == "reliable"
+    assert settings.redis_url.endswith("/2")
+    assert settings.redis_group == "workers"
+
+    overridden = with_overrides(
+        Settings(),
+        transport="auto",
+        guarantee="reliable",
+        redis_url="redis://127.0.0.1:6379/3",
+        redis_group="other-workers",
+    )
+    assert overridden.guarantee == "reliable"
+    assert overridden.redis_url.endswith("/3")
+    assert overridden.redis_group == "other-workers"

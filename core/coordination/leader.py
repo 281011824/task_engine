@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Any
 
 from task_engine.core.coordination._lifecycle import BackgroundService
 from task_engine.core.coordination.models import (
     OBS_RUNNING,
     TASK_STATUS_ACTIVE,
     CoordEvent,
+    DesiredState,
 )
 from task_engine.core.coordination.store import DesiredStateStore
 
@@ -42,7 +44,7 @@ class LeaderReconciler(BackgroundService):
         interval: float = 2.0,
         lease_ttl_ms: int = 10000,
         max_surge: int = 1,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         super().__init__(
             name=f"coord_leader:{instance_id}", interval=interval, **kwargs
@@ -54,6 +56,7 @@ class LeaderReconciler(BackgroundService):
 
         self._is_leader = False
         self._leader_since = 0.0
+        self._leader_epoch = 0  # 当前 Leader epoch（fencing）
         self._reconcile_count = 0
         self._last_reconcile = 0.0
 
@@ -115,12 +118,21 @@ class LeaderReconciler(BackgroundService):
         if self._is_leader:
             try:
                 if store.renew_leader(self._instance_id, self._lease_ttl_ms):
+                    # 续约成功，epoch 不变
                     return True
             except Exception:
                 logger.exception("leader: renew lease failed")
                 return False
-        # 未持约 → 尝试抢
+        # 未持约 → 尝试抢（带 epoch）
         try:
+            if hasattr(store, "acquire_leader_with_epoch"):
+                ok, epoch = store.acquire_leader_with_epoch(
+                    self._instance_id, self._lease_ttl_ms
+                )
+                if ok:
+                    self._leader_epoch = epoch
+                return ok
+            # 回退到无 epoch 的 acquire（兼容旧 store）
             return store.acquire_leader(self._instance_id, self._lease_ttl_ms)
         except Exception:
             logger.debug("leader: acquire lease failed (store unavailable)")
@@ -152,7 +164,15 @@ class LeaderReconciler(BackgroundService):
                     d.task,
                 )
                 try:
-                    store.unassign(d.task, list(dead))
+                    ok, _ = store.unassign_with_epoch(
+                        d.task, list(dead), self._leader_epoch
+                    )
+                    if not ok:
+                        logger.warning(
+                            "leader: reap dead %s rejected by epoch fencing", d.task
+                        )
+                        self._is_leader = False
+                        return
                 except Exception:
                     logger.exception("leader: unassign dead failed for %s", d.task)
 
@@ -187,7 +207,7 @@ class LeaderReconciler(BackgroundService):
 
     def _reconcile_one(
         self,
-        desired,
+        desired: DesiredState,
         alive_ids: list[str],
         capacity: dict[str, int],
         load: dict[str, int],
@@ -248,7 +268,17 @@ class LeaderReconciler(BackgroundService):
                     need,
                     len(assigned),
                 )
-                store.assign(task, candidates)
+                ok, new_assigned = store.assign_with_epoch(
+                    task, candidates, self._leader_epoch
+                )
+                if not ok:
+                    logger.warning(
+                        "leader: assign %s rejected by epoch fencing (epoch=%d)",
+                        task,
+                        self._leader_epoch,
+                    )
+                    self._is_leader = False  # epoch 不匹配 → 不再是 Leader
+                    return
                 for c in candidates:
                     load[c] = load.get(c, 0) + 1
                 assigned.update(candidates)
@@ -272,7 +302,13 @@ class LeaderReconciler(BackgroundService):
                     len(running_new),
                     target,
                 )
-                store.assign(task, surge)
+                ok, _ = store.assign_with_epoch(task, surge, self._leader_epoch)
+                if not ok:
+                    logger.warning(
+                        "leader: surge assign %s rejected by epoch fencing", task
+                    )
+                    self._is_leader = False
+                    return
                 for c in surge:
                     load[c] = load.get(c, 0) + 1
                 assigned.update(surge)
@@ -287,9 +323,15 @@ class LeaderReconciler(BackgroundService):
                 len(running_new),
                 target,
             )
-            store.unassign(task, list(old))
-            for o in old:
-                load[o] = max(0, load.get(o, 0) - 1)
+            ok, _ = store.unassign_with_epoch(task, list(old), self._leader_epoch)
+            if not ok:
+                logger.warning(
+                    "leader: unassign old %s rejected by epoch fencing", task
+                )
+                self._is_leader = False
+                return
+            for iid in old:
+                load[iid] = max(0, load.get(iid, 0) - 1)
             assigned -= old
             changed = True
 
@@ -310,7 +352,13 @@ class LeaderReconciler(BackgroundService):
                     len(assigned),
                     target,
                 )
-                store.unassign(task, drain)
+                ok, _ = store.unassign_with_epoch(task, drain, self._leader_epoch)
+                if not ok:
+                    logger.warning(
+                        "leader: scale down %s rejected by epoch fencing", task
+                    )
+                    self._is_leader = False
+                    return
                 for d in drain:
                     load[d] = max(0, load.get(d, 0) - 1)
                 changed = True

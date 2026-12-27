@@ -1,0 +1,21 @@
+{
+  "_template_note": "业务/风控签字产物。留空的字段视为未签字；scripts/drill/go_readiness.py 会拒绝空值。填好后提交，并与证据 manifest 的 commit 对齐。",
+  "decision": null,
+  "approver": null,
+  "approved_at": null,
+  "scope": null,
+  "evidence_commit": null,
+  "thresholds": {
+    "throughput_msg_per_s": null,
+    "dispatch_p99_ms": null,
+    "ledger_write_p50_ms": null,
+    "rto_s": null,
+    "rpo_s": null
+  },
+  "owners": {
+    "change": null,
+    "rollback": null,
+    "oncall": null
+  },
+  "notes": null
+}

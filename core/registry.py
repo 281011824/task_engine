@@ -71,8 +71,10 @@ def discover_services(
                 and issubclass(obj, ThreadService)
                 and obj is not ThreadService
                 and obj.__module__ == mod.__name__
-                and getattr(obj, "name", "")
             ):
+                discovered_name = getattr(obj, "name", "")
+                if not discovered_name:
+                    continue
                 svc_name = obj.name
                 if svc_name in seen_names:
                     continue

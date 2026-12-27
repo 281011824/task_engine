@@ -17,6 +17,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,8 @@ for _path in (str(ENGINE_ROOT.parent), str(PROJECT_ROOT.parent)):
 from {{name}}.client import EngineClient, EngineError  # noqa: E402
 from {{name}}.config import Settings, from_env  # noqa: E402
 from {{name}}.services import runtime  # noqa: E402
+from {{name}}.services.transport import peek_transport_status  # noqa: E402
+from task_engine.network.messaging.dataplane import summarize_snapshot  # noqa: E402
 {{task_imports}}
 
 log = logging.getLogger("{{name}}.run")
@@ -97,18 +100,53 @@ def _poll(
         if client is None:
             continue
         try:
-            commands = client.commands()
+            deliveries = client.command_deliveries()
         except EngineError as exc:
             log.warning("拉取指令失败（引擎可能已停）：%s", exc)
             continue
-        for command in commands:
-            log.info("收到引擎指令：%s → %s", task.name, command)
-            if command == "pause":
-                control.paused = True
-            elif command == "resume":
-                control.paused = False
-            elif command == "stop":
-                control.stop.set()
+        for delivery in deliveries:
+            command = str(delivery["command"])
+            command_id = str(delivery["command_id"])
+            if time.time() >= float(delivery["expires_at"]):
+                log.error(
+                    "指令 %s 已过期，拒绝执行：%s → %s",
+                    command_id,
+                    task.name,
+                    command,
+                )
+                continue
+            log.info(
+                "收到引擎指令：%s → %s（id=%s，第 %s 次投递）",
+                task.name,
+                command,
+                command_id,
+                delivery.get("deliveries"),
+            )
+            outcome = "succeeded"
+            result = None
+            error = None
+            try:
+                if command == "pause":
+                    control.paused = True
+                    result = {"status": "paused"}
+                elif command == "resume":
+                    control.paused = False
+                    result = {"status": "running"}
+                elif command == "stop":
+                    control.stop.set()
+                    result = {"status": "stopping"}
+                else:
+                    raise ValueError(f"未知指令：{command}")
+            except Exception as exc:
+                outcome = "failed"
+                error = f"{type(exc).__name__}: {exc}"
+                log.exception("执行指令 %s 失败", command_id)
+            try:
+                client.ack_command(
+                    command_id, outcome=outcome, result=result, error=error
+                )
+            except EngineError as exc:
+                log.error("指令 %s ACK 失败，结果未确认：%s", command_id, exc)
 
 
 def _report(
@@ -118,6 +156,9 @@ def _report(
     *,
     paused: bool,
 ) -> None:
+    # 只有传输层已初始化才上报：未建连的节点不应伪造“0 积压”
+    transport = peek_transport_status()
+    messaging = summarize_snapshot(transport) if transport is not None else None
     for task in tasks:
         client = clients.get(task.name)
         if client is None:
@@ -128,6 +169,7 @@ def _report(
                 runs=control.runs.get(task.name, 0),
                 errors=control.errors.get(task.name, 0),
                 last_result=task.last_result,
+                messaging=messaging,
             )
         except EngineError as exc:
             log.warning("心跳失败（任务继续运行）：%s", exc)

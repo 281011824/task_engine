@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import configparser
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +20,13 @@ from .spec import ProjectSpec
 SECTION_PROJECT = "project"
 SECTION_ENGINE = "engine"
 SECTION_COMPONENTS = "components"
+SECTION_MESSAGES = "messages"
+SECTION_TRANSPORT = "transport"
 
 # 配置文件键 → ProjectSpec 字段（名字不同才需要映射）
 _KEY_TO_FIELD: dict[tuple[str, str], str] = {
     (SECTION_PROJECT, "name"): "name",
+    (SECTION_PROJECT, "kind"): "resource",
     (SECTION_PROJECT, "dir"): "directory",
     (SECTION_PROJECT, "description"): "description",
     (SECTION_PROJECT, "tasks"): "tasks",
@@ -31,6 +36,14 @@ _KEY_TO_FIELD: dict[tuple[str, str], str] = {
     (SECTION_PROJECT, "execution"): "execution",
     (SECTION_PROJECT, "python"): "python",
     (SECTION_PROJECT, "overwrite"): "overwrite",
+    (SECTION_MESSAGES, "input"): "input_topic",
+    (SECTION_MESSAGES, "output"): "output_topic",
+    (SECTION_TRANSPORT, "backend"): "transport",
+    (SECTION_TRANSPORT, "guarantee"): "guarantee",
+    (SECTION_TRANSPORT, "pub_address"): "pub_address",
+    (SECTION_TRANSPORT, "sub_address"): "sub_address",
+    (SECTION_TRANSPORT, "redis_url"): "redis_url",
+    (SECTION_TRANSPORT, "redis_group"): "redis_group",
     (SECTION_ENGINE, "path"): "engine_path",
     (SECTION_ENGINE, "http_host"): "http_host",
     (SECTION_ENGINE, "http_port"): "http_port",
@@ -74,18 +87,17 @@ class ConfigError(ValueError):
 
 TEMPLATE = """\
 # ============================================================================
-# task_engine 外部任务子项目 — 配置文件模板
+# task_engine 资源 — 配置文件模板（project.cfg / module.cfg / task.cfg 通用）
 #
-# 推荐的两步流程（先生成目录与配置，改完再一键生成代码）：
-#   1) python cli.py new-project <项目名> --init-config
-#      → 创建 <项目名>/ 目录，并在其中写入本文件（只有配置，没有代码）
-#   2) 按需修改本文件（尤其 tasks / mode / 端口 / engine.path）
-#   3) python cli.py new-project --config <项目名>/project.cfg
-#      → 在原地生成完整项目代码；已存在的 project.cfg 不会被覆盖
+# 三类资源由同一条命令体系创建，区别只在生命周期与运行模式：
+#   python cli.py create project --name <名字>   # 独立进程，受引擎生命周期控制与监控
+#   python cli.py create module  --name <名字>   # 依附引擎现有进程，受引擎控制与监控
+#   python cli.py create task    --name <名字>   # 内置引擎，载体由引擎动态决策
 #
-# 也可以一步到位（跳过配置文件，全部用命令行参数）：
-#   python cli.py new-project <项目名> --tasks detect,report
+# 创建命令只会写出本配置文件与 scaffold.py 两类文件，不预置其他内容。
+# 生成代码：进入资源目录执行 `python3 scaffold.py init`（按本文件参数生成全部代码）。
 #
+# 需要重新生成时：python3 scaffold.py init [--dry-run|--with-overwrite]
 # 优先级：命令行 > 本文件 > 内置默认值（命令行只在显式传入时覆盖）。
 # 校验失败会一次列出全部问题，不会生成半成品目录。
 # ============================================================================
@@ -96,8 +108,15 @@ TEMPLATE = """\
 # 示例：demo_project
 name = demo_project
 
+# 资源类型（由 create 命令写入，一般不用手改）：
+#   project — 独立进程运行，引擎负责生命周期控制与状态监控
+#   module  — 依附引擎现有进程执行（线程载体），完全受引擎控制
+#   task    — 内置于引擎，线程/进程载体由引擎动态决策
+# 取值：project / module / task
+kind = project
+
 # 项目位置：留 . 时有两种含义——
-#   · 配置文件所在目录名 == 项目名（两步流程）→ 就在该目录原地生成；
+#   · 配置文件所在目录名 == 项目名（就地生成）→ 就在该目录原地生成；
 #   · 否则 → 当前工作目录下新建 <项目名>/。
 # 取值：任意可写路径（相对路径按当前工作目录解析）。示例：/opt/plugins
 dir = .
@@ -129,7 +148,7 @@ tick_interval = 1.0
 #   inline   — 注册进引擎，由引擎自动决定线程/异步/进程载体并统一控制、监控
 #   external — 独立进程执行；通过租约心跳把 runs/errors/last_result 回报引擎，
 #              引擎仍能看到状态并下发 pause/resume/stop 指令（不自动重启）
-# 取值：inline / external
+# 取值：inline / external（project 用 external，module/task 用 inline）
 execution = inline
 
 # Makefile 使用的 Python 解释器（生成的命令都走它）。
@@ -139,6 +158,43 @@ python = python3
 # 目标目录已存在且非空时是否允许覆盖同名文件。
 # 取值：true / false
 overwrite = false
+
+[messages]
+# 输入订阅消息名（必填）：本节点从系统内其他节点消费的事件主题。
+# 取值：非空且不含空白，≤64 字符；create 命令会预填 <服务前缀>.input。示例：demo.input
+input =
+
+# 输出消息名（必填）：本节点把结果发布给系统内其他节点的事件主题。
+# 取值：非空且不含空白，≤64 字符；create 命令会预填 <服务前缀>.output。示例：demo.output
+output =
+
+[transport]
+# 消息传输后端：
+#   local — 引擎进程内事件总线（仅 realtime；兼容既有单进程场景）
+#   nng   — 跨进程 NNG PUB/SUB（仅 realtime，不持久化）
+#   auto  — realtime 自动选 nng，reliable 自动选 redis（AUTO 永不选 local）
+#   redis — Redis Stream consumer group（realtime / reliable 均可）
+# 取值：local / nng / auto / redis；reliable 只能使用 auto / redis
+backend = local
+
+# 投递保证：realtime 允许丢消息；reliable 在处理成功后才 ACK，采用 at-least-once。
+# 取值：realtime / reliable。可靠重投仍需业务持久幂等，不代表 exactly-once。
+guarantee = realtime
+
+# nng / auto+realtime：本节点输出监听地址（PUB listen）；留空表示本节点不发布。
+# 取值：tcp://host:port 或 ipc:///path。示例：tcp://127.0.0.1:5588
+pub_address =
+
+# nng / auto+realtime：上游发布地址（SUB dial）；留空表示本节点不订阅。
+# 取值：tcp://host:port 或 ipc:///path。示例：tcp://127.0.0.1:5587
+sub_address =
+
+# redis / auto+reliable：Redis 连接 URL；必须带 redis:// 或 rediss:// scheme。
+# 示例：redis://127.0.0.1:6379/0；URL 含密码时注意配置文件访问权限。
+redis_url =
+
+# Redis consumer group；留空时由服务前缀派生，同一消费组共同消费输入主题。
+redis_group =
 
 [engine]
 # task_engine 目录相对项目根的位置（用于注入 sys.path 与 Makefile 调 cli.py）。
@@ -193,17 +249,37 @@ gitignore = true
 """
 
 
-def render_template(*, name: str | None = None, description: str | None = None) -> str:
-    """把模板里的示例名/说明替换成用户给定的值（其余注释原样保留）。"""
+def _replace_value(text: str, key: str, value: str) -> str:
+    """替换模板中 ``key = ...`` 的默认值行；模板缺少该键时报错而不是静默忽略。"""
+    if "\n" in value or "\r" in value:
+        raise ConfigError([f"配置项 {key} 不能包含换行：{value!r}"])
+    pattern = re.compile(rf"^{re.escape(key)}[ \t]*=[ \t]*.*$", re.MULTILINE)
+    replaced, count = pattern.subn(f"{key} = {value}", text, count=1)
+    if count == 0:
+        raise ConfigError([f"配置模板缺少 {key!r} 默认值行，无法写入 {value!r}"])
+    return replaced
+
+
+def render_template(
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    values: Mapping[str, str] | None = None,
+) -> str:
+    """把模板里的示例值替换成用户给定的值（其余注释原样保留）。
+
+    ``values`` 以配置文件键为键（如 ``kind`` / ``execution`` / ``input``），
+    供 ``create`` 命令按资源类型预填默认值。
+    """
     text = TEMPLATE
+    overrides: dict[str, str] = {}
     if name:
-        text = text.replace("name = demo_project", f"name = {name}", 1)
+        overrides["name"] = name
     if description:
-        text = text.replace(
-            "description = task_engine 外部任务子项目",
-            f"description = {description}",
-            1,
-        )
+        overrides["description"] = description
+    overrides.update(values or {})
+    for key, value in overrides.items():
+        text = _replace_value(text, key, value)
     return text
 
 
@@ -213,15 +289,15 @@ def write_template(
     overwrite: bool = False,
     name: str | None = None,
     description: str | None = None,
+    values: Mapping[str, str] | None = None,
 ) -> Path:
     """写出配置模板；已存在且未允许覆盖时报错（不静默改用户文件）。"""
     if path.exists() and not overwrite:
-        raise ConfigError(
-            [f"{path} 已存在；加 --overwrite 覆盖，或用 --init-config - 打印模板"]
-        )
+        raise ConfigError([f"{path} 已存在；加 --overwrite 覆盖，或先备份后删除"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        render_template(name=name, description=description), encoding="utf-8"
+        render_template(name=name, description=description, values=values),
+        encoding="utf-8",
     )
     return path
 
@@ -250,7 +326,13 @@ def load_file(path: Path) -> dict[str, object]:
     errors: list[str] = []
     values: dict[str, object] = {}
 
-    known_sections = {SECTION_PROJECT, SECTION_ENGINE, SECTION_COMPONENTS}
+    known_sections = {
+        SECTION_PROJECT,
+        SECTION_MESSAGES,
+        SECTION_TRANSPORT,
+        SECTION_ENGINE,
+        SECTION_COMPONENTS,
+    }
     for section in parser.sections():
         if section not in known_sections:
             errors.append(
@@ -313,15 +395,16 @@ def _render_bool(value: bool) -> str:
 
 
 def dump_resolved(spec: ProjectSpec) -> str:
-    """把生效参数写成可复现的 project.cfg（生成到项目内，便于回溯）。"""
+    """把生效参数写成可复现的配置文件（生成到资源目录内，便于回溯）。"""
     return "\n".join(
         [
-            "# 本文件由 `task_engine.cli new-project` 生成，记录生成时的生效参数。",
+            f"# 本文件由 `task_engine.cli create {spec.resource}` 生成，记录生成时的生效参数。",
             "# 需要重新生成（或复制到别处）：",
-            f"#   python cli.py new-project --config project.cfg --name {spec.name}",
+            f"#   cd . && python3 scaffold.py   # 等价于 {spec.create_command}",
             "",
             f"[{SECTION_PROJECT}]",
             f"name = {spec.name}",
+            f"kind = {spec.resource}",
             "dir = .",
             f"description = {spec.description}",
             f"tasks = {', '.join(spec.tasks)}",
@@ -331,6 +414,18 @@ def dump_resolved(spec: ProjectSpec) -> str:
             f"execution = {spec.execution}",
             f"python = {spec.python}",
             f"overwrite = {_render_bool(spec.overwrite)}",
+            "",
+            f"[{SECTION_MESSAGES}]",
+            f"input = {spec.resolved_input_topic}",
+            f"output = {spec.resolved_output_topic}",
+            "",
+            f"[{SECTION_TRANSPORT}]",
+            f"backend = {spec.transport}",
+            f"guarantee = {spec.guarantee}",
+            f"pub_address = {spec.pub_address}",
+            f"sub_address = {spec.sub_address}",
+            f"redis_url = {spec.redis_url}",
+            f"redis_group = {spec.redis_group}",
             "",
             f"[{SECTION_ENGINE}]",
             f"path = {spec.engine_path}",
@@ -356,6 +451,7 @@ def resolved_values(spec: ProjectSpec) -> dict[str, Any]:
     """把 spec 摊平成配置文件同构的字典（测试与回写用）。"""
     return {
         "name": spec.name,
+        "resource": spec.resource,
         "directory": spec.directory,
         "description": spec.description,
         "tasks": spec.tasks,
@@ -365,6 +461,14 @@ def resolved_values(spec: ProjectSpec) -> dict[str, Any]:
         "execution": spec.execution,
         "python": spec.python,
         "overwrite": spec.overwrite,
+        "input_topic": spec.resolved_input_topic,
+        "output_topic": spec.resolved_output_topic,
+        "transport": spec.transport,
+        "guarantee": spec.guarantee,
+        "pub_address": spec.pub_address,
+        "sub_address": spec.sub_address,
+        "redis_url": spec.redis_url,
+        "redis_group": spec.redis_group,
         "engine_path": spec.engine_path,
         "http_host": spec.http_host,
         "http_port": spec.http_port,
@@ -382,10 +486,12 @@ def resolved_values(spec: ProjectSpec) -> dict[str, Any]:
 
 __all__ = [
     "ConfigError",
+    "SECTION_MESSAGES",
     "TEMPLATE",
     "dump_resolved",
     "load_file",
     "merge",
+    "render_template",
     "resolved_values",
     "write_template",
 ]

@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from task_engine.core.security.redaction import REDACTED, redact
+
 log = logging.getLogger(__name__)
 
 #: 配置目录（默认就是仓库里的 task_engine/config/）
@@ -86,7 +88,11 @@ _ENGINE_DEFAULTS: dict[str, dict[str, Any]] = {
         "log_backups": 5,
     },
     "panel": {"enabled": True, "refresh_interval": 1.0, "allow_engine_control": True},
-    "external": {"heartbeat_interval": 5.0, "lost_factor": 3.0},
+    "external": {
+        "heartbeat_interval": 5.0,
+        "lost_factor": 3.0,
+        "command_ttl_seconds": 300.0,
+    },
 }
 
 #: 引擎参数的唯一 schema：未知分组/未知键一律报错（防止拼写错误被静默忽略）
@@ -140,6 +146,7 @@ ENGINE_SCHEMA: dict[str, dict[str, type]] = {
     "external": {
         "heartbeat_interval": float,
         "lost_factor": float,
+        "command_ttl_seconds": float,
     },
 }
 
@@ -243,6 +250,31 @@ def _require(value: Any, expected: type, where: str) -> Any:
             f"{where} 必须是 {expected.__name__}，实际为 {type(value).__name__}（{value!r}）"
         )
     return value
+
+
+def _restore_redacted(payload: Any, current: Any) -> Any:
+    """把「读-改-写」里的 ``***`` 占位还原成当前真实值。
+
+    面板读取的是脱敏快照；用户只改别的字段就把整份 payload 写回时，不能因为
+    占位符把真实 token/密码覆盖成 ``***``。仅当提交值恰好是脱敏标记且当前值
+    是同类型字符串时才还原，其余情况以提交值为准（用户确实想改成 ``***``
+    需要显式改配置文件）。
+    """
+    if payload == REDACTED and isinstance(current, str):
+        return current
+    if isinstance(payload, dict):
+        base = current if isinstance(current, dict) else {}
+        return {
+            key: _restore_redacted(value, base.get(key))
+            for key, value in payload.items()
+        }
+    if isinstance(payload, list):
+        base = current if isinstance(current, list) else []
+        return [
+            _restore_redacted(value, base[index] if index < len(base) else None)
+            for index, value in enumerate(payload)
+        ]
+    return payload
 
 
 def _schema_defaults(cls: type) -> dict[str, Any]:
@@ -462,6 +494,7 @@ class ConfigStore:
         return {
             "heartbeat_interval": float(cfg.get("heartbeat_interval", 5.0)),
             "lost_factor": float(cfg.get("lost_factor", 3.0)),
+            "command_ttl_seconds": float(cfg.get("command_ttl_seconds", 300.0)),
         }
 
     # ------------------------------------------------------------------ 任务参数
@@ -470,14 +503,17 @@ class ConfigStore:
             raise ConfigError(f"非法任务名：{name!r}")
         return self._tasks_dir / f"{name}.json"
 
-    def load_task_raw(self, name: str) -> dict[str, Any] | None:
+    def load_task_raw(
+        self, name: str, *, redact_sensitive: bool = False
+    ) -> dict[str, Any] | None:
+        """读取任务配置原文；``redact_sensitive=True`` 时返回脱敏视图（对外接口用）。"""
         path = self._task_path(name)
         with self._lock:
             if not path.exists():
                 return None
             raw = _read_json(path)
         self._validate_task(raw, str(path))
-        return raw
+        return redact(raw) if redact_sensitive else raw
 
     def get_task(self, name: str) -> TaskConfig:
         raw = self.load_task_raw(name) or {"name": name, "enabled": True, "params": {}}
@@ -489,6 +525,7 @@ class ConfigStore:
             raise ConfigError("payload 必须是对象")
         with self._lock:
             current = self.load_task_raw(name) or {"name": name}
+            payload = _restore_redacted(payload, current)
             merged = dict(current)
             unknown = set(payload) - _TASK_KEYS
             if unknown:
@@ -667,15 +704,23 @@ class ConfigStore:
                 path.unlink()
         return {"name": name, "excluded_tasks": excluded}
 
-    def snapshot(self) -> dict[str, Any]:
-        """面板 / CLI 用的只读聚合：引擎参数 + 任务配置 + 注册快照。"""
-        return {
+    def snapshot(self, *, redact_sensitive: bool = True) -> dict[str, Any]:
+        """面板 / CLI 用的只读聚合：引擎参数 + 任务配置 + 注册快照。
+
+        ``redact_sensitive=True``（默认）返回**脱敏视图**：``server.auth_token``、
+        连接串（``coordination.redis_url`` 的密码段）、任务 ``params`` 里的
+        token/password 统一替换为 ``***``。用例见 ``test_config.py`` 的泄露测试；
+        写回时 ``save_task`` 会把 ``***`` 还原成当前值，面板「读-改-写」不会
+        把真实密钥覆盖掉。
+        """
+        payload = {
             "root": str(self._root),
             "engine_file": str(self._root / ENGINE_FILE),
             "engine": self.load_engine(),
             "tasks": [self.get_task(name).to_dict() for name in self.task_names()],
             "registry": self.read_registry(),
         }
+        return redact(payload) if redact_sensitive else payload
 
 
 __all__ = [

@@ -1,0 +1,77 @@
+"""服务模块：声明输入/输出通道策略并持有 MessageBus 进程内单例。
+
+``auto`` 只按投递保证选路：realtime → NNG，reliable → Redis Stream；
+``local`` 仅用于显式配置的进程内 realtime 兼容通道。可靠消费采用
+at-least-once，handler 成功返回后才 ACK，不在后端之间静默降级。
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+from task_engine.network.messaging import MessageBus
+from task_engine.network.messaging.config import create_bus
+
+from {{name}}.services import bus, runtime
+
+_MESSAGE_BUS: MessageBus | None = None
+_LOCK = threading.RLock()
+
+
+def get_message_bus() -> MessageBus:
+    """首次调用时按 Settings 建连；输入与输出共享同一套路由和适配器。"""
+    global _MESSAGE_BUS
+    with _LOCK:
+        if _MESSAGE_BUS is None:
+            settings = runtime.settings()
+            scope = "in_process" if settings.transport == "local" else "cross_process"
+            redis_group = settings.redis_group.strip() or "{{prefix}}"
+            _MESSAGE_BUS = create_bus(
+                {
+                    "channels": [
+                        {
+                            "topic": bus.input_topic(),
+                            "guarantee": settings.guarantee,
+                            "scope": scope,
+                            "backend": settings.transport,
+                        },
+                        {
+                            "topic": bus.output_topic(),
+                            "guarantee": settings.guarantee,
+                            "scope": scope,
+                            "backend": settings.transport,
+                        },
+                    ],
+                    "nng": {
+                        "pub_address": settings.pub_address,
+                        "sub_address": settings.sub_address,
+                    },
+                    "redis": {
+                        "url": settings.redis_url,
+                        "group": redis_group,
+                    },
+                }
+            )
+        return _MESSAGE_BUS
+
+
+def reset_transport() -> None:
+    """测试/热重启用：关闭订阅与适配器并丢弃 MessageBus 单例。"""
+    global _MESSAGE_BUS
+    with _LOCK:
+        if _MESSAGE_BUS is not None:
+            _MESSAGE_BUS.close()
+        _MESSAGE_BUS = None
+
+
+def transport_status() -> dict[str, Any]:
+    return get_message_bus().snapshot()
+
+
+def peek_transport_status() -> dict[str, Any] | None:
+    """只在传输层已初始化时返回快照；不触发建连，避免上报带来副作用。"""
+    with _LOCK:
+        if _MESSAGE_BUS is None:
+            return None
+        return _MESSAGE_BUS.snapshot()

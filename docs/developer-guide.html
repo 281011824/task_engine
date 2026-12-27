@@ -847,8 +847,10 @@ curl -s localhost:8772/api/v1/services/counter
       <tr><td><code>POST /api/v1/external/tasks</code></td><td>注册，返回 <code>task_id</code>（同 id 重复注册 → 409）</td></tr>
       <tr><td><code>POST /api/v1/external/tasks/{id}/heartbeat</code></td><td>心跳 + 回传 <code>runs / errors / last_result</code></td></tr>
       <tr><td><code>GET /api/v1/external/tasks</code></td><td>全部外部任务（含 <code>lost</code> 判定与心跳年龄）</td></tr>
-      <tr><td><code>GET /api/v1/external/tasks/{id}/commands</code></td><td>拉取并清空引擎下发的指令</td></tr>
-      <tr><td><code>POST /api/v1/external/tasks/{id}/pause|resume|terminate</code></td><td>排队控制指令，由外部进程自行执行</td></tr>
+      <tr><td><code>GET /api/v1/external/tasks/{id}/commands</code></td><td>拉取带 <code>command_id</code>、有效期的指令；未 ACK 按同 ID 重投</td></tr>
+      <tr><td><code>GET /api/v1/external/tasks/{id}/commands/{command_id}</code></td><td>查询投递次数、ACK 状态与执行结果</td></tr>
+      <tr><td><code>POST /api/v1/external/tasks/{id}/commands/{command_id}/ack</code></td><td>回传 succeeded / failed 与结果；重复 ACK 幂等</td></tr>
+      <tr><td><code>POST /api/v1/external/tasks/{id}/pause|resume|terminate</code></td><td>排队控制指令；可传固定 <code>command_id</code> 保证提交重试幂等</td></tr>
       <tr><td><code>DELETE /api/v1/external/tasks/{id}</code></td><td>注销租约（正常退出时调用）</td></tr>
     </tbody>
   </table></div>
@@ -859,14 +861,21 @@ curl -s localhost:8772/api/v1/services/counter
 <span style="color:#6f7e74"># → {"task_id":"...","status":"running",...}</span>
 
 curl -s localhost:8766/api/v1/external/tasks            <span style="color:#6f7e74"># 面板：状态 / 心跳年龄 / runs</span>
-curl -s -X POST localhost:8766/api/v1/external/tasks/&lt;id&gt;/pause
-curl -s localhost:8766/api/v1/external/tasks/&lt;id&gt;/commands   <span style="color:#6f7e74"># → {"commands":["pause"]}</span></code></pre>
+curl -s -X POST localhost:8766/api/v1/external/tasks/&lt;id&gt;/pause \
+  -H 'Content-Type: application/json' -d '{"command_id":"cmd-pause-1"}'
+curl -s localhost:8766/api/v1/external/tasks/&lt;id&gt;/commands   <span style="color:#6f7e74"># → deliveries[0].command_id = cmd-pause-1</span>
+curl -s -X POST localhost:8766/api/v1/external/tasks/&lt;id&gt;/commands/cmd-pause-1/ack \
+  -H 'Content-Type: application/json' \
+  -d '{"outcome":"succeeded","result":{"status":"paused"}}'</code></pre>
 
   <h3>判活与边界</h3>
   <ul>
     <li>超过 <b>3 × 心跳周期</b>（引擎侧默认 5s，即 15s）没有心跳 → 状态变 <code>lost</code>；下一次心跳自动恢复。</li>
     <li>引擎<b>只排队指令，不直接 kill 进程</b>：跨进程信号在容器、PID 复用、远程主机上都不可靠，指令队列则会随租约失联自然失效。</li>
     <li>外部进程崩溃<b>不会自动重启</b>（进程不归引擎托管），引擎只如实报告 <code>lost</code>。</li>
+    <li>控制指令未 ACK 会在心跳周期后按同一 <code>command_id</code> 重投；<code>external.command_ttl_seconds</code> 默认 300s，过期不执行。首次 ACK 固定执行结果，重复 ACK 幂等。</li>
+    <li>重投仅覆盖同一 <code>task_id</code> 租约；外部进程换新 ID、注销租约或引擎重启都不会继承旧指令与结果历史。跨重启强持久任务仍使用 jobs。</li>
+    <li>数据面指标随心跳上报：必须带注册响应返回的 <code>generation</code>（缺代际 400、旧代际 409）。控制面按「实例 + 代际 + topic」聚合，同一 topic 的多个 project 不会被加成一个数；键冲突或非法上报使 <code>complete=false</code>。</li>
     <li>同名旧租约处于 <code>lost</code> 时，新进程注册会自动清掉旧行，避免面板留幽灵条目。</li>
   </ul>
 
@@ -978,9 +987,11 @@ python3 examples/demo.py --verify --http-port 0 --api-port 0</code></pre>
     <thead><tr><th>命令</th><th>内容</th><th>用途</th></tr></thead>
     <tbody>
       <tr><td><code>make bench</code></td><td>单进程吞吐 / p50 / p95，结果写 JSON</td><td>对比自己改动前后的性能</td></tr>
-      <tr><td><code>make audit-gate</code></td><td>quick 档，report-only（退出码 0）</td><td>PR 里附对比表，不阻塞合并</td></tr>
+      <tr><td><code>make audit-gate</code></td><td>quick 档，report-only（退出码 0）</td><td>仅本地诊断，不能作为合并凭证</td></tr>
       <tr><td><code>make audit-gate-full</code></td><td>full 档，产出固定路径 JSON</td><td>发布前留档</td></tr>
-      <tr><td><code>make audit-gate-strict</code></td><td>strict + 抖动校验 + 连续 3 轮</td><td>性能敏感改动的合并门禁</td></tr>
+      <tr><td><code>make quality-gate</code></td><td>Ruff + 类型 + 全量测试，金融 SKIP 失败</td><td>本地与 CI 共用的强制质量入口</td></tr>
+      <tr><td><code>make audit-gate-strict</code></td><td>strict + 真实 Redis + 禁止 SKIP + 抖动 3 轮</td><td>性能敏感改动的合并门禁</td></tr>
+      <tr><td><code>make gate</code></td><td>quality-gate + audit-gate-strict</td><td>与 CI required 聚合状态一致</td></tr>
     </tbody>
   </table></div>
   <p>门禁脚本 <code>tests/audit/run_gate.py</code> 的失败策略是「基础设施错误一律退出 2，绝不静默降级」：测量子进程失败、<code>slo.json</code> 与结果不一致都会直接失败，而不是给出一个看起来正常的空表。</p>
@@ -1047,10 +1058,10 @@ PYTHONPATH=.. python3 examples/usecases.py
 PYTHONPATH=.. python3 -m pytest tests/ -q
 
 <span style="color:#6f7e74"># 质量与性能</span>
-make compileall &amp;&amp; ruff check . &amp;&amp; ruff format --check . &amp;&amp; mypy
+make compileall &amp;&amp; ruff check . &amp;&amp; mypy
 make bench
-make audit-gate            <span style="color:#6f7e74"># report-only</span>
-make audit-gate-strict     <span style="color:#6f7e74"># 合并门禁</span></code></pre>
+make audit-gate            <span style="color:#6f7e74"># 仅本地诊断</span>
+make gate                  <span style="color:#6f7e74"># 强制质量 + full 性能门禁</span></code></pre>
 
   <h3>D. 第三方接入 7 步</h3>
   <div class="steps">

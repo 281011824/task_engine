@@ -15,12 +15,14 @@ API ?= {{http_host}}:$(API_PORT)
 PID_FILE := {{pid_file}}
 
 .DEFAULT_GOAL := help
-.PHONY: help up down status smoke test lint fmt type check clean
+.PHONY: help up down status smoke test lint fmt type check mount mount-check clean
 
 help:
 	@echo "{{name}} — 命令一览"
 	@echo ""
 	@echo "  make up       {{up_help}}"
+	@echo "  make mount    python3 scaffold.py mount（等价入口，自动处理 PYTHONPATH）"
+	@echo "  make mount-check  挂载自检：只导入任务包并列出服务，不启动"
 	@echo "  make down     按 $(PID_FILE) 发送 SIGINT"
 	@echo "  make status   引擎视角的任务列表（含外部任务租约）"
 	@echo "  make smoke    自动验收（推荐先跑这个）"
@@ -29,6 +31,12 @@ help:
 
 up:
 	{{up_command}}
+
+mount:
+	$(PY) scaffold.py mount
+
+mount-check:
+	$(PY) scaffold.py check
 
 down:
 	@if [ -f $(PID_FILE) ]; then \

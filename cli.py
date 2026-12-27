@@ -1033,7 +1033,9 @@ _GLOBAL_CMDS = frozenset(
 )
 
 # 生成器命令：本地文件操作，不需要引擎在跑；参数由子命令自己的 parser 解析
-_SCAFFOLD_CMDS = frozenset(["new-project", "new_project"])
+_SCAFFOLD_CMDS = frozenset(["create"])
+# 已废弃的旧入口：保留识别，给出迁移指引而不是静默改行为
+_DEPRECATED_CMDS = frozenset(["new-project", "new_project"])
 
 # 这些全局命令不需要 health_ok（stop 靠 PID/端口，pause/resume 需要但在函数内部自己判断）
 _NO_HEALTH_CHECK = frozenset(["stop"])
@@ -1051,8 +1053,12 @@ def main(argv: list[str] | None = None) -> int:
   python cli.py status              引擎就绪检查 + 服务列表
   python cli.py types               列出所有可用任务类
   python cli.py discover            强制热扫描
-  python cli.py new-project --name demo
-                                    生成外部任务子项目（--init-config 可导出配置模板）
+  python cli.py create project --name demo
+                                    创建独立进程运行的项目（packages/projects/）
+  python cli.py create module --name demo
+                                    创建依附引擎进程的模块（packages/modules/）
+  python cli.py create task --name demo
+                                    创建内置引擎的任务（packages/tasks/）
 
   python cli.py <任务名> <操作>      单任务控制（自然语言语法）
     操作:  start / stop / pause / resume / terminate / disable / delete /
@@ -1116,15 +1122,26 @@ def main(argv: list[str] | None = None) -> int:
 
     args, unknown = parser.parse_known_args(argv)
 
-    # --- new-project：生成外部任务子项目（起引擎前也能用） ---
+    # --- create：生成 project / module / task 三类资源（起引擎前也能用） ---
     if args.arg1 in _SCAFFOLD_CMDS:
-        from task_engine.scaffold.cli import main as scaffold_main
+        from task_engine.scaffold.cli import create_main
 
-        extra = list(unknown)
-        if args.arg2:
-            # 支持 `new-project demo` 的简写
-            extra = ["--name", args.arg2, *extra]
-        return scaffold_main(extra)
+        extra = ([args.arg2] if args.arg2 else []) + list(unknown)
+        return create_main(extra)
+
+    # --- new-project：已废弃，只给出迁移指引 ---
+    if args.arg1 in _DEPRECATED_CMDS:
+        hint = "project"
+        print(
+            f"❌  `new-project` 已废弃，请改用：python3 cli.py create {hint} --name <名字>",
+            file=sys.stderr,
+        )
+        print(
+            "    三类资源：create project（独立进程）/ create module（依附引擎进程）"
+            "/ create task（内置引擎）",
+            file=sys.stderr,
+        )
+        return 2
 
     # --- run 特殊处理：把 run 后面的所有参数透传给 run.py ---
     if args.arg1 == "run":

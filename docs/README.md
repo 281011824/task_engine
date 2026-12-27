@@ -1,7 +1,7 @@
 # task_engine 完整使用教程
 
 > **读者**：stock_services 开发者、项目维护者、新加入的工程师
-> **真值源**：本文件 + 源码注释（`core/*.py` / `tasks/*.py` 头部 docstring）
+> **真值源**：通用用法以本文件 + 源码注释为准；通信、可靠投递、持久化与归档设计以 [design-guidelines.md](design-guidelines.md) 为规范真源
 > **新鲜度**：跟随 `core/` 或 `tasks/` 源码变更时同步更新；每月检查一次
 > **变更触发器**：新增核心组件 → 更新 §3.2；新增任务类型 → 更新 §5；修改 Transport Schema → 更新 §6
 
@@ -9,9 +9,9 @@
 
 ---
 
-## 文档定位与三份文档的关系
+## 文档定位与分工
 
-task_engine 目前有三份文档，**各有定位，互不替代**：
+task_engine 文档各有定位，互不替代：
 
 | 文档 | 位置 | 定位 | 读者 |
 |------|------|------|------|
@@ -20,8 +20,14 @@ task_engine 目前有三份文档，**各有定位，互不替代**：
 | `docs/architecture.html` | `task_engine/docs/` | 可视化架构全景图 | 想快速建立全局认知（架构图、时序图、状态图）的人 |
 | `docs/developer-guide.html` | `task_engine/docs/` | 第三方接入教程（含执行载体 / 外部任务 / 脚手架） | 不在本仓库日常开发、但要接入引擎的团队 |
 | `docs/STRUCTURE.md` | `task_engine/docs/` | 目录职责、依赖方向与落位规范 | 要新增文件、判断代码归属的人 |
+| `docs/design-guidelines.md` | `task_engine/docs/` | 长期设计目标与通信/存储开发准则 | 设计新消息链路、选择存储或评审架构的人 |
+| `docs/financial-production-guidance.md` | `task_engine/docs/` | 金融生产 NO-GO 结论、模块边界、整改台账与分批验收 | 架构评审、整改负责人、运维与发布审批人 |
 
 **读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 新增文件前查 `docs/STRUCTURE.md` → 需要快速查 API 时翻 `README.md`；接入方直接读 `docs/developer-guide.html`。
+
+> **换设备续接开发**：直接跳到 [financial-production-guidance.md §0 换机续接指南](financial-production-guidance.md#0-换机续接指南先读这一节)。
+> 该节包含：五条命令恢复现场（全量测试 / Ruff / 类型门禁 / 9 个演练与基准脚本 + 证据清单）、当前状态一屏速览
+> （NO-GO 结论、已完成批次、待复核项、下一步入口）、目录与产物地图、不可回退的契约、以及换机易踩的三个坑。
 
 ---
 
@@ -534,9 +540,14 @@ with _FileLock(self._lock_file):
 | `schedule` | str | `"every_minute"` | cron-like 模式下的触发频率 |
 | `interval` | float \| None | `None` | 不为 None 时切换到固定间隔模式（**优先级高于 schedule**） |
 | `custom_hour` | int | `0` | DAILY 模式指定小时 |
+| `custom_minute` | int | `0` | DAILY 模式指定分钟 |
 | `minute_offset` | int | `0` | HOURLY 模式指定分钟偏移 |
-| `min_trigger_gap` | float | `5.0` | 防重复触发阈值（秒） |
+| `min_trigger_gap` | float | `5.0` | 历史兼容参数；窗口判重不再依赖该阈值 |
 | `label` | str | `"timed"` | 标识（last_result / 日志里用） |
+| `timezone` | str \| None | `None` | 显式时区（zoneinfo），处理 DST 跳过/重复；不传则本地 naive |
+| `deadline_seconds` | float \| None | `None` | 窗口过期多久后不再执行（标为 skipped 并计数） |
+| `misfire_policy` | str | `"collapse_to_latest"` | 错过窗口策略：`collapse_to_latest` / `skip` / `backfill` |
+| `ledger_path` | str \| None | `None` | 持久窗口台账路径；不传则仅进程内去重（日志显式告警） |
 
 **两种模式使用**：
 
@@ -550,11 +561,31 @@ TimedTask(interval=15.0, label="heartbeat")
 # 每小时 :30 分
 TimedTask(schedule=Schedule.HOURLY, minute_offset=30)
 
-# 每天凌晨 3 点
-TimedTask(schedule=Schedule.DAILY, custom_hour=3)
+# 每天凌晨 3 点（显式时区 + 持久台账）
+TimedTask(
+    schedule=Schedule.DAILY,
+    custom_hour=3,
+    timezone="Asia/Shanghai",
+    ledger_path="task_io_logs/schedule.db",
+    misfire_policy="backfill",
+    deadline_seconds=3600.0,
+)
 ```
 
-**防重复触发逻辑**：引擎每 0.5s 醒一次，但 run_once 内部会判断"距离上次触发是否小于 min_trigger_gap"，是的话直接 return。这避免了引擎 stop/wake 抖动导致的重复触发。
+**窗口与防重复语义**：执行循环在调用 `run_once()` 前先检查是否到期。目标时点前只等待，不执行业务；ProcessService 的 60 秒最大唤醒间隔也只负责检查，不会触发额外执行。hourly/daily 启动时选择最近的未来窗口，不跳过尚未到达的当次窗口。
+
+**持久窗口台账（BATCH-3A）**：传入 `ledger_path` 时，每个窗口以 `任务名/标签:窗口起点` 为稳定键登记到 SQLite 台账（`synchronous=FULL`）。窗口到期先 `begin_window` 登记，执行后 `complete_window` 落 `applied`；`applied` 后重投返回 `skipped=True, reason=already_applied`，不再执行。手动触发（直接调 `execute_once`）不登记台账，避免与窗口 fire_id 冲突。
+
+**错过窗口策略**：
+- `collapse_to_latest`（默认）：跳过旧窗口，只执行最近一个已到期窗口，并累计 `missed_windows`；旧窗口在台账中标为 `skipped`。
+- `skip`：跳过所有错过窗口只执行当前，全部标为 `skipped`。
+- `backfill`：逐个补跑所有错过窗口（每个独立幂等），然后执行当前窗口。
+
+**deadline**：`deadline_seconds` 过期的窗口标为 `skipped` 并计数，不静默丢弃。
+
+**时区/DST**：显式 `timezone` 时用 `zoneinfo` 处理 DST：跳过的窗口不产生 fire_id（通过 UTC 往返检测），重复的窗口以 UTC offset 区分。
+
+`snapshot()["schedule"]` 提供 `next_fire_at`、`last_fire_id`、`missed_windows`、`skipped_windows`、`misfire_policy`、`time_basis` 和台账计数。
 
 ---
 
@@ -629,6 +660,12 @@ def run_once(self):
 | `result_stream` | str | `"task_engine:results"` | 结果回写 Stream |
 | `block_ms` | int | `3000` | 阻塞等待超时（毫秒） |
 | `max_messages_per_poll` | int | `10` | 每 poll 最多处理几条 |
+| `journal_path` | str \| Path \| None | `None` | 持久 inbox 台账路径；不传则不做消费去重（启动告警） |
+
+**inbox 去重（BATCH-2C）**：传入 `journal_path` 时，每条消息以 `流名/组名:request_id` 为稳定键登记；
+执行成功先落「已应用 + 结果快照」再写结果流、最后 `XACK`。结果 `XADD` 失败或 `XACK` 失败会保留 PENDING，
+重投时命中 `applied` 只重放结果、不再执行任务。语义仍是 at-least-once：崩溃在“副作用已发生、尚未登记已应用”
+之间时仍可能再执行一次，需要下游自带幂等键。
 
 **使用**：
 
@@ -652,7 +689,7 @@ svc.start()
 
 ### 5.10 NngConsumerTask（可选）
 
-**适用场景**：需要高性能 P2P 消息传递；NNG PubSub/Pull 比 Redis Stream 延迟更低。
+**适用场景**：需要低延迟 P2P 消息传递、最新快照广播，或明确允许丢失的远程任务快路径。NNG 直连少一跳，但不承担数据保存；需要可靠投递、离线补收或重放时选择 Redis Stream。
 
 **文件**：`tasks/nng_consumer.py`
 **前置条件**：`pip install pynng`
@@ -670,8 +707,8 @@ svc.start()
 | `result_pub_url` | str | `None` | 可选：结果通过 Pub socket 回传 |
 
 **两种 socket 模式**：
-- **pull（默认）**：引擎是 Pull socket，生产者 PUSH 进来 → 可靠、有背压
-- **sub**：引擎是 Sub socket，生产者 PUB 广播 → 简单但无 ACK、可能丢消息
+- **pull（默认）**：引擎是 Pull socket，生产者 PUSH 进来 → 有传输背压，但**不持久化、无业务 ACK**，进程退出后在途消息可丢失
+- **sub**：引擎是 Sub socket，生产者 PUB 广播 → 简单但无 ACK、可能丢消息，只适合最新快照或允许丢失的通知
 
 ---
 
@@ -733,8 +770,10 @@ result: RunResult = dispatch(req)
 | 入口 | 消息来源 | 配置 | 可靠性 | 适用场景 |
 |------|---------|------|--------|---------|
 | **HTTP** | APIServer POST `/api/v1/run` | 纯 stdlib | 同步请求-响应 | 内部 API 调用、前端按钮触发 |
-| **Redis Stream** | `task_engine:run_requests` Consumer Group | `pip install redis` | 可靠（XREADGROUP + XACK） | 跨进程/跨服务解耦、持久化队列 |
-| **NNG PubSub** | PULL / SUB socket | `pip install pynng` | PULL 可靠 / SUB 无 ACK | 低延迟 P2P、高频广播 |
+| **Redis Stream** | `task_engine:run_requests` Consumer Group | `pip install redis` | 可恢复、at-least-once（XREADGROUP + XACK） | 可靠任务、结果缓冲、跨进程/跨服务解耦、离线补收 |
+| **NNG PULL / SUB** | PULL / SUB socket | `pip install pynng` | 均无持久化；PULL 仅有传输背压，SUB 无 ACK | 低延迟 P2P、最新快照、高频广播、允许丢失的快路径 |
+
+长期选型约束见[长期设计目标与开发准则](design-guidelines.md)：实时通信使用 NNG；数据保存与可靠投递使用 Redis Stream；长期任务状态保留 SQLite；全量历史行情进入专门归档存储。
 
 ---
 

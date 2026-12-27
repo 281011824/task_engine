@@ -1,13 +1,11 @@
 """{{description}}
 
-本骨架由 ``task_engine.cli new-project`` 生成（execution = {{execution}}），标准结构::
+本骨架由 ``{{create_command}}`` 生成（kind = {{resource}}，execution = {{execution}}），
+目录按职责分层::
 
     config.py      唯一配置源（Settings）
 {{layout_rows}}
-    tasks/         任务层：ThreadService 子类 + 基类
-    services/      运行时层：配置单例、计数、健康判定
-    tests/         无需引擎即可跑的用例
-    scripts/       运维脚本（smoke 自动验收）
+    tests/         不需要引擎即可运行的用例
 
 运行：``{{entry_command}}``（工作目录为本项目的上一级）。
 """

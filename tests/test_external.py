@@ -21,6 +21,8 @@ from task_engine.core.external import (  # noqa: E402
     LOST,
     PAUSED,
     RUNNING,
+    ExternalCommandConflict,
+    ExternalCommandExpired,
     ExternalTaskError,
     ExternalTaskExists,
     ExternalTaskNotFound,
@@ -121,15 +123,81 @@ def test_heartbeat_rejects_self_reported_lost() -> None:
         registry.heartbeat("t1", status=LOST)
 
 
-def test_commands_are_queued_and_drained() -> None:
+def test_commands_redeliver_same_id_until_ack() -> None:
+    """C-P1-01：拉取只增加投递次数，ACK 才终结指令。"""
+    clock = FakeClock()
+    registry = ExternalTaskRegistry(
+        heartbeat_interval=1.0, command_ttl_seconds=10.0, clock=clock
+    )
+    registry.register("worker", task_id="t1")
+    queued = registry.enqueue_command("t1", "pause", command_id="cmd-pause")
+
+    assert queued["command"]["status"] == "pending"
+    first = registry.pull_commands("t1")
+    assert [item["command_id"] for item in first] == ["cmd-pause"]
+    assert first[0]["deliveries"] == 1
+    assert registry.pull_commands("t1") == []  # 租约未到期时不密集重投
+
+    clock.advance(1.0)
+    replay = registry.pull_commands("t1")
+    assert [item["command_id"] for item in replay] == ["cmd-pause"]
+    assert replay[0]["deliveries"] == 2
+
+    acked = registry.ack_command(
+        "t1", "cmd-pause", outcome="succeeded", result={"status": PAUSED}
+    )
+    assert acked["ack_replayed"] is False
+    assert registry.pull_commands("t1") == []
+    assert registry.get_command("t1", "cmd-pause")["result"] == {"status": PAUSED}
+
+
+def test_ack_replay_is_idempotent_and_does_not_overwrite_result() -> None:
+    registry = ExternalTaskRegistry(clock=FakeClock())
+    registry.register("worker", task_id="t1")
+    registry.enqueue_command("t1", "pause", command_id="cmd-1")
+    registry.pull_commands("t1")
+
+    first = registry.ack_command(
+        "t1", "cmd-1", outcome="succeeded", result={"attempt": 1}
+    )
+    replay = registry.ack_command(
+        "t1", "cmd-1", outcome="succeeded", result={"attempt": 1}
+    )
+    assert first["ack_replayed"] is False
+    assert replay["ack_replayed"] is True
+
+    with pytest.raises(ExternalCommandConflict):
+        registry.ack_command("t1", "cmd-1", outcome="succeeded", result={"attempt": 2})
+    assert registry.get_command("t1", "cmd-1")["result"] == {"attempt": 1}
+
+
+def test_expired_command_is_not_delivered_or_acknowledged() -> None:
+    clock = FakeClock()
+    registry = ExternalTaskRegistry(command_ttl_seconds=5.0, clock=clock)
+    registry.register("worker", task_id="t1")
+    registry.enqueue_command("t1", "stop", command_id="cmd-expire")
+
+    clock.advance(5.0)
+    assert registry.pull_commands("t1") == []
+    assert registry.get_command("t1", "cmd-expire")["status"] == "expired"
+    with pytest.raises(ExternalCommandExpired):
+        registry.ack_command("t1", "cmd-expire", outcome="succeeded")
+
+
+def test_enqueue_command_id_replay_does_not_duplicate() -> None:
     registry = ExternalTaskRegistry(clock=FakeClock())
     registry.register("worker", task_id="t1")
 
-    registry.enqueue_command("t1", "pause")
-    registry.enqueue_command("t1", "resume")
+    first = registry.enqueue_command("t1", "pause", command_id="cmd-fixed")
+    replay = registry.enqueue_command("t1", "pause", command_id="cmd-fixed")
 
-    assert registry.pop_commands("t1") == ["pause", "resume"]
-    assert registry.pop_commands("t1") == []  # 取走即清空
+    assert first["replayed"] is False
+    assert replay["replayed"] is True
+    assert replay["pending_commands"] == 1
+    with pytest.raises(ExternalCommandConflict):
+        registry.enqueue_command("t1", "resume", command_id="cmd-fixed")
+    with pytest.raises(ExternalCommandConflict, match="尚未投递"):
+        registry.ack_command("t1", "cmd-fixed", outcome="succeeded")
 
 
 def test_invalid_command_is_rejected() -> None:
@@ -146,7 +214,7 @@ def test_unknown_task_raises_not_found() -> None:
     with pytest.raises(ExternalTaskNotFound):
         registry.heartbeat("missing")
     with pytest.raises(ExternalTaskNotFound):
-        registry.pop_commands("missing")
+        registry.pull_commands("missing")
 
 
 def test_re_register_after_lost_replaces_stale_lease() -> None:
@@ -215,13 +283,36 @@ def test_http_register_heartbeat_commands_delete(
     assert record["runs"] == 3
     assert record["last_result"] == {"frame": 9}
 
-    status, record = _call("POST", f"{base}/api/v1/external/tasks/ext-1/pause")
+    status, record = _call(
+        "POST",
+        f"{base}/api/v1/external/tasks/ext-1/pause",
+        {"command_id": "cmd-http-pause"},
+    )
     assert status == 202
     assert record["pending_commands"] == 1
+    assert record["command"]["command_id"] == "cmd-http-pause"
 
     status, payload = _call("GET", f"{base}/api/v1/external/tasks/ext-1/commands")
     assert status == 200
     assert payload["commands"] == ["pause"]
+    assert payload["deliveries"][0]["command_id"] == "cmd-http-pause"
+
+    ack_url = f"{base}/api/v1/external/tasks/ext-1/commands/cmd-http-pause/ack"
+    ack_body = {"outcome": "succeeded", "result": {"status": "paused"}}
+    status, payload = _call("POST", ack_url, ack_body)
+    assert status == 200
+    assert payload["status"] == "succeeded"
+    assert payload["ack_replayed"] is False
+
+    status, payload = _call("POST", ack_url, ack_body)
+    assert status == 200
+    assert payload["ack_replayed"] is True
+
+    status, payload = _call(
+        "GET", f"{base}/api/v1/external/tasks/ext-1/commands/cmd-http-pause"
+    )
+    assert status == 200
+    assert payload["result"] == {"status": "paused"}
 
     status, payload = _call("GET", f"{base}/api/v1/external/tasks")
     assert status == 200
@@ -233,6 +324,39 @@ def test_http_register_heartbeat_commands_delete(
     assert payload["status"] == "unregistered"
 
     status, _payload = _call("POST", f"{base}/api/v1/external/tasks/ext-1/heartbeat")
+    assert status == 404
+
+
+def test_http_failed_ack_requires_explicit_error(
+    external_api: tuple[str, ExternalTaskRegistry, FakeClock],
+) -> None:
+    base, registry, _clock = external_api
+    registry.register("worker", task_id="ext-1")
+    registry.enqueue_command("ext-1", "pause", command_id="cmd-1")
+    registry.pull_commands("ext-1")
+
+    status, payload = _call(
+        "POST",
+        f"{base}/api/v1/external/tasks/ext-1/commands/cmd-1/ack",
+        {"outcome": "failed"},
+    )
+    assert status == 400
+    assert "error" in payload["error"]
+
+    status, payload = _call(
+        "POST",
+        f"{base}/api/v1/external/tasks/ext-1/commands/cmd-1/ack",
+        {"outcome": "failed", "error": "pause failed"},
+    )
+    assert status == 200
+    assert payload["status"] == "failed"
+    assert payload["error"] == "pause failed"
+
+    status, _payload = _call(
+        "POST",
+        f"{base}/api/v1/external/tasks/ext-1/commands/missing/ack",
+        {"outcome": "succeeded"},
+    )
     assert status == 404
 
 

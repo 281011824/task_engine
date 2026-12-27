@@ -28,19 +28,42 @@ import threading
 import time
 import traceback
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar, cast
 
 from .history import RunHistoryStore
 from .params import TaskParams, build_params
 
+# L-P1-01：进程内「同名实例租约」。
+# stop() 超时的实例会把线程标成 abandoned，而引擎侧往往已把它移出服务列表
+# （`/terminate`、DELETE、worker stop_service、面板重启）。此时如果再 new 一个
+# 同名实例并 start()，两个线程会同时执行同一个任务（双跑），且旧线程不再被
+# 任何注册表跟踪。这里按 name 维护进程内租约：只要上一个同名实例的线程还活着，
+# 就拒绝启动第二个实例（fail-closed），直到它真正退出。
+_LIVE_LEASES: dict[str, ThreadService] = {}
+_LEASE_LOCK = threading.Lock()
 
-def _history_recorded(func):
+
+def live_instance_names() -> tuple[str, ...]:
+    """当前持有租约的服务名（排障 / 测试断言用）。"""
+    with _LEASE_LOCK:
+        return tuple(sorted(_LIVE_LEASES))
+
+
+_ServiceMethod = TypeVar("_ServiceMethod", bound=Callable[..., Any])
+
+
+async def _resolve_awaitable(value: Awaitable[Any]) -> Any:
+    return await value
+
+
+def _history_recorded(func: _ServiceMethod) -> _ServiceMethod:
     """包装 run_once：记录耗时/结果/异常，再把原返回值或异常透传给调用方。"""
     if inspect.iscoroutinefunction(func):
 
         @functools.wraps(func)
-        async def async_wrapper(self, *args: Any, **kwargs: Any) -> Any:
+        async def async_wrapper(self: ThreadService, *args: Any, **kwargs: Any) -> Any:
             started = time.perf_counter()
             started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
             try:
@@ -63,11 +86,11 @@ def _history_recorded(func):
             )
             return result
 
-        async_wrapper._history_recorded = True  # type: ignore[attr-defined]
-        return async_wrapper
+        cast(Any, async_wrapper)._history_recorded = True
+        return cast(_ServiceMethod, async_wrapper)
 
     @functools.wraps(func)
-    def wrapper(self, *args: Any, **kwargs: Any) -> Any:
+    def wrapper(self: ThreadService, *args: Any, **kwargs: Any) -> Any:
         started = time.perf_counter()
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         try:
@@ -90,8 +113,8 @@ def _history_recorded(func):
         )
         return result
 
-    wrapper._history_recorded = True  # type: ignore[attr-defined]
-    return wrapper
+    cast(Any, wrapper)._history_recorded = True
+    return cast(_ServiceMethod, wrapper)
 
 
 class ThreadService(ABC):
@@ -188,11 +211,35 @@ class ThreadService(ABC):
                     self.last_result = previous
 
     # ------------------------------------------------------------------ 生命周期
+    def _acquire_lease(self) -> bool:
+        """抢占同名实例租约；被仍存活的同名实例持有时返回 False。"""
+        with _LEASE_LOCK:
+            holder = _LIVE_LEASES.get(self.name)
+            if holder is not None and holder is not self and holder.alive:
+                self.logger.error(
+                    "%s 的同名实例（id=%s）线程仍存活，拒绝启动第二个实例；"
+                    "请等待其退出或重启进程",
+                    self.name,
+                    id(holder),
+                )
+                return False
+            _LIVE_LEASES[self.name] = self
+            return True
+
+    def _release_lease(self) -> None:
+        """线程已确认退出后释放租约（重复调用安全）。"""
+        with _LEASE_LOCK:
+            if _LIVE_LEASES.get(self.name) is self:
+                _LIVE_LEASES.pop(self.name, None)
+
     def start(self) -> bool:
         """启动任务线程。重复调用返回 False（不报错）。
 
         M-5：上一次 stop() 超时后线程仍存活时，禁止重启（否则会与旧线程
         并发执行 run_once）；如需恢复请重建实例。
+
+        L-P1-01：重建实例也不行 —— 同名租约在旧线程真正退出前不放行，
+        避免「旧实例被移出注册表 + 新实例启动」造成的双跑。
         """
         with self._lifecycle_lock:
             if self._thread is not None and self._thread.is_alive():
@@ -203,6 +250,8 @@ class ThreadService(ABC):
                     "%s 上次停止超时且旧线程仍存活，禁止重启；请重建实例",
                     self.name,
                 )
+                return False
+            if not self._acquire_lease():
                 return False
             self._stop_event.clear()
             self._thread = threading.Thread(
@@ -234,6 +283,7 @@ class ThreadService(ABC):
                     )
                 else:
                     self._thread = None
+                    self._release_lease()
             snap = self.snapshot()
             self.logger.info(
                 "%s stopped (runs=%s errors=%s)",
@@ -321,8 +371,12 @@ class ThreadService(ABC):
         """
         result = self.run_once()
         if inspect.isawaitable(result):
-            return asyncio.run(result)
+            return asyncio.run(_resolve_awaitable(result))
         return result
+
+    def _should_execute(self) -> bool:
+        """执行循环内部钩子；定时任务用它把唤醒与到期解耦。"""
+        return True
 
     def _loop(self) -> None:
         """守护线程主循环。
@@ -342,16 +396,17 @@ class ThreadService(ABC):
                 if self._pause_event.is_set():
                     # ✅ 未暂停 → 正常执行 run_once
                     try:
-                        self.execute_once()
-                        with self._metrics_lock:
-                            self.run_count += 1
-                        if consecutive_errors > 0 and self._recovery_on_success:
-                            self.logger.info(
-                                "%s recovered from %d consecutive errors",
-                                self.name,
-                                consecutive_errors,
-                            )
-                        consecutive_errors = 0
+                        if self._should_execute():
+                            self.execute_once()
+                            with self._metrics_lock:
+                                self.run_count += 1
+                            if consecutive_errors > 0 and self._recovery_on_success:
+                                self.logger.info(
+                                    "%s recovered from %d consecutive errors",
+                                    self.name,
+                                    consecutive_errors,
+                                )
+                            consecutive_errors = 0
                     except Exception:
                         with self._metrics_lock:
                             self.error_count += 1
@@ -405,7 +460,7 @@ class ThreadService(ABC):
             raise
 
     @abstractmethod
-    def run_once(self):
+    def run_once(self) -> Any:
         """执行一次业务逻辑（必须实现）。"""
 
     def idle_seconds(self) -> float:

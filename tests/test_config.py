@@ -74,6 +74,15 @@ def test_defaults_are_used_when_engine_json_missing(tmp_path: Path) -> None:
     assert engine["panel"]["enabled"] is True
 
 
+def test_external_command_ttl_is_configurable(tmp_path: Path) -> None:
+    _write_engine(tmp_path, {"external": {"command_ttl_seconds": 12.5}})
+
+    settings = ConfigStore(tmp_path).external_settings()
+
+    assert settings["command_ttl_seconds"] == 12.5
+    assert settings["heartbeat_interval"] == 5.0
+
+
 def test_unknown_section_or_key_is_rejected(tmp_path: Path) -> None:
     _write_engine(tmp_path, {"server": {"http_port": 9000}, "oops": {}})
     with pytest.raises(ConfigError, match="未知分组"):
@@ -158,6 +167,51 @@ def test_snapshot_contains_engine_tasks_registry(tmp_path: Path) -> None:
     assert snapshot["engine"]["server"]["http_port"] == 8765
     assert [item["name"] for item in snapshot["tasks"]] == ["demo_task"]
     assert snapshot["registry"]["count"] == 1
+
+
+# ------------------------------------------------------------------ 敏感信息脱敏（SEC-P1-01）
+def test_snapshot_redacts_engine_and_task_secrets(tmp_path: Path) -> None:
+    """快照是面板/CLI 的读接口：token、连接串密码、任务参数密钥都不得回显。"""
+    store = ConfigStore(tmp_path)
+    _write_engine(
+        tmp_path,
+        {
+            "server": {"auth_token": "tok-super-secret"},
+            "coordination": {"redis_url": "redis://:p@ssw0rd@127.0.0.1:6379/0"},
+        },
+    )
+    store.sync([], descriptors=[ServiceDescriptor("demo_task", DemoTask, "tests.demo")])
+    store.save_task(
+        "demo_task", {"params": {"interval": 1.0, "api_token": "task-secret"}}
+    )
+
+    text = json.dumps(store.snapshot(), ensure_ascii=False)
+
+    assert "tok-super-secret" not in text
+    assert "p@ssw0rd" not in text
+    assert "task-secret" not in text
+    assert "127.0.0.1:6379" in text  # 主机保留，排障时仍能确认连的是谁
+    assert store.snapshot()["engine"]["server"]["auth_token"] == "***"
+
+
+def test_save_task_restores_redacted_placeholders(tmp_path: Path) -> None:
+    """面板「读脱敏视图 → 改别的字段 → 写回」不得把真实密钥写成 ***。"""
+    store = ConfigStore(tmp_path)
+    store.sync([], descriptors=[ServiceDescriptor("demo_task", DemoTask, "tests.demo")])
+    store.save_task(
+        "demo_task", {"params": {"interval": 1.0, "api_token": "real-secret"}}
+    )
+
+    view = store.load_task_raw("demo_task", redact_sensitive=True)
+    assert view is not None
+    assert view["params"]["api_token"] == "***"
+
+    view["params"]["interval"] = 2.0
+    store.save_task("demo_task", view)
+
+    raw = store.load_task_raw("demo_task")
+    assert raw is not None
+    assert raw["params"] == {"interval": 2.0, "api_token": "real-secret"}
 
 
 # ------------------------------------------------------------------ 参数注入

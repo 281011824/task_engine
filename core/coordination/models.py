@@ -151,8 +151,8 @@ class ObservedState:
         if not isinstance(d, dict):
             raise ValueError("observed record must be an object")
         pid_raw = d.get("pid")
-        pid = _as_int(pid_raw, -1)
-        pid = None if pid <= 0 else pid
+        pid_value = _as_int(pid_raw, -1)
+        pid: int | None = None if pid_value <= 0 else pid_value
         err = d.get("last_error")
         if err == "" or err is None:
             err = None

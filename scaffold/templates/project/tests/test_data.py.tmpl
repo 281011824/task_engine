@@ -1,0 +1,35 @@
+"""数据模块测试：模型校验、有界存储与最新记录。"""
+
+from __future__ import annotations
+
+import pytest
+
+from {{name}}.data import Record, Store
+
+
+def test_record_rejects_blank_task() -> None:
+    with pytest.raises(ValueError, match="task"):
+        Record(task="  ", payload={})
+
+
+def test_record_rejects_non_dict_payload() -> None:
+    with pytest.raises(TypeError, match="payload"):
+        Record(task="demo", payload=[1, 2])  # type: ignore[arg-type]
+
+
+def test_store_assigns_increasing_seq_and_keeps_latest() -> None:
+    store = Store(max_items=2)
+
+    first = store.put(Record.from_payload("a", {"v": 1}))
+    second = store.put(Record.from_payload("b", {"v": 2}))
+    third = store.put(Record.from_payload("a", {"v": 3}))
+
+    assert (first.seq, second.seq, third.seq) == (1, 2, 3)
+    latest = store.latest("a")
+    assert latest is not None and latest.payload == {"v": 3}
+    assert store.snapshot()["count"] == 2  # 有界：只保留最近 2 条
+
+
+def test_store_requires_positive_capacity() -> None:
+    with pytest.raises(ValueError, match="max_items"):
+        Store(max_items=0)

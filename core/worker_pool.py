@@ -225,22 +225,31 @@ class WorkerPool:
     def _move(self, name: str, source: WorkerProcess, target: WorkerProcess) -> None:
         """stop(source) → create(target)；失败则回滚到 source。"""
         spec = dict(self._specs[name])
-        payload = {
-            "class_path": spec.get("class_path") or "",
-            "name": name,
-            "kwargs": dict(spec.get("kwargs") or {}),
-            "file": spec.get("file") or "",
-            "class_name": spec.get("class_name") or "",
-        }
+        class_path = spec.get("class_path") or ""
+        kwargs = dict(spec.get("kwargs") or {})
+        file = spec.get("file") or ""
+        class_name = spec.get("class_name") or ""
         source.command("stop_service", name=name)
         try:
-            target.create_service(**payload)
+            target.create_service(
+                class_path=class_path,
+                name=name,
+                kwargs=kwargs,
+                file=file,
+                class_name=class_name,
+            )
         except Exception:
             logger.exception(
                 "migrate %s -> worker %s failed, rolling back", name, target.pid
             )
             try:
-                source.create_service(**payload)
+                source.create_service(
+                    class_path=class_path,
+                    name=name,
+                    kwargs=kwargs,
+                    file=file,
+                    class_name=class_name,
+                )
             except Exception:
                 logger.critical("rollback %s to worker %s failed", name, source.pid)
             raise

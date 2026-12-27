@@ -1,0 +1,1457 @@
+# 金融生产方向指导性意见与整改台账
+
+> 状态：**NO-GO（金融生产准入未通过）**
+> 审核日期：2026-12-27
+> 适用范围：`task_engine` 核心、消息链路、协调控制、任务生命周期、脚手架与运维控制面
+> 文档定位：整改原则、模块边界、问题台账和分批验收依据；不替代代码、API 契约和监管合规评审。
+
+## 0. 换机续接指南（先读这一节）
+
+**目标**：换一台设备后，只读这一节就能恢复到“能继续开发”的状态，不需要翻聊天记录。
+
+### 0.1 五条命令恢复现场
+
+```bash
+# 1) 环境（Python 3.10+，虚拟环境在 /opt/plugins/env）
+cd /opt/plugins && ./env/bin/python -V
+
+# 2) 全量测试（真实 Redis；密码从 ~/.rediscli 读取，库 2 专供测试）
+PW=$(sed -n 's/^-a //p' ~/.rediscli) && \
+TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2" \
+PYTHONPATH=/opt/plugins ./env/bin/python task_engine/scripts/quality_gate.py
+
+# 3) 静态质量（core 基线 0 errors / 0 files；任何新增错误均失败）
+./env/bin/python -m ruff check task_engine
+./env/bin/python -m ruff format --check task_engine
+cd /opt/plugins/task_engine && ../env/bin/python scripts/type_gate.py
+
+# 4) 全部演练 + 证据清单（证据固定写到 /opt/plugins/task_io_logs/drill/）
+cd /opt/plugins && PW=$(sed -n 's/^-a //p' ~/.rediscli)
+export TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2"
+./env/bin/python task_engine/scripts/drill/fault_injection.py   --output task_io_logs/drill/fault_injection.json
+./env/bin/python task_engine/scripts/drill/disaster_recovery.py --output task_io_logs/drill/recovery.json
+./env/bin/python task_engine/scripts/drill/security_drill.py    --output task_io_logs/drill/security.json
+./env/bin/python task_engine/scripts/drill/coordination_recovery.py --output task_io_logs/drill/coordination.json
+./env/bin/python task_engine/scripts/drill/capacity_benchmark.py --output task_io_logs/drill/capacity.json
+./env/bin/python task_engine/scripts/drill/fsync_baseline.py    --output task_io_logs/drill/perf_baseline.json
+./env/bin/python task_engine/scripts/drill/audit_retention.py   --output task_io_logs/drill/audit_retention.json
+./env/bin/python task_engine/scripts/drill/archive_storage_baseline.py --output task_io_logs/drill/archive_storage_baseline.json
+./env/bin/python task_engine/scripts/drill/nng_inbox.py         --output task_io_logs/drill/nng_inbox.json
+./env/bin/python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill
+
+# 5) 校验证据未被改动（复核前必跑）
+./env/bin/python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill --verify
+```
+
+当前基线（2026-12-27 最后一次实测，BATCH-24 后）：**670 collected / 670 passed / 0 skipped**，统一 `quality_gate.py` 通过，Ruff lint 与 **174 文件格式检查**通过，core 类型门禁 **0 errors / 0 files**，audit mypy 8 文件通过。生产包（排除 tests）尚有 **330 errors / 33 files**，不属于已清零范围。收集数请用 `pytest --collect-only` 核对（BATCH-19/20/21/22/23 的快照分别为 637/643/656/660/669 passed；本批新增 1 个格式门禁回归用例；口径以收集总数为准）。
+
+### 0.2 当前状态一屏速览
+
+| 维度 | 现状 |
+|---|---|
+| 准入结论 | **NO-GO**；开发缺口只剩 `D-P0-01`（RPO 未定档），其余 P0 为 `CLOSED-PENDING-REVIEW`，未经人工复核不得转 `CLOSED` |
+| 已完成批次 | BATCH-0/1/2A/2B/2C/3A/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25（验收记录见 §6；§6 内各批数字是**当时快照**，当前状态以 §0.2/§5.2 为准） |
+| 未关闭 P0 | `D-P0-01` 仍 **OPEN**：代码侧已 `synchronous=FULL` + WAL，但 RPO 未定档、掉电窗口未量化，需业务签字；其余 P0 均为 `CLOSED-PENDING-REVIEW`（`M-P0-03` 见 §6.14，`S-P0-01`/`DR-P0-01` 见 §6.3） |
+| 待人工复核 | §6.0.1 复核记录表（复核人 / 日期 / 证据哈希 / 结论），输入是 `manifest.json`；`PERF-P1-02`（607.6 msg/s，5 轮全部 ≥586）、`S-P0-01`、`DR-P0-01`、`M-P0-03`（`nng_inbox.json`）、`L-P1-01`/`L-P1-02`（BATCH-19）、`C-P1-01`（BATCH-20）、`O-P1-01`（BATCH-21）、`Q-P1-02`（BATCH-23，代码+回归测试）仍未复核；**`S-P1-02` 已于 2026-12-27 复核转 `CLOSED`**（结论限定“方法正确”，`git_dirty=true`） |
+| 下一步开发入口 | **P0 开发项只剩 `D-P0-01`**（RPO 定档，业务签字）；`PERF-P1-02`/`M-P0-03`/`S-P0-01`/`DR-P0-01` 待人工复核；**P1 仍有 4 项未关闭**：`Q-P1-03` 为 **IN PROGRESS**（core 已清零，生产包其余 330 errors/33 files 与制品冻结待做，§6.20），`R-P1-01`/`H-P1-01`/`PERF-P1-01` 为 OPEN；`Q-P1-02` 已整改待复核（§6.19）；`SEC-P1-01` 为 **PARTIAL**（统一脱敏+泄露测试已完成，Secret 后端/轮换待做，§6.18）；`L-P1-01`/`L-P1-02`（§6.15）、`C-P1-01`（§6.16）与 `O-P1-01`（§6.17/§6.20）已整改待复核；三项业务参数待批准（审计保留月数、WORM 介质、销毁审批流） |
+| GO 门禁 | `python task_engine/scripts/drill/go_readiness.py`（exit 0 仅代表材料齐备，不代表已 GO） |
+
+### 0.3 目录与产物地图
+
+| 路径 | 作用 | 换机后注意 |
+|---|---|---|
+| `task_engine/core/` | 引擎核心：base、delivery（outbox/inbox + `inbox_guard.py` 消费去重）、scheduling（窗口台账）、coordination（协调/fencing）、security（RBAC/审批/审计 + `retention.py` 归档与纠删码） | 类型门禁只覆盖这里（`mypy core`） |
+| `task_engine/tasks/` | 任务实现：`redis_consumer.py`（含 inbox 三态）、`nng_consumer.py`（同样经 inbox）、`timed_task.py`（窗口/时区/DST） | 改动后必跑 `test_timed_window_ledger.py`、`test_redis_consumer*.py`、`test_inbox_contract.py` |
+| `task_engine/network/` | HTTP 控制面与消息适配；**不得引入 SQLite 长期状态** | 改 API 必跑 `test_security_api_gate.py` |
+| `task_engine/scripts/drill/` | 9 个演练/基准脚本 + 证据清单脚本 | 由 `tests/test_drill_scripts.py` 冒烟守护 |
+| `task_io_logs/drill/` | 演练证据 JSON + `manifest.json` | 证据可重生成，但复核后不得再改动 |
+| `task_engine/docs/financial-production-guidance.md` | 本台账（唯一真相） | 每批完成后回写 §6 验收记录与 §5 状态 |
+
+### 0.4 不可回退的契约（改代码前先确认没有踩线）
+
+- 未确认消息不可裁剪；容量水位只能转背压（§8，BATCH-2A 冻结）。
+- `at-least-once` + 业务幂等键；不得宣称 exactly-once。
+- 台账写失败必须 fail-closed：不执行副作用、不 ACK（INV-22）。
+- 协调失联先停本地、再谈接管；槽位锁 TTL 必须短于心跳 TTL（INV-21）。
+- 窗口 `fire_id` 持久化；DST 不产生不存在的窗口；DAILY 落入空隙顺延当天（INV-25）。
+- 审计只追加 + 哈希链；`CLOSED-PENDING-REVIEW → CLOSED` 只能由人工复核记录触发（§6.0.1）。
+- 禁止用更新 baseline、放宽断言、mock 数据冒充真实证据来制造绿灯。
+
+### 0.5 换机时最容易踩的三个坑
+
+1. `config/engine.json` 是**出厂配置**，`test_config` 要求它与代码默认值逐键相等；本地用 `cli.py <name> delete` 会写 `runtime.excluded_tasks`，导致该测试失败（见 §6.5 BATCH-9）。临时本地排除请用完再还原，或另开分支保存。
+2. 演练证据路径相对**工作区根** `/opt/plugins`，不在 `task_engine/` 内；在错误目录运行会生成第二份证据，导致 `manifest --verify` 报“未登记”。
+3. 全量测试必须带 `TASK_ENGINE_TEST_REDIS_URL`，否则涉及真实 Redis 的用例会 skip，看到的绿灯是假的。
+
+## 1. 总体结论
+
+当前任务引擎具备较完整的通用任务框架、进程内/跨进程消息适配、持久队列、Worker/外部任务、扩展机制、控制面板和单机性能基础，但尚不能直接承载未经业务幂等保护的下单、清算、账务或其他不可重复金融副作用。
+
+金融生产目标不是“功能数量多”或“平均分高”，而是：
+
+- 已接受的可靠任务不静默丢失；
+- 重试、恢复、脑裂和重放不产生重复业务副作用；
+- 调度不提前、不重窗口，错过窗口可检测并按策略处理；
+- 任一时间点只有一个可提交结果的写者；
+- 所有高权操作可识别主体、可追踪、可审计、可回退；
+- 运维人员能清楚区分当前状态、目标状态、待生效状态和失败状态；
+- 复杂度增长必须受控，新能力不得通过跨模块私接实现。
+
+本文件中的分数是工程证据达成率，不是监管认证。只有代码、自动测试、故障证据、运维证据和明确的业务验收共同成立，才可关闭对应问题。
+
+## 2. 八维度审核基线
+
+评分口径：实现约 40%、自动测试约 30%、生产态运行/故障证据约 30%。文档意图不等于实现；未验证项不得按完成计算。
+
+| 维度 | 权重 | 基线达成率 | 当前判断 |
+|---|---:|---:|---|
+| 功能完整性 | 15% | 65% | 功能覆盖较广；定时正确性、硬取消、停机和重启边界存在缺口 |
+| 消息完备性与有效性 | 20% | 46% | 保留/背压、能力预检、持久 outbox/inbox 机制已闭环；真实消费链路尚未接入 inbox，顺序与事务提交仍未达标 |
+| 性能指标 | 10% | 72% | 单机基准较好；真实 Redis、故障降级、容量与长期资源证据不足 |
+| 架构合理性 | 15% | 50% | 有 HA 框架；失联接管、陈旧写者、RPO、故障域和灾备未达标 |
+| 可维护性 | 10% | 56% | 标注与规范有基础；类型债务、门禁真实性和巨型入口函数需治理 |
+| 可扩展性 | 10% | 73% | Extension 与脚手架较好；分布式扩展、隔离和插件兼容协商不足 |
+| 易用性 | 5% | 78% | CLI/面板/文档较丰富；部署复现、配置一致性和错误指导仍需加强 |
+| 可控可观性 | 15% | 55% | 指标与控制较多；统一数据面、控制 ACK、追踪和持久审计不足 |
+
+加权基线约 **59/100**（BATCH-2B 后由 58 上调，仅反映“持久意图/outbox/inbox 机制 + 交易侧跨重启去重”闭环；inbox 未接入真实消费链路，不计入消息维度满分）。P0 存在时，无论平均分如何均保持 NO-GO。
+
+## 3. 不可突破的模块边界
+
+### 3.1 职责与依赖方向
+
+| 模块 | 只负责 | 不得承担 |
+|---|---|---|
+| `core/base.py` | 通用执行循环、暂停/停止、执行前内部钩子、运行统计 | 具体 cron 规则、交易语义、Redis/NNG 选择 |
+| `tasks/timed_task.py` | 时间窗口计算、到期判断、错过窗口计数与调度状态 | 通用线程管理、HTTP 控制、持久队列实现 |
+| `core/process_service.py` | 子进程监督、命令、心跳和有限唤醒 | 自行推断业务是否到期；绕过任务到期判定 |
+| `core/job_queue.py` | 持久 job、租约、重试、完成/失败提交 | 伪装下游 exactly-once、代替业务幂等台账 |
+| `core/coordination/` | 期望状态、分配、租约、epoch/fencing 与实例对账 | 具体任务逻辑；无 fencing 的下游副作用提交 |
+| `network/messaging/` | 消息契约、能力路由、适配器、服务端能力预检、保留/背压与可靠确认与传输观测 | SQLite 长期状态、交易规则、隐式跨语义降级 |
+| `network/http/` | 鉴权、请求边界、路由、响应和管理接口 | 业务状态机、调度算法、直接操作适配器内部 |
+| `core/extensions.py` | 扩展生命周期和注册契约 | 具体业务实现；隐式全局依赖查找 |
+| `business/` | 领域规则、业务幂等和领域存储 | 修改核心调度/网络内部状态来实现业务需求 |
+| `scaffold/` | 生成符合公共契约的资源与配置 | 生成另一套私有调度、消息或控制语义 |
+| `config/` | 配置 schema、校验、原子读写和运行覆盖 | 泄露 secret；绕过业务校验修改内部对象 |
+
+依赖必须沿公共契约流动。禁止为了少改几行代码，让核心导入业务、让业务直接修改引擎私有字段，或让控制面绕过领域服务直接操作数据面内部状态。
+
+### 3.2 变更边界规则
+
+1. 一个批次只处理一到两个明确问题，不做无关重构。
+2. 公共接口优先增量扩展；改变现有语义必须写清兼容影响和回退方式。
+3. 新增通路必须实现统一 Port，不允许业务代码新增后端判断。
+4. 新增配置必须同时提供默认值、边界校验、示例、状态展示和错误提示。
+5. 新增线程、进程、全局单例或后台轮询必须说明所有权、停止方式和资源上限。
+6. 不得用 `except: pass`、空成功结果、默认数据或自动降级掩盖失败。
+7. 控制面“已暂存”“已应用”“已确认”“重启生效”必须是不同状态。
+8. 核心纯度、模块归属和依赖方向检查必须随变更运行。
+
+## 4. 易用性与复杂可控性门禁
+
+### 4.1 易用性不是简化可靠性
+
+每项生产功能必须提供：
+
+- **安全默认值**：缺省配置不得扩大权限、丢失数据或隐式触发资金副作用。
+- **启动前检查**：依赖版本、端口、地址、权限和存储能力失败时给出修复建议并非零退出。
+- **可预览变更**：高风险配置支持 plan/diff/确认；禁止直接覆盖后无记录。
+- **明确状态文字**：当前值、目标值、待重启值、最近错误和最后操作时间可见。
+- **一致入口**：CLI、HTTP 和 HTML 使用同一应用服务与校验，不各写一套业务规则。
+- **可恢复操作**：失败信息包含是否已提交、是否可重试、如何回退和查询位置。
+- **文档同步**：公共行为变更必须更新现有使用文档，不产生相互矛盾的“新旧真相”。
+
+### 4.2 复杂度预算
+
+提交前必须回答：
+
+- 是否引入了新的核心概念？能否复用现有契约？
+- 稳态调用链是否变长？新增跳转是否必要且可解释？
+- 是否增加配置排列组合？非法组合是否在启动前被拒绝？
+- 是否增加运维人员必须记住的隐式规则？
+- 是否可以通过状态机、表格或单一路由解释降低认知负担？
+- 故障时是否能从一个快照回答“在哪里、哪一代、谁操作、是否提交”？
+
+若功能提高能力但显著降低可解释性，应先收缩设计，不得以“后续再整理”为理由合入。
+
+### 4.3 五维设计协同契约（架构 / 功能 / 金融 / 性能 / 消息）
+
+每个批次在写代码前，必须按下列五个视角各自给出结论；任一视角出现“未回答”即不得开工，避免用实现倒推设计后返工。
+
+| 设计视角 | 本批必须回答的问题 | 交付物（可评审） | 典型失败信号 |
+|---|---|---|---|
+| 架构设计 | 归属哪个模块？依赖方向是否仍单向？是否新增跨层调用或第二套真相？ | 模块归属说明、依赖图变更、回退边界 | 核心导入业务、业务改私有字段、控制面绕过领域服务 |
+| 功能设计 | 输入/输出、状态机、边界与错误是否完整？手动触发与自动触发是否区分？ | 状态与错误表、用例与反例清单 | 只实现成功路径、状态含义重叠、错误被吞 |
+| 金融设计 | 该动作是否可重复？唯一幂等键是什么？失败后资金/账务处于什么状态？ | 不变量列表、副作用点、对账口径 | 用“重试即可”代替幂等、把 at-least-once 说成 exactly-once |
+| 性能设计 | 峰值 QPS、容量水位、超时与背压策略？故障时是降级还是拒绝？ | 容量假设、背压/限流参数、压测与追峰结论 | 无上限队列、靠扩内存兜底、过载时静默丢弃 |
+| 消息设计 | 保证语义、顺序范围、确认时机、重放与死信、版本能力要求？ | 通道声明、确认/重试时序图、能力矩阵 | 发送成功当成处理成功、裁剪未确认消息、无能力预检 |
+
+协同规则：
+
+1. 五维结论必须落在同一份批次说明中，由同一评审记录归档；不得口头约定后再由实现“补文档”。
+2. 金融与消息视角具有**否决权**：不可重复副作用、不可确认投递、无能力预检，任一未解决即阻断合入。
+3. 性能结论必须是可复现的参数与测量口径，不接受“应该够快”。
+4. 架构视角只允许复用既有契约解决问题；确需新契约时，先写兼容与迁移路径，再改代码。
+5. 评审结论要能对应到台账问题 ID；无法映射的需求视为范围外，另立条目。
+
+### 4.4 防返工顺序（依赖 DAG）
+
+整改必须按下列顺序推进，后置批次不得抢先修改前置批次的语义，否则前面的验收证据会失效：
+
+```text
+通道语义冻结（at-least-once / 顺序范围 / 幂等责任）
+        ↓
+保留与背压（未确认不可裁、能力预检 fail-closed）      ← BATCH-2A ✅
+        ↓
+持久幂等台账 + outbox/inbox（业务意图与结果可恢复）   ← BATCH-2B ✅
+        ↓
+inbox 接入真实消费链路（Redis 任务入口）              ← BATCH-2C ✅
+        ↓
+调度持久化 fire_id、时区/DST、deadline、补跑策略      ← BATCH-3A ✅
+        ↓
+写者唯一性（Leader epoch、下游 fencing、fail-closed）  ← BATCH-3 ✅
+        ↓
+安全与审计（RBAC、审批、脱敏、不可抵赖）              ← BATCH-4 ✅
+        ↓
+容量与灾备演练（峰值、分区、异地恢复、对账）          ← BATCH-5
+```
+
+禁止的越序动作（会直接造成返工）：
+
+- 在持久幂等台账落地前，把“重试即安全”写进业务说明或扩大可靠通道使用面。
+- 在 fencing 落地前做多活/双写，或在协调失联时继续提交下游副作用。
+- 在能力预检落地前，宣称旧版本 Redis 已满足 RELIABLE。
+- 用调大 `maxlen`、延长保留期或增加内存来代替背压设计。
+- 用“后续补审计”换取高权接口先上线。
+
+## 5. 问题台账
+
+状态：`OPEN` 未处理；`IN PROGRESS` 正在分批整改；`PARTIAL` 仅部分风险关闭，仍阻断金融生产；`CLOSED-PENDING-REVIEW` 整改与演练已完成，但证据尚未通过人工复核或业务签字，不得据此宣称达标；`CLOSED` 必须附代码、测试和运行证据，且经人工复核确认。
+
+### 5.1 P0：金融生产阻断
+
+| ID | 问题 | 状态 | 关闭要求 |
+|---|---|---|---|
+| F-P0-01 | TimedTask 启动即触发、hourly/daily 跳期、60 秒轮询误触发 | **CLOSED / BATCH-1** | 到期前不执行、窗口不重复、错过窗口可见；进程与线程路径一致（验收记录见 §6） |
+| F-P0-02 | 调度缺持久 fire_id、时区/DST、deadline、跨重启幂等与补跑策略 | **CLOSED / BATCH-3A** | 持久窗口台账 + 显式时区/DST + deadline + 三种补跑策略；跨重启/DST/故障测试通过（验收记录见 §6） |
+| M-P0-01 | Redis Stream MAXLEN 可裁掉仍 PENDING 的消息正文 | **CLOSED / BATCH-2A** | 未确认消息不可裁；容量水位转为显式背压/安全保留（验收记录见 §6） |
+| M-P0-02 | 当前 Redis 6.0 不支持 XAUTOCLAIM，健康检查仍可能成功 | **CLOSED / BATCH-2A** | 启动/ready 校验真实能力，支持版本真实集成测试（验收记录见 §6） |
+| M-P0-03 | 无统一持久 intent/outbox/inbox；崩溃和 ACK 失败可重复副作用 | **CLOSED-PENDING-REVIEW / BATCH-18** | 三条入口共用 `InboxGuard`：Redis 任务入口（BATCH-2C，真实 Redis）、NNG 任务入口（真实 pynng PULL 重投只执行一次、缺 `request_id` 拒绝、租约占用跳过）、消息订阅链路（RELIABLE 重投只重放且必 ACK）。证据见 §6.14；剩余为 RPO/裁剪策略的业务批准（与 `D-P0-01` 同源） |
+| H-P0-01 | Agent 部分失联路径不停本地任务，TTL 接管可双跑 | **CLOSED / BATCH-3** | 看门狗机制：连续 `max_renew_failures` 次续约失败即停止所有本地任务并清除协调心跳；`_reconcile`/`_ensure_running` 在失联时 fail-closed（验收记录见 §6） |
+| H-P0-02 | 旧 Leader 可越 epoch 写 assignment | **CLOSED / BATCH-3** | `assign_with_epoch`/`unassign_with_epoch` 带 epoch 的 CAS 写入；Leader 检测到 epoch 不匹配时主动退位（验收记录见 §6） |
+| D-P0-01 | SQLite NORMAL 允许最近已接收入队在掉电时丢失 | OPEN | 明确 RPO；金融关键链路同步持久或采用一致复制。**当前**：代码侧已 `synchronous=FULL` + WAL，缺口是 RPO 数值定档与掉电窗口量化（业务签字项，见 §6.0 第 5 项） |
+| S-P0-01 | 共享 Token 无 RBAC/双人复核，审计不防篡改 | **CLOSED-PENDING-REVIEW / BATCH-5** | 角色白名单 + 双人审批 + 哈希链审计已挂在 API 写路径；真实 HTTP 渗透/回放演练通过（BATCH-7）。审计留存/WORM/异地已拆分为 S-P1-02（在 §5.2），不再阻塞本项 |
+| DR-P0-01 | 异地副本、协调恢复、RTO/RPO 与业务对账未演练 | **CLOSED-PENDING-REVIEW / BATCH-5** | 单机同目录骨架（BATCH-5）+ 在线备份/异地目录/冷启动 RTO/epoch 接管（BATCH-7）+ 真实 Redis 协调恢复（BATCH-10）。待复核：无真实跨机房，RPO 边界仍依赖 WAL 归档 |
+
+### 5.2 P1：高优先级工程与运维风险
+
+| ID | 问题 | 状态 | 关闭要求 |
+|---|---|---|---|
+| L-P1-01 | abandoned 旧任务被移除后可启动新实例，存在新旧双跑 | **CLOSED-PENDING-REVIEW / BATCH-19** | `ThreadService` 按 `name` 维护进程内租约：旧线程仍存活时同名新实例 `start()` 返回 `False`（覆盖 `/terminate`、`DELETE services`、面板重启、worker `stop_service` 等「先摘注册表再 stop」路径）；面板重建遇到未退出的旧实例直接拒绝并保留跟踪。回归：`test_same_name_instance_cannot_start_while_old_thread_alive`（§6.15） |
+| L-P1-02 | 持久队列停机只短等活动任务，随后可能关闭 SQLite | **CLOSED-PENDING-REVIEW / BATCH-19** | `JobRunner.stop()` 改为 drain（默认 5s，可配）→ 超时**显式升级**返回 `StopReport(drained=False, abandoned=...)` 并由 `APIServer.stop()` 记 ERROR；`JobQueueStore.close()` 幂等且关闭后读写抛 `JobQueueClosed`，迟到写回不再撞 `sqlite3.ProgrammingError`，租约保留待重启 at-least-once 恢复。回归：`test_stop_drains_running_job_before_returning` / `test_stop_escalates_then_close_fails_explicitly`（§6.15） |
+| C-P1-01 | 外部控制指令拉取即清空，无 ACK/执行结果 | **CLOSED-PENDING-REVIEW / BATCH-20** | `command_id` + TTL + 未 ACK 同 ID 重投 + 首次 ACK 固定结果 + 结果查询 + enqueue/deliver/ack 审计；同 ID 提交/ACK 幂等，失败结果必须有 error。真实脚手架挂载验证 pause 执行与 ACK；引擎重启持久化不在本项承诺内（§6.16） |
+| O-P1-01 | 消息控制面未统一接入所有 project 数据面，聚合可能重复 | **CLOSED-PENDING-REVIEW / BATCH-21（BATCH-24 补强）** | 数据面指标随租约心跳上报（`generation` + 紧凑 `channels`）；聚合键为「实例 + 代际 + topic」，`totals` 只对唯一键求和并给出 `sources`；旧代际 409、缺代际/非法上报 400，重复键或非法上报使 `complete=false`。控制面 `GET /api/v1/messaging[/instances]` 统一展示；真实 project 进程已端到端验证（§6.17）；BATCH-24 复核专项 21 passed 并清零数据面模块 4 个包级类型错误，仍待人工复核（§6.20） |
+| Q-P1-01 | 类型门禁在 mypy 缺失/空输出时可能假绿 | **CLOSED / BATCH-1** | 工具失败非零退出、空报告失败、回归退出码有测试（验收记录见 §6） |
+| Q-P1-02 | CI 性能/类型 report-only，全量测试未形成统一强制门禁 | **CLOSED-PENDING-REVIEW / BATCH-23（BATCH-25 补强）** | `quality_gate.py` 统一阻断 Ruff/格式/类型/全量 pytest；除仓库外非金融示例外 SKIP 即失败。CI 两个执行 job 均取消 `continue-on-error`，full 性能启用真实 Redis + strict + forbid-skip，唯一 `gate` 聚合状态在上游失败/取消时也失败。BATCH-25 补验 strict/jitter/repeat 与聚合条件，专项 45 passed；但远端 main 尚未包含这些改动、Actions 运行数为 0，required 设置因需认证而未核验，仍待真实 CI 与人工复核（§6.19/§6.21） |
+| Q-P1-03 | 全量类型错误 286 个、格式偏差（BATCH-23 实测 28 个文件）；本机运行期配置未冻结导致证据与制品不一致 | **IN PROGRESS / BATCH-24** | 已完成：28 个格式漂移文件清零并纳入强制门禁；core 69/11 → **0/0** 且 baseline 收紧为 `{}`；数据面模块 4 个包级类型错误清零。未完成：生产包（排除 tests）仍有 **330 errors / 33 files**；干净提交、运行配置冻结与唯一制品绑定未达成，证据不得声明绑定已发布版本（§6.20） |
+| R-P1-01 | 无锁依赖、SBOM、签名和唯一发布制品；工作树难绑定证据 | OPEN | 可复现构建、干净提交、制品摘要与灰度回滚 |
+| H-P1-01 | 无 AZ 反亲和、真实代码摘要和失败滚动自动回滚 | OPEN | 故障域调度、制品验真、滚动超时和回滚演练 |
+| SEC-P1-01 | 配置快照可能回显 Token/Redis URL 等敏感信息 | **PARTIAL / BATCH-22** | 已做**统一脱敏 + 泄露测试**：`GET /api/v1/config`、`/api/v1/panel/state`、`/api/v1/config/tasks/{name}` 与 `ConfigStore.snapshot()` 一律返回脱敏视图（token ⇒ `***`；连接串密码段 ⇒ `***`，保留协议/主机/用户名便于排障），面板「读-改-写」把 `***` 还原成原值。**未完成**：Secret 后端（`engine.json` 仍为 0640 明文）与密钥轮换流程（§6.18） |
+| PERF-P1-01 | HTTP 缺连接/请求预算、超时、限速和金融峰值降级压测 | OPEN | 过载拒绝可预测，峰值与恢复追峰满足 SLO；BATCH-7 实测 20 次失败鉴权无 429 |
+| PERF-P1-02 | 消息消费吞吐受单盘 fsync 限制（BATCH-7 实测约 290 msg/s） | **CLOSED-PENDING-REVIEW / BATCH-15** | 分组提交 + 跨消息提交流水线 + 合并 XACK 已落地（同拓扑 176.7 → **607.6 msg/s**，P50 20.89 → 5.01ms，P99 29.17 → 13.23ms，5 轮全部 ≥586，PEL=0）；**≥582 门槛达成**，待 §6.0.1 人工复核后转 `CLOSED` |
+| S-P1-02 | 审计留存、WORM 与异地保留未落地（BATCH-4 遗留前置，BATCH-7 从 S-P0-01 拆分） | **CLOSED / BATCH-17（复核 2026-12-27）** | 按月归档 + 裁撤锚定 + 只读封存/sha256 + 篡改检出（§6.12）；BATCH-17 补：保留策略与 WORM 选型方案、目录精简（整份副本 2.0× → XOR 4+1 的 1.25×，省 37.5%）、能力基线（归档 24 万条/s、校验 13.5 万条/s、单分片恢复 0.5ms），详见 §6.13。复核记录见 §6.0.1（结论限定“方法正确”，`git_dirty=true`） |
+
+### 5.3 P2：持续质量改进
+
+- Worker ready 后清零重启计数，需改为时间窗口和总预算。
+- 公共函数 docstring 偏低，APIServer/启动入口职责过重，应按既有边界逐步拆分。
+- 终态 job 数量清理不能替代金融审计保留策略。
+- 本地备份已验证可恢复 pending job，但不能据此关闭异地灾备问题。
+
+## 6. 分批实施路线
+
+### 6.0 全局优先级排序（按严重度与依赖）
+
+排序依据：先消除“静默丢失 / 静默重复 / 双写者”，再补审计与容量；同等级内优先影响面小、可独立验证、能锁死后续语义的项。
+
+| 序号 | 问题 ID | 主题 | 为什么排在这里 | 依赖 |
+|---|---|---|---|---|
+| 1 | M-P0-01 / M-P0-02 | 未确认不可裁 + 能力预检 | 直接决定 RELIABLE 是否名副其实，且必须先冻结保留语义，后面的幂等与扩容才有意义 | 无 ✅ BATCH-2A |
+| 2 | M-P0-03 | 持久幂等台账与 outbox/inbox | 解决崩溃/ACK 失败导致的重复副作用；依赖通道语义与保留边界已定 | 第 1 项 ✅ BATCH-2B/2C/18（Redis / NNG / 订阅三入口统一，待复核） |
+| 3 | F-P0-02 | 持久 fire_id、时区/DST、deadline、跨重启幂等 | 与第 2 项共用幂等与结果恢复机制，避免做两套 | 第 2 项 ✅ BATCH-3A |
+| 4 | H-P0-01 / H-P0-02 | Agent fail-closed、Leader epoch fencing | 消除双跑与陈旧写者；必须在多活/扩容前完成 | 第 1、2 项 ✅ BATCH-3 |
+| 5 | D-P0-01 | SQLite RPO 明确 | 决定哪些链路可用本地队列，影响第 2、3 项落点 | 第 2 项 |
+| 6 | S-P0-01 | RBAC、双人复核、不可抵赖审计 | 高风险操作上线前的最后一道闸 | 第 4 项 ⚠️ BATCH-4/5（待复核） |
+| 7 | DR-P0-01 | 异地恢复、RTO/RPO、对账演练 | 只有前面语义稳定后演练才有意义 | 全部 ⚠️ BATCH-5（演练骨架，待复核） |
+
+### 6.0.1 状态机与复核记录（BATCH-6 新增）
+
+`CLOSED-PENDING-REVIEW` 只能通过**人工复核记录**转 `CLOSED`，机械规则如下：
+
+1. 复核输入 = 证据目录下的 `manifest.json`（含每份证据的 sha256、git commit、工作树是否干净）。
+2. 复核人必须填写下表一行；缺任一项（复核人 / 日期 / 证据哈希前 12 位 / 结论）则状态不得变更。
+3. `git_dirty=true` 时只能复核“方法是否正确”，不得声明“已发布版本达标”（台账 R-P1-01 未关闭）。
+4. 证据被改动后 `evidence_manifest.py --verify` 必须失败，复核记录随之失效。
+5. `manifest.json` 自身每次新增/重生成证据都会重算 sha256；复核锚点是**证据文件自身的 sha256**，manifest 哈希只记录复核当时的快照，不作为长期比对基准。
+
+| 问题 ID | 复核人 | 复核日期 | 证据（manifest 条目 + sha256 前 12 位） | 结论 |
+|---|---|---|---|---|
+| S-P1-02 | 项目负责人（用户；本会话授权，AI 仅代录、未参与判定） | 2026-12-27 | `audit_retention.json` `3827e0d1810a`；`archive_storage_baseline.json` `20963203586d`（复核当时 `manifest.json` 快照 `8bb192fc45d1`，其后因新增 BATCH-18 证据已重算为 `1d14980f97d5`） | **方法正确**：按月归档、裁撤锚定、逐行哈希链跨文件校验、篡改（含同步改清单）检出、XOR 4+1 单分片恢复均可由上述证据复算。因 `git_dirty=true`，按规则仅复核方法，**不声明“已发布版本达标”**（R-P1-01 未关闭） |
+| PERF-P1-02 / S-P0-01 / DR-P0-01 / M-P0-03 / L-P1-01 / L-P1-02 / C-P1-01 / O-P1-01 / Q-P1-02 | （待填） | | | |
+
+生成/校验命令：
+
+```bash
+python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill
+python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill --verify
+```
+
+### BATCH-0：基线冻结与业务确认
+
+- 确认任务清单、金融副作用、调度窗口、幂等键、可接受延迟和补跑语义。
+- 确认 SLO、RTO、RPO、数据/审计保留和故障域。
+- 将证据绑定到干净提交和唯一制品，禁止把未提交工作树称为已发布版本。
+
+### BATCH-1：确定性与门禁真实性
+
+范围仅限：
+
+- TimedTask 到期判定、下一窗口推进、错过窗口计数和状态展示。
+- 线程循环与进程循环共同遵守“未到期只等待、不执行”。
+- 类型门禁缺工具、空报告和真实回归必须非零退出。
+
+本批未修改消息保留、协调协议或存储一致性，没有进行大爆炸迁移。F-P0-01 与 Q-P1-01 已按下列证据关闭，其余 P0 继续保持 NO-GO。
+
+**BATCH-1 验收记录（2026-12-27）**：
+
+- 调度/核心专项：80 passed；含真实 ProcessService 子进程“未来窗口不执行”回归。
+- 类型门禁专项：7 passed；项目环境为 85 errors / baseline 85，退出 0；系统 Python 缺 mypy 时退出 2。
+- CLI 隔离回归：61 passed；测试显式使用不可用端口，不读取开发机真实引擎。
+- 全量：456 passed、1 failed、7 skipped。唯一失败来自本机**未提交**的 `config/engine.json` 把 `video_*` 加入 `excluded_tasks`（运行期本地配置，不是提交代码漂移），归入 BATCH-0 工作树冻结处理。
+- Ruff 规则检查通过；仍有 4 个此前消息/脚手架文件未通过格式检查，本批未借机改写。
+- compileall 通过；类型 baseline 未更新，未通过放宽断言或跳过失败制造全绿。
+
+上述结果只关闭两个明确问题，不改变金融生产总体 NO-GO。
+
+### BATCH-2A：可靠消息的保留边界与能力预检
+
+范围仅限 `network/messaging/adapters/redis_stream.py`、错误类型与配置校验，不修改路由契约、不改业务模块：
+
+- 发布不再使用 `XADD MAXLEN` 盲裁剪；`maxlen` 语义改为**容量水位**。
+- 达到水位时先尝试仅回收已确认区间（`XTRIM MINID`，需服务端 >= 6.2），无法确定安全边界即显式背压拒绝，绝不裁掉未确认正文。
+- 构造时探测 `XAUTOCLAIM` 真实能力；不支持则 `subscribe()` fail-closed，`health()` 不为绿，扩展启动即拒绝。
+- `status()` 暴露服务端版本、能力、容量水位、背压拒绝次数与最近回收错误。
+
+验收要求：真实 Redis 6.0 上能力判定为不支持且健康非绿；容量压力下 PENDING 正文逐条可读；背压错误信息可直接指导处置。
+
+**BATCH-2A 验收记录（2026-12-27）**：
+
+- 发布路径已移除 `XADD MAXLEN`；`maxlen` 改为容量水位，达到水位先尝试 `XTRIM MINID` 回收已确认区间，否则抛 `BackpressureError`。
+- 构造时探测 `XAUTOCLAIM`；不支持则 `subscribe()` fail-closed，`health()` 与 `MessagingExtension.start()` 均拒绝，不降级。
+- 真实 Redis 6.0.16 证据：`bus.healthy=False`、`capabilities.xautoclaim=False`、`server_version=6.0.16`、`retention=never_trim_unacked`、订阅被 `RouteUnavailable` 阻断。
+- 真实容量压力证据：`maxlen=2`、两条 PENDING 未确认时第三次发布被背压拒绝，`XRANGE` 前后逐字节一致，`XLEN` 仍为 2。
+- 专项：`test_messaging_redis_safety.py` 9 passed、1 skipped（`XTRIM MINID` 用例需 >= 6.2，6.0 环境按预期跳过）。
+- 消息回归：`test_messaging.py`/`test_messaging_api.py`/`test_pubsub.py` 31 passed。
+- 全量：472 passed、1 failed、1 skipped；唯一失败仍是本机未提交 `excluded_tasks` 本地配置项，与本批无关。
+- Ruff 规则与格式、`compileall`、类型门禁（85/85）通过；baseline 未更新。
+
+仍未关闭：死信 Stream 仍使用近似 `MAXLEN` 保留（终态数据，另行评估审计留存）；未在 6.2+/7.x 与托管 Redis 上跑版本矩阵；业务幂等台账尚未建立（BATCH-2B）。
+
+### BATCH-2B：业务提交点与幂等台账
+
+- 建立持久 intent、outbox/inbox、结果恢复和稳定幂等键。
+- 验证处理成功→下游提交→ACK，以及各阶段崩溃和重放。
+- 在 A 批冻结的保留语义之上扩展，不得回头修改“未确认不可裁”的约定。
+
+**BATCH-2B 设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 新增 `core/delivery/`：`DeliveryJournal`（SQLite 台账）+ `OutboxRelay`（按稳定键重发）。它只提供“稳定键 + 状态机 + 崩溃可恢复”的机制，不定义幂等键语义、不承载业务规则。依赖方向仍是 `business → core` 单向；`network/messaging` 不引入 SQLite 长期状态；`core/job_queue.py` 不被复用为业务幂等台账。回退边界：删除接入点即回到原行为，台账文件可独立保留/丢弃。 |
+| 功能设计 | outbox 状态机：`pending → sent`、`pending → pending`（退避重试）、`pending → dead`（超次数）、`pending → failed`（不可自动重试，运维显式复位）。inbox 状态机：`processing → applied`、`processing → failed`（可重投）、`processing` 租约过期 → 重新 `processing`。重复键返回“已存在”且必须**不覆盖**原状态与正文；`in_flight`（租约未过期）显式拒绝并发应用。自动触发（relay）与人工/业务复位（`reset_for_retry`）严格区分。 |
+| 金融设计 | 不变量：INV-1 同一稳定键至多一条意图记录（并发提交亦然）；INV-2 重发时 `message_id` 逐字节不变；INV-3 `applied` 后重投不再执行副作用且复用已存结果；INV-4 崩溃后“已提交意图”不消失（本地 `synchronous=FULL`）；INV-5 `failed/dead` 与 `last_error` 必须可查询。副作用点有两处并分别处理：发布可重复（靠 `message_id` 收敛），业务应用由 inbox 收敛为至多一次。对账口径：`outbox` 各状态计数 + inbox `applied` 集合 = 下游可宣称已应用的集合。仍不宣称 exactly-once。 |
+| 性能设计 | 每次登记意图一次本地事务；`synchronous=FULL` 明确以写入吞吐换“不掉电丢意图”，这是资金决策台账的取舍，不套用到 `job_queue` 的 NORMAL。relay 默认 `batch=50`、`interval=0.5s`，无忙等；`pending` 读取受 limit 约束，退避上限 30s。不做自动裁剪，避免引入未经 BATCH-0 批准的保留策略，仅提供显式 `prune_sent(before)`。 |
+| 消息设计 | 语义仍为 at-least-once：发布成功→标记 `sent` 之间崩溃会用同一 `message_id` 重发；消费侧必须用 inbox 或下游自身幂等键收敛。不跨通道承诺顺序；能力预检与“未确认不可裁”沿用 BATCH-2A，不修改。死信与重投上限由消费方按 REL-03/REL-04 决定，机制层只记录 `attempts` 与错误。 |
+
+本批边界与不做的事：
+
+- 只在 `core/delivery/` 新增机制，并在 `business/trading` 用它替换进程内去重窗口；不改消息路由、保留语义、协调协议。
+- **不自动重放重启前未发布的意图**：是否重发属于资金决策，机制层只把它们标为 `failed` 并计数暴露，由运维判定。
+- 不关闭 M-P0-03：inbox 尚未接入真实消费链路，RPO/保留策略仍待 BATCH-0 批准。
+
+**BATCH-2B 验收记录（2026-12-27）**：
+
+- 新增 `core/delivery/`：`DeliveryJournal`（SQLite，`synchronous=FULL`）承载 outbox（意图：`pending/sent/dead/failed`）与 inbox（`processing/applied/failed`，含租约与结果缓存）；`OutboxRelay` 按稳定 `message_id` 重发，成功才标记 `sent`，失败按退避重试并记录 `last_error`。
+- 业务接入：`OrderExecutor` 的进程内去重集合换成持久台账（`business/trading/executor.py`），`TradingRuntime` 在规则状态同目录创建/关闭台账，`/state` 增加 `orders_pending`、`orders_abandoned` 与 `delivery` 台账快照。发送失败转为 `failed`（不自动重试），重启遗留的未发布意图被标为 `failed` 并计数，**不自动补发**。
+- 语义边界：仍是 at-least-once；发布成功→标记 `sent` 之间崩溃会用同一 `message_id` 重发，消费侧必须用 inbox 或下游幂等键收敛；不宣称 exactly-once。
+- 专项：`test_delivery_journal.py` 16 passed（并发同键只落一行、退避后 `message_id` 不变、重试预算耗尽进 `dead`、`applied` 重投不重复副作用、租约未过期拒绝并发、重新打开后记录不丢、`prune_sent` 只删已发）。
+- 交易回归：`test_business_trading.py` 72 passed，含新增“去重跨重启有效”和“重启不重放未发布意图”两个用例。
+- 组合回归：专项 + 交易 + 核心纯度 + 类型门禁 98 passed。
+- 全量（`TASK_ENGINE_TEST_REDIS_URL` 指向真实 Redis 6.0.16 db2）：490 passed、1 failed、1 skipped；唯一失败仍是本机未提交 `config/engine.json` 的 `excluded_tasks` 本地配置（BATCH-0 工作树冻结），与本批无关。
+- Ruff 规则检查通过；本批涉及文件已格式化，仍有 4 个前序文件（`network/messaging/adapters/nng.py`、`network/pubsub.py`、`tests/test_create_resources.py`、`tests/test_messaging.py`）未通过格式检查，未借机改写。
+- `compileall` 通过；类型门禁 85 errors / 11 files 与基线一致，未更新 baseline、未放宽断言。
+
+仍未关闭：inbox 尚未接入 `tasks/redis_consumer.py` 与消息订阅链路，因此“崩溃后重投导致重复业务副作用”只在机制与用例层面被收敛，尚未在真实消费路径上取得运行证据；台账为单机 SQLite，掉电/异地 RPO 仍受 D-P0-01 约束；保留与裁剪策略（除显式 `prune_sent` 外）待 BATCH-0 批准，本次未引入自动裁剪。
+
+### BATCH-2C：inbox 接入真实消费链路
+
+范围仅限 Redis 任务入口（`tasks/redis_consumer.py`）与它在 `run.py` 的装配参数；不改 `core/delivery` 语义、不改 `network/` 分层、不改保留与协调协议。
+
+**BATCH-2C 设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 消费侧属于 `tasks` 层，允许持有本地 SQLite；`network/` 仍不引入长期状态，`core/delivery` 只被调用不被修改。归属：`RedisConsumerTask` 自持 `DeliveryJournal`（路径由 `run.py` 注入），进程独占、单写者。稳定键为 `流名/组名:request_id`，`request_id` 缺省时用 Redis 消息 ID，保证同一消息重投得到同一键。回退边界：不传 `--redis-ingest-journal` 即回到无去重行为，并在启动期显式告警“重复副作用未被抑制”，不静默降级。 |
+| 功能设计 | 每条消息三态分支：`new` → 执行 → `complete_inbox(结果快照)` → 写结果流 → `XACK`；`applied` → 不执行，重放已存结果 → `XACK`；`in_flight` → 不执行、不 ACK、记 warn，保留 PENDING 等租约过期。台账自身故障（`sqlite3.Error`）转 `TransientDeliveryError`，不 ACK。任务执行异常先 `fail_inbox` 再走原有“死信 + ACK”。`applied` 但结果快照缺失视为台账损坏 → 死信 + ACK，用显式失败哨兵，不伪造成功。结果不可 JSON 序列化时保存可读副本并告警，避免“已执行但永久不可提交”的死循环。 |
+| 金融设计 | 不变量：INV-6 同一稳定键进入 `applied` 后重投不得再次执行副作用，只能重放结果；INV-7 `XADD`/`XACK` 失败不得造成二次执行；INV-8 台账不可用时宁可保留 PENDING 重复投递，也不得静默确认。诚实边界：崩溃发生在“副作用已发生、`complete_inbox` 未提交”之间时，重投仍会再执行一次，消费侧不能据此宣称 exactly-once，需下游自身幂等键或把副作用与台账纳入同一事务。 |
+| 性能设计 | 每条消息两次本地短事务（`begin_inbox`/`complete_inbox`），`synchronous=FULL` 换“不丢已应用记录”；不新增线程与内存队列，沿用现有批处理循环；`in_flight` 直接跳过，不阻塞同批其它消息；台账仍是 WAL + `busy_timeout=5000`。容量结论沿用 BATCH-2B，不改写入吞吐取舍。 |
+| 消息设计 | 确认时机后移到“结果快照已持久化之后”：`XADD` 失败或 `XACK` 失败都保留 PENDING，用同一稳定键重投并由 inbox 收敛为一次执行。语义仍为 at-least-once；不跨通道承诺顺序；能力预检与“未确认不可裁”沿用 BATCH-2A，不修改。 |
+
+本批边界与不做的事：
+
+- 只接入 Redis 任务入口；NNG 入口与 `network/messaging` 订阅链路留待后续批次复用同一 inbox 契约。
+- 不把 inbox 说成 exactly-once，也不因本批关闭 M-P0-03：真实 Redis 上的崩溃注入证据到位后仍需 BATCH-0 批准 RPO/保留策略。
+- 不引入自动清理，inbox 记录只随台账文件生命周期保留。
+
+**BATCH-2C 验收记录（2026-12-27）**：
+
+- 接入点：`tasks/redis_consumer.py` 新增 inbox 分支（`new` 执行 / `applied` 重放 / `in_flight` 跳过不 ACK），确认顺序改为“执行 → `complete_inbox(结果快照)` → 结果 `XADD` → `XACK`”；台账故障（`sqlite3.Error`）转 `TransientDeliveryError` 不 ACK；`applied` 但无结果快照走死信 + ACK 的显式失败，不伪造成功。
+- 装配：`run.py` 新增 `--redis-ingest-journal`（默认 `task_io_logs/ingest.db`，传 `off` 关闭），台账打不开即启动失败（`return 1`），关闭时在启动日志中显式标注 `inbox=off`；`RedisConsumerTask.delivery` 暴露台账计数与 `replayed`/`in_flight_skips`。
+- 诚实边界：任务执行异常仍按原路径死信 + ACK，同时 `fail_inbox` 允许人工重投再执行；“副作用已发生、`complete_inbox` 未提交”之间崩溃仍会再执行一次，未宣称 exactly-once。
+- 专项（mock 阶段注入 + 真实 Redis 6.0.16）：`test_redis_consumer_inbox.py` 11 passed——XACK 失败重投、结果 XADD 失败重投、跨重启同台账重投均只执行 1 次且 PENDING 清零；租约未过期不 ACK 不执行；台账损坏死信 + ACK；台账查询失败不 ACK；台账路径不可用 fail-closed；无台账时快照 `enabled=False`。
+- 组合回归：消费者/核心/messaging/台账/交易 163 passed（`TASK_ENGINE_TEST_REDIS_URL` 指向真实 Redis db2）。
+- 全量：501 passed、1 failed、1 skipped；唯一失败仍是本机未提交 `config/engine.json`（BATCH-0 工作树冻结），与本批无关。
+- 静态质量：Ruff 检查通过，本批 3 个文件已格式化（前序 4 个未格式化文件未顺手改动）；`compileall` 通过；类型门禁 85 errors / 11 files 与基线一致，未更新 baseline。
+
+仍未关闭：NNG 任务入口与 `network/messaging` 可靠订阅尚未共用该 inbox 契约；台账仍是单机 SQLite，掉电/异地 RPO 受 D-P0-01 约束；保留与裁剪策略仍待 BATCH-0 批准。M-P0-03 因此保持 PARTIAL。
+
+### BATCH-3A：调度持久化与时区语义（F-P0-02）
+
+范围仅限 `core/scheduling/`（新增窗口台账）、`tasks/timed_task.py`（接入）、`core/process_service.py`（进程路径保持同一到期判定）；不改消息、协调协议或存储一致性。
+
+**BATCH-3A 设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 新建 `core/scheduling/window_ledger.py`：`WindowLedger`（SQLite，`synchronous=FULL`）只承载「任务名 + 窗口起点」的状态机，与消息 inbox 完全独立——调度窗口需要按日期查询、支持补跑、不可裁剪，生命周期不同。依赖方向：`tasks → core/scheduling` 单向；`network/` 不引入。回退边界：不传 `ledger_path` 即回到进程内窗口状态，日志显式告警"跨重启不保证 exactly-once"。 |
+| 功能设计 | 窗口状态机：`pending`（已登记未执行）→ `applied`（已执行）/ `skipped`（跳过）/ `failed`（执行失败可重试）。同一窗口键至多一条记录；`applied` 后重投返回"已执行"不再触发。TimedParams 新增：`timezone`（默认 None = 本地 naive 保持兼容；显式指定用 `zoneinfo`）、`deadline_seconds`（窗口过期多久后不再执行，默认 None = 无限制）、`misfire_policy`（`collapse_to_latest` 默认 / `skip` / `backfill`）。`backfill` 按窗口顺序逐个补跑，每个窗口独立幂等。 |
+| 金融设计 | 不变量：INV-9 同一窗口键跨重启至多执行一次（`applied` 后不再触发）；INV-10 DST 跳过的窗口不产生 fire_id；INV-11 DST 重复的窗口以 UTC offset 区分（`fold=0`/`fold=1`），不合并；INV-12 `deadline_seconds` 过期的窗口标为 `skipped` 并计数，不静默丢弃。补跑语义：`collapse_to_latest` 只执行最近窗口并累计错过数；`skip` 跳过所有错过窗口只执行当前；`backfill` 逐个执行所有错过窗口（每个独立幂等）。 |
+| 性能设计 | 每次窗口判定一次本地事务；`synchronous=FULL` 换"不丢已执行窗口"；台账只增不删（金融审计要求），提供显式 `prune_applied(before)` 但默认不自动清理。窗口查询用索引 `(task_name, window_start)`。 |
+| 消息设计 | 本批不改消息语义。窗口台账与消息 inbox 共用"稳定键 + 状态机 + 崩溃可恢复"机制，但不共享表结构。调度窗口不经过 Redis Stream，不涉及 ACK/重投。 |
+
+本批边界与不做的事：
+
+- 只覆盖 TimedTask 的调度窗口；其他任务类型（interval-only、manual）不受影响。
+- 不引入分布式锁或 Leader 选举；多实例部署同一任务名时需 BATCH-3 的 fencing 保证单写者。
+- 不自动清理台账；`prune_applied` 需显式调用。
+- 时区默认保持本地 naive（兼容现有部署）；金融生产要求显式指定 `timezone`。
+
+**BATCH-3A 验收记录（2026-12-27）**：
+
+- 新增 `core/scheduling/`：`WindowLedger`（SQLite，`synchronous=FULL`）承载窗口状态机（`pending/applied/skipped/failed`），与消息 inbox 完全独立。支持 `begin_window`（幂等登记）、`complete_window`（确认执行）、`fail_window`（失败可重试）、`skip_window`（显式跳过）、`reset_window`（复位补跑）、`applied_windows`（时间范围查询）、`prune_applied`（显式清理，不自动裁剪）。
+- `tasks/timed_task.py` 接入：`TimedParams` 新增 `timezone`（zoneinfo，处理 DST 跳过/重复）、`deadline_seconds`（过期窗口标为 skipped 并计数）、`misfire_policy`（`collapse_to_latest`/`skip`/`backfill`）、`ledger_path`（持久台账路径，不传则日志显式告警）。DST 跳过的窗口通过 `_is_valid_local` 检测（UTC 往返转换），不产生 fire_id；DST 重复的窗口以 UTC offset 区分。
+- 确认顺序：窗口到期 → `begin_window` 登记 → 执行业务 → `complete_window` 落 applied → 返回结果；`applied` 后重投返回 `skipped=True, reason=already_applied`，不再执行。
+- 专项：`test_timed_window_ledger.py` 14 passed——跨重启不重复执行、DST 跳过窗口不产生 fire_id、DST 重复窗口可区分、deadline 过期标为 skipped 并计数、backfill 逐个补跑且各自幂等、collapse 把错过窗口标为 skipped、skip 跳过所有错过窗口、台账打不开 fail-closed、台账查询失败不执行、applied_windows 时间范围查询、prune_applied 只删已执行、reset_window 允许补跑。
+- 既有回归：`test_timed_scheduler.py` 5 passed + `test_process_service.py`（含真实子进程"未来窗口不执行"）通过，未破坏 BATCH-1 语义。
+- 全量：515 passed、1 failed、1 skipped；唯一失败仍是本机未提交 `config/engine.json`（BATCH-0 工作树冻结），与本批无关。
+- 静态质量：Ruff 检查通过，本批 4 个文件已格式化；`compileall` 通过；类型门禁 85 errors / 11 files 与基线一致，未更新 baseline。
+
+仍未关闭：多实例部署同一任务名时需 BATCH-3 的 fencing 保证单写者；台账仍是单机 SQLite，掉电/异地 RPO 受 D-P0-01 约束。
+
+**BATCH-3A 调试验证与冒烟测试记录（2026-12-27）**：
+
+调试阶段发现并已修复 4 个问题：
+
+1. `_next_valid_window` 循环上限不足：`EVERY_MINUTE` 步长 1 分钟，DST 跳过 1 小时需要 60 次迭代，原上限 48 次不够。修复：根据步长动态计算上限（`max(48, int(2.0 / step_hours) + 2)`），覆盖 2 小时 DST 跳过。
+2. 手动触发与窗口 fire_id 冲突：手动调用 `execute_once` 时 `fire_id` 是当前时间戳，可能与窗口时间冲突。修复：手动触发不登记台账（`is_manual` 分支），避免与窗口混淆。
+3. `complete_window` 返回值未检查：窗口记录不存在时返回 False 但不报错。修复：返回 False 时抛 `RuntimeError`，fail-loud。
+4. `skipped_windows` 计数与台账不一致：`skip_window` 失败（如窗口已 `applied`）时计数仍累计。修复：只在 `skip_window` 返回 True 时才累计 `_skipped_windows`。
+
+新增回归测试 3 项：`test_dst_every_minute_skips_full_gap`（DST 60 次迭代）、`test_manual_trigger_not_recorded_in_ledger`（手动触发不登记）、`test_manual_trigger_does_not_conflict_with_window`（手动触发后窗口仍可执行）。
+
+冒烟测试覆盖 7 个核心流程：正常触发（有台账）、跨重启不重复执行、deadline 过期、backfill 补跑、DST 处理、手动触发不登记台账、无台账模式——全部通过。
+
+性能冒烟：无台账 1000 次 `_should_execute` 0.23ms/op；有台账 1000 次 0.22ms/op（相当）；有台账 100 次完整执行 6.07ms/op（含 SQLite 事务）；WindowLedger 1000 次 begin+complete 4.6ms/op。无性能劣化。
+
+调试验证后全量：518 passed、1 failed（本机 config）、1 skipped。Ruff 通过；类型门禁 85 errors / 11 files 与基线一致。
+
+### BATCH-3：HA、生命周期与故障域
+
+范围仅限 `core/coordination/agent.py`、`core/coordination/leader.py`、`core/coordination/store.py`（写入路径 fencing）；不改业务模块、消息语义或调度窗口。
+
+**BATCH-3 设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 修改点集中在 `core/coordination/` 三个文件：Agent 增加失联 fail-closed（看门狗）、Leader 增加写入路径 epoch fencing。依赖方向不变；不引入新的存储层。回退边界：不传 `watchdog_enabled` / `fencing_enabled` 即回到原行为（但日志显式告警"脑裂防护未启用"）。 |
+| 功能设计 | **H-P0-01 修复**：Agent 增加看门狗线程，周期性检查所有本地任务的槽位锁；连续 `max_renew_failures`（默认 3）次续约失败即停止**所有**本地任务（而非仅失败的那个），并上报 `OBS_ERROR`。ProcessService 增加 `coord_heartbeat` 检查点：每次 `run_once` 前检查 Agent 是否存活（通过共享的 `threading.Event`），Agent 失联时 ProcessService 自动停止。**H-P0-02 修复**：Leader 的 `assign`/`unassign` 调用改为带 epoch 的 CAS 写入——`store.assign_with_epoch(task, instances, epoch)`，Lua 脚本校验当前 Leader 的 epoch 是否匹配；不匹配则拒绝写入。Leader 每次 `_reconcile_one` 前检查 `self._is_leader` 和 epoch 是否仍有效。 |
+| 金融设计 | 不变量：INV-13 Agent 失联时本地任务必须在 `slot_lock_ttl_ms` 内停止（看门狗保证）；INV-14 旧 Leader 的 assignment 写入必须被 epoch fencing 拒绝（不产生双跑）；INV-15 看门狗停止任务时必须上报 `OBS_ERROR` 并释放槽位锁，让 Leader 能接管。脑裂窗口：最坏情况下 `slot_lock_ttl_ms`（默认 8s）内可能出现双跑，但窗口有限且可观测。 |
+| 性能设计 | 看门狗周期 `slot_lock_ttl_ms / 3`（默认 ~2.7s），开销可忽略；epoch fencing 的 Lua 脚本增加一次 `GET` 校验，Redis 往返不增加。Agent 失联时停止所有本地任务的时间复杂度 O(n)，n = 本地任务数。 |
+| 消息设计 | 本批不改消息语义。协调事件（`ASSIGN_CHANGED`）仍通过 Pub/Sub 广播，丢失由轮询兜底。 |
+
+本批边界与不做的事：
+
+- 不实现完整的分布式锁服务（如 Raft/etcd）；仍用 Redis 租约 + fencing token。
+- 不做 AZ 反亲和调度（需要基础设施支持）；只保证同实例不双跑。
+- 不做制品验真和滚动回滚（BATCH-5 的演练内容）。
+- abandoned/drain/cancel/deadline 的进程监督闭环留待后续批次（L-P1-01/L-P1-02）。
+
+**BATCH-3 验收记录（2026-12-27）**：
+
+- H-P0-02 修复：`store.py` 新增 `acquire_leader_with_epoch`（原子抢 Leader + 递增 epoch）、`assign_with_epoch`/`unassign_with_epoch`（带 epoch 的 CAS 写入，Lua 脚本校验）。`leader.py` 的 `_reconcile_one` 和 `_reap_dead_instances` 全部改用带 epoch 的写入；检测到 epoch 不匹配时主动退位（`self._is_leader = False`）。
+- H-P0-01 修复：`agent.py` 新增看门狗线程（`_watchdog_loop`），周期性检查所有本地任务的槽位锁；连续 `max_renew_failures` 次续约失败即设置 `_coord_lost = True`、清除 `coord_heartbeat`、停止所有本地任务。`_reconcile` 和 `_ensure_running` 在 `coord_heartbeat` 被清除时 fail-closed（不启动新任务）。`_renew_and_report` 在续约失败时也增加看门狗计数。
+- 关键设计决策：`_coord_lost` 标志一旦设置就阻止看门狗重设心跳，避免并发竞态导致的"心跳反复设置/清除"。看门狗在无本地任务时也检查失败计数（因为 `_renew_and_report` 可能已停止任务）。
+- 专项：`test_coordination_ha.py` 8 passed——旧 epoch 写入被拒绝、unassign 也被拒绝、Leader 检测到 epoch 不匹配主动退位、看门狗停止所有任务、协调恢复后 `_coord_lost` 不被设置、看门狗关闭时保持原行为、Agent 停止时心跳清除、集成场景（旧 Leader 被拒绝后新 Leader 接管）。
+- 既有回归：`test_coordination.py` 21 passed，未破坏协调语义。
+- 全量：526 passed、1 failed（本机 config）、1 skipped。
+- 静态质量：Ruff 通过；类型门禁 70 errors / 11 files（比基线 85 少，因修复了 `redis_client` 类型注解），未更新 baseline。
+
+仍未关闭：多实例部署仍需真实网络分区测试；abandoned/drain/cancel/deadline 的进程监督闭环留待后续批次。
+
+### BATCH-4：安全、统一观测与审计
+
+范围：新增 `core/security/`（主体身份、最小权限、双人复核、脱敏、防篡改审计），并在 `network/http/api_server.py` 的写路径上真正生效；不改消息、调度与协调语义。
+
+**BATCH-4 设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 新建 `core/security/`，四个独立单元：`redaction`（纯函数，零状态）、`rbac`（策略表 + 判定）、`approval`（SQLite 持久审批）、`audit`（SQLite 哈希链）。`gate.py` 只做编排（鉴权 → 审批 → 审计），不持有业务逻辑。依赖方向：`network/http → core/security` 单向；`core/security` 不依赖 network/tasks。回退边界：`APIServer` 未注入 `security` 时保持旧行为，但启动日志显式告警“RBAC/审计未启用”。 |
+| 功能设计 | 主体：`Principal(subject, roles)`；角色 `viewer < operator < approver < admin`。动作→最小角色映射表，未知动作一律拒绝（fail-closed）。高风险动作（引擎 stop/restart、服务 terminate、配置写入）额外要求 `X-Approval-Id`，且审批必须是“两名不同主体”复核，申请人不得自审。审计事件记录 actor/roles/action/target/outcome/detail，detail 经脱敏后落库。 |
+| 金融设计 | 不变量：INV-16 未授权主体不得执行写动作（默认拒绝）；INV-17 高风险动作缺少有效双人审批时必须拒绝，不得降级为单人执行；INV-18 审计记录只可追加，任何改写/删除都能被 `verify_chain()` 定位到首个损坏序号；INV-19 审计与日志中不得出现明文 token/密码/密钥。诚实边界：审批为“同一进程/同一库内的双人”，跨实例防重放依赖共享库，本批不提供跨区域一致性。 |
+| 性能设计 | 审计写入 `synchronous=FULL`（安全优先），单条一次事务；哈希链只保留 `prev_hash` 与 `hash` 两列，无全表扫描；RBAC 判定为内存查表 O(1)；脱敏为线性遍历，仅作用于审计 detail 与日志参数。审计队列不做异步批处理，避免“崩溃丢审计”。 |
+| 消息设计 | 不改消息通道语义。审计事件不进入 Redis Stream，避免审计丢失与业务消息耦合；保留语义与 at-least-once 契约不变。 |
+
+本批边界与不做的事：
+
+- 不做完整身份提供方（OIDC/LDAP）对接，只提供 token→主体映射与可注入判定器。
+- 不做跨区域审计复制与 WORM 存储；单机 SQLite 哈希链是当前上限，异地留存属 DR-P0-01。
+- 不改面板前端交互；401/403 语义保持不变，仅新增 403 明确拒绝原因与审计留痕。
+- 不宣称 S-P0-01 已完全关闭：需 BATCH-5 的渗透/回放演练与留存策略批准。
+
+**BATCH-4 验收记录（2026-12-27）**：
+
+- 新增 `core/security/`：`redaction`（键名+凭据形态脱敏，递归深度上限，永不抛异常）、`rbac`（角色强弱 + 动作白名单 + 高风险标记，未知动作默认拒绝）、`approval`（SQLite `synchronous=FULL`，自审拒绝、一次性核销、作用域绑定、过期失效）、`audit`（SQLite 哈希链，`verify_chain()` 定位首个损坏序号）、`gate`（鉴权→审批→审计编排，审计失败即请求失败）。
+- API 接线：`APIServer` 新增 `security` 参数；`do_GET/do_POST/do_DELETE` 统一走 `_guard()`；未知 token → 401，角色不足/审批无效 → 403 并留审计；新增 `GET /api/v1/audit`（需 `approver`+）。
+- 启动装配：`run.py` 新增 `--rbac-config` / `--audit-log` / `--approvals-db`；`--rbac-config` 解析失败或主体非法即启动失败（fail-closed）；未配置时启动日志显式告警“无角色/审批/审计”。
+- 专项：`test_security_rbac_approval.py`（15）、`test_security_audit_gate.py`（15）、`test_security_api_gate.py`（8）共 **38 passed**——含死信链篡改/删行检测、审计落库脱敏（`super-secret-token` 不出现在库文件）、viewer 写被拒、admin 无审批被拒、审批通过后 202、审批重放被拒、跨动作审批被拒、`--rbac-config` 装配与坏配置 fail-closed。
+- 既有回归：`test_api_services.py` + `test_messaging_api.py` 13 passed（未破坏单 token 兼容路径）。
+- 全量：564 passed、1 failed（本机未提交 `config/engine.json`，BATCH-0 冻结）、1 skipped。
+- 静态质量：Ruff 全仓通过，本批文件已格式化；类型门禁 69 errors / 11 files（低于基线 85，未更新 baseline）。
+
+仍未关闭：无渗透测试/审批重放演练（BATCH-5）；审计为单机 SQLite 哈希链，WORM 与异地留存属 DR-P0-01；RBAC 仅 token 映射，未接 OIDC/LDAP。
+
+### BATCH-5：金融生产验证与受控发布
+
+范围：演练脚本与运行证据，不写新业务模块。所有演练脚本放在 `scripts/drill/`，输出结构化 JSON 证据到 `task_io_logs/drill/`。
+
+**BATCH-5 设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 演练脚本独立于业务代码，只调用公开 API 与台账；不修改 `core/`、`network/`、`tasks/`。每个脚本输出 JSON 证据（时间戳、场景、断言、结果、指标），可重复运行、可审计。 |
+| 功能设计 | 四类演练：①故障注入（SIGKILL、网络分区、磁盘满、时钟跳变）；②容量基准（吞吐、延迟、内存）；③灾备恢复（备份→恢复→对账）；④安全演练（渗透测试、审批回放）。每个场景有明确断言（如"SIGKILL 后重投不重复执行"），失败即退出码非零。 |
+| 金融设计 | 不变量：INV-20 SIGKILL 后未确认消息必须重投且不重复副作用；INV-21 网络分区期间不得双跑（看门狗 + epoch fencing 生效）；INV-22 磁盘满时审计/台账写入失败必须 fail-closed；INV-23 时钟跳变后窗口幂等仍成立；INV-24 恢复后对账一致（意图数、已执行数、结果数匹配）。RPO/RTO 目标：RPO ≤ 5s（`synchronous=FULL` 保证已确认记录不丢），RTO ≤ 60s（单进程重启 + 台账恢复）。 |
+| 性能设计 | 容量基准测量：消息吞吐（msg/s）、P50/P95/P99 延迟、内存峰值、SQLite 写入延迟。测试负载：1000 条消息/10 并发；每个场景运行 3 次取中位数，确保可重复。 |
+| 消息设计 | 不改消息语义。演练只验证既有契约：at-least-once、幂等、fail-closed、epoch fencing。 |
+
+本批边界与不做的事：
+
+- 不做真实多机房演练（需要基础设施）；网络分区用 mock 模拟。
+- 不做自动化 CI 集成；演练脚本手动运行，证据保存到本地文件。
+- 不做性能优化；只测量与记录，发现瓶颈留给后续批次。
+- 不宣称金融生产已达标：所有演练证据需人工复核后才能考虑 GO。
+
+### BATCH-5 演练脚本清单
+
+| 脚本 | 场景 | 关键断言 |
+|---|---|---|
+| `fault_injection.py` | SIGKILL、网络分区、磁盘满、时钟跳变 | INV-20/21/22/23 |
+| `capacity_benchmark.py` | 吞吐、延迟、内存 | 可重复的性能基线 |
+| `disaster_recovery.py` | 备份→恢复→对账 | INV-24 |
+| `security_drill.py` | 渗透测试、审批回放 | S-P0-01 关闭前置 |
+
+### BATCH-5 验收记录（2026-12-27）
+
+**演练脚本**：`scripts/drill/` 下 4 个脚本，全部通过。
+
+**故障注入**（`fault_injection.py`）：
+
+- SIGKILL：模拟 ACK 前崩溃，重投后消息未重复执行（INV-20，**mock 级**）。
+- 网络分区：看门狗停止所有任务，`coord_lost=True`（INV-21 的“单实例不自跑”，**未覆盖双实例不双跑**）。
+- 磁盘满：写入失败抛异常（INV-22，**实际验证的是“关闭连接后写入报错”，未注入 ENOSPC**）。
+- 时钟跳变：时钟回拨不触发、重投返回 `already_applied`（INV-23，**直接改 `_next_fire_at`，未验证调度计算**）。
+
+证据：`task_io_logs/drill/fault_injection.json`。
+
+**容量基准**（`capacity_benchmark.py`，fake redis + fake dispatch，串行 1000 条）：
+
+- 消息吞吐：**16,705 msg/s**（3 次中位数；第 3 次单次为 13,222，此前误抄为“中位数”）。
+- 窗口台账写入延迟：P50 4.09 ms，P95 6.13 ms，P99 8.02 ms。
+- 内存：`tracemalloc` 峰值 0.02 MB——**仅 Python 堆，非 RSS，不构成容量结论**。
+
+证据：`task_io_logs/drill/capacity.json`。
+
+**灾备恢复**（`disaster_recovery.py`）：
+
+- 备份→恢复→对账：四类台账计数与审计链一致（INV-24，**单机同目录、库已关闭后拷贝**）。
+- RTO：0.004s——**仅 3 次拷贝+对账耗时，不含进程启动/配置加载/Redis 重连/协调恢复**。
+- RPO：依据 `synchronous=FULL` 推断，**未用运行中或崩溃后的备份验证**。
+- inbox 对账为空对空（演练未产生 inbox 记录）。
+
+证据：`task_io_logs/drill/recovery.json`。
+
+**安全演练**（`security_drill.py`，进程内 `SecurityGate`，非 HTTP）：
+
+- 未授权访问：无 token/错误 token → 401，viewer 写 → 403，operator 高风险 → 403。
+- 审批回放：自审拒绝、重复使用拒绝、跨动作复用拒绝。
+- token 猜测：10 个弱 token 全部拒绝。
+
+证据：`task_io_logs/drill/security.json`。
+
+**结论**：演练脚本可运行、可重复，但证据强度只到“骨架级”。DR-P0-01 与 S-P0-01 置为 **CLOSED-PENDING-REVIEW**，不构成关闭依据；总体 NO-GO 不变。
+
+**最终验证（2026-12-27）**：
+
+- 全量测试：564 passed、1 failed（本机未提交 `config/engine.json`，BATCH-0 冻结）、1 skipped。
+- 静态质量：Ruff 全仓通过；类型门禁 69 errors / 11 files（低于基线 85，未更新 baseline）。
+
+### BATCH-5 复核意见（自查，2026-12-27）
+
+以下问题在复核演练证据时发现，**在修正前不得把演练结论写入任何达标声明**：
+
+| 编号 | 问题 | 位置 | 影响 |
+|---|---|---|---|
+| R-1 | 台账吞吐误抄为“13,222 中位数”，证据实为 16,705（13,222 是第 3 次单次值） | 本条验收记录 vs `capacity.json` | 已在本文修正；说明“人工誊写”环节无校验 |
+| R-2 | `disk_full` 场景未注入 ENOSPC，只验证了关闭连接的写入报错 | `scripts/drill/fault_injection.py` `drill_disk_full` | INV-22 实际未被验证 |
+| R-3 | `network_partition` 仅单实例，未验证双实例不双跑 | `drill_network_partition` | INV-21 只覆盖一半（看门狗），epoch fencing 竞争未演练 |
+| R-4 | `clock_jump` 直接赋值 `_next_fire_at`，绕过 `_reset_schedule`/`_should_execute` | `drill_clock_jump` | 真实时钟跳跃（尤其向前跨多窗口）行为未验证 |
+| R-5 | 容量基准用 fake redis + fake dispatch、串行执行，设计承诺的“10 并发”未实现 | `capacity_benchmark.py` | 数字不可外推为生产容量 |
+| R-6 | 内存指标为 `tracemalloc` 堆峰值，非 RSS | 同上 | 不能作为内存容量证据 |
+| R-7 | 灾备无异地、无协调状态、无进程重启；RTO/RPO 口径不成立 | `disaster_recovery.py` | DR-P0-01 仍实质未演练 |
+| R-8 | 备份在数据库全部 `close()` 后执行，未验证崩溃/运行中一致性 | 同上 | RPO 0 无证据；真实灾备最易在此出事 |
+| R-9 | 安全演练为进程内调用，无真实 HTTP `X-Approval-Id` 重放、无限速/暴力破解、未复验 token 不落审计库 | `security_drill.py` | S-P0-01 的“渗透测试”未被真正执行 |
+| R-10 | 与 BATCH-4 自定前置冲突：WORM/异地留存未做却曾标 CLOSED | §6 BATCH-4 边界 | 关闭口径不一致，需业务裁决 |
+| R-11 | drill 脚本不在 `mypy core` 范围、无 pytest 覆盖，且直接读写 `agent._coord_lost`/`task._next_fire_at`/`audit._conn` | `scripts/drill/` | 内核重构会让演练静默失效 |
+| R-12 | 证据为本地可写 JSON，无哈希清单/签名，时间戳取自本机时钟 | `task_io_logs/drill/` | 只能算演练记录，不能作合规留存 |
+
+### 6.1 BATCH-5 之后的下一步建议（按重要程度分级）
+
+分级口径：**P0 = 会让结论失真、或掩盖静默丢失/重复，必须下一批处理**；**P1 = 决定能否对外承诺指标，需在签字前完成**；**P2 = 工程质量与长期治理，可并行推进**。
+
+### P0（最高，先修证据有效性，避免“假绿”）
+
+| 序号 | 事项 | 状态 |
+|---|---|---|
+| P0-1 | 重做 `disk_full`：真实 SQLITE_FULL，断言审计、outbox、window 三类写入都 fail-closed 且不静默降级 | ✅ BATCH-6 |
+| P0-2 | 重做 `network_partition` 为**双实例**：A 失联、B 接管，断言旧实例先停、新实例后起，运行区间不重叠 | ✅ BATCH-6 |
+| P0-3 | 重做 `clock_jump`：注入可替换时钟，覆盖回拨、向前跨 3 窗口、DST 边界 | ✅ BATCH-6（并修复 DAILY DST 整日跳过缺陷） |
+| P0-4 | 修正容量口径：真实 Redis + 真实 dispatch + 并发 N + RSS 采样，证据标注 backend/concurrency | ✅ BATCH-6 |
+| P0-5 | 明确状态机：`CLOSED-PENDING-REVIEW` 只能由人工复核记录（复核人、日期、证据哈希）转 `CLOSED` | ✅ BATCH-6（§6.0.1 + manifest） |
+
+### P1（高，决定能否给出 RTO/RPO 与安全承诺）
+
+| 序号 | 事项 | 状态 |
+|---|---|---|
+| P1-1 | 灾备升级：异地副本、`VACUUM INTO` 在线备份、在**写入进行中**备份 | ✅ BATCH-7（异地=独立目录，跨机房仍缺） |
+| P1-2 | RTO 重定义并测量：新进程导入 + 打开台账 + 写入读回 | ✅ BATCH-7（0.115s，3 次中位；未含 Redis 重连） |
+| P1-3 | 协调状态恢复演练：旧 epoch 被拒、新 epoch 接管 | ✅ BATCH-10（真实 Redis 键：leader/epoch/assign/lock/fencing） |
+| P1-4 | 安全演练升级为真实 HTTP（重放/越权/弱 token/落库扫描） | ✅ BATCH-7 |
+| P1-5 | 拆分 WORM/异地审计留存为独立条目 | ✅ BATCH-7（新增 `S-P1-02`） |
+| P1-6 | 业务签字：GO 阈值、RPO/RTO 承诺、变更与回滚责任人 | ✅ BATCH-11（门禁 `go_readiness.py` + 签字模板；**签字本身待业务**） |
+| P1-7 | 消费吞吐受单盘 fsync 限制（实测约 290 msg/s）→ 批量/组提交方案 | ✅ BATCH-13/14/15（176.7 → **607.6 msg/s**，门槛 ≥582；待 §6.0.1 复核） |
+
+### P2（中，工程治理，可与 P0/P1 并行）
+
+| 序号 | 事项 | 状态 |
+|---|---|---|
+| P2-1 | `scripts/drill/` pytest smoke 并纳入 CI | ✅ BATCH-8/16/17/18（`tests/test_drill_scripts.py`，10 个用例；带 Redis 时 10 passed，无 Redis 时 2 skip） |
+| P2-2 | 消除演练对私有成员的依赖 | ⚠️ 部分（时钟改为注入、连接改为捕获；`_should_execute`/`_journal` 仍为受保护访问） |
+| P2-3 | 证据 manifest（sha256 + commit + 工作树脏标记） | ✅ BATCH-8（`evidence_manifest.py`，含篡改检测测试） |
+| P2-4 | 类型门禁收紧（85→69→0） | ✅ BATCH-24（core 实测 0 errors / 35 files，`type_baseline.json={}`；其他生产模块债继续由 Q-P1-03 跟踪） |
+| P2-5 | `test_config` 失败根因 | ✅ BATCH-9（还原出厂 `config/engine.json`，全量 571 passed / 0 failed） |
+| P2-6 | 台账指标改由脚本生成 | ⚠️ 部分（manifest 自动生成；指标段仍需人工誊写，已用 R-1 案例标注风险） |
+
+### 6.2 BATCH-6：P0 证据有效性修复（2026-12-27）
+
+范围：只修演练脚本与一处调度缺陷，不改消息、协调、存储语义。
+
+**设计结论（按 §4.3，编码前定稿）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 故障注入用“存储层注入”而非“改业务私有状态”：SQLITE_FULL 通过 `PRAGMA max_page_count` 实现；时钟通过子类覆盖 `_now()` 注入；分区通过 store 子类按实例抛 `ConnectionError`。演练仍只依赖公开契约，不改 `core/` 业务逻辑（唯一例外是 DST 步长缺陷修复，见下）。 |
+| 功能设计 | 四个场景各自给出可证伪断言：FULL 后计数不增且恢复可写；分区后“先停后接”且区间不重叠；时钟回拨不触发、跨 3 窗口只执行最近、重启重投 `already_applied`、DST 顺延当天；容量证据带 `backend/concurrency/latency_scope`。 |
+| 金融设计 | 不变量：INV-20/21/22/23 从“文字断言”升级为“可复现实验”；新增 INV-25：DAILY 窗口落在 DST 空隙时必须顺延到当天第一个存在窗口，不得整日不执行（数据缺口）。 |
+| 性能设计 | 容量基准改为真实 Redis 6.0.16 + 4 并发消费者 + 真实 dispatch，`dispatch` 延迟与 drain 吞吐分开报告；内存同时给 `tracemalloc` 与 RSS，避免用小堆冒充容量。 |
+| 消息设计 | 不改消息语义；基准额外断言 PEL 清零（`XPENDING == 0`），确认并发消费未留下未确认消息。 |
+
+**验收记录（2026-12-27）**
+
+- `fault_injection.py`（4 场景全通过）：
+  - SIGKILL：重投后执行次数 1（`evidence_level: mock`，真实 SIGKILL 证据仍以 BATCH-2C 真实 Redis 用例为准）。
+  - 网络分区：双实例共享 store，`inst-1` 分区后 **0.200s** 内停止（slot TTL 300ms），**0.602s** 后 `inst-2` 接管启动；运行区间两两不重叠；配置不变量 `slot_ttl < heartbeat_ttl` 显式断言。
+  - 磁盘满：审计/outbox/窗口三类台账均在真实 `database or disk is full` 后停止写入，计数不增，释放上限后可继续写，审计链仍完整；消费入口在台账不可用时不执行、不 ACK。
+  - 时钟跳变：14:29 不触发；14:30 触发；回拨 13:50 不触发；跳到 17:35 只执行 17:30 且 `missed_windows=2`、台账 `applied=2/skipped=2`；重启重投 17:30 返回 `already_applied`；DST 2026-03-08 02:30 顺延到 03:30。
+- **调度缺陷修复**：`_next_valid_window` 原来按调度周期步进，DAILY 窗口落入 DST 空隙时被推后 24 小时（整日不执行）。改为 `step=min(step_hours, 1.0)`，新增回归测试 `test_dst_daily_window_shifts_same_day_not_next_day`。
+- `capacity_benchmark.py`（真实 Redis 6.0.16，4 并发，1000 条，3 轮中位数）：吞吐 **291 msg/s**（drain 3.43s），`dispatch` P50 0.12ms / P95 0.22ms / P99 0.28ms，PEL 清零；窗口台账 begin+complete P50 4.1ms；RSS 36.6MB（Δ<0.01MB）。
+  - **重要更正**：BATCH-5 的 16,705 msg/s 来自 fake redis + 串行 + 无台账 fsync，**高估约 57 倍**，不得再引用。
+  - 观测到的新问题（记录不优化）：把 `XAUTOCLAIM` 按 30s 节流后吞吐**无变化**（281~314 msg/s），说明瓶颈不在它，而在每条消息两次 `synchronous=FULL` 提交（单盘 fsync 约 4ms）。已登记为 `PERF-P1-02`（批量/组提交方案），本批不动语义。
+- `evidence_manifest.py`：证据目录生成 `manifest.json`（sha256 + git commit + 工作树脏标记），`--verify` 可校验；当前 commit `882e9ab`、工作树有 84 个未提交改动（证据尚未绑定唯一制品）。
+
+仍待处理：跨机房异地（P1-1 剩余）、RTO 含 Redis 重连（P1-2 剩余）、协调恢复真实 Redis 键路径（P1-3）、业务签字（P1-6）、fsync 吞吐（P1-7）。
+
+### 6.3 BATCH-7：P1 证据升级（2026-12-27）
+
+范围：灾备、协调恢复、安全三类证据从“骨架/进程内”升级为“在线备份 + 冷启动 RTO + 真实 HTTP”，并拆分审计留存条目。
+
+**设计结论（按 §4.3）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 备份改用 SQLite `VACUUM INTO`（在线、无需停写），备份目录独立于主库目录；RTO 用真实子进程冷启动测量；安全演练起真实 `APIServer` 并用 `urllib` 打真实 HTTP。 |
+| 功能设计 | 对账断言改为“备份点前已提交记录 100% 可恢复 + 审计链完整 + 审批不丢”，并显式给出 RPO 边界（备份点后写入不在副本内）。 |
+| 金融设计 | INV-24 从“拷贝后一致”升级为“在线备份后一致”；新增 INV-26：备份点前提交的意图/窗口/审计/审批在恢复后必须全部存在。RPO 承诺仍是 ≤5s 目标，但本演练**只证明边界，不证明 WAL 归档能力**。 |
+| 性能设计 | RTO 计入解释器启动、引擎导入、四类台账打开与首写，3 次取中位；不再用拷贝耗时代替 RTO。 |
+| 消息设计 | 不改消息语义；协调恢复只验证 assignment/epoch 的 fencing 语义（内存 store），真实 Redis 键路径列为 P1-3 剩余。 |
+
+**验收记录（2026-12-27）**
+
+- `disaster_recovery.py`：主库持续写入下 `VACUUM INTO` 备份 4 个台账（2ms），备份期间额外写入 26 条；从异地目录恢复后对账：outbox `pending=11/sent=10`、window `applied=10`、audit 20 条且链完整、审批 1 条不丢（INV-26 ✅）。
+- RTO：**0.115s**（样本 0.108/0.115/0.127），口径=新进程导入引擎 + 打开四类台账 + 写入并读回；未含 Redis 重连（P1-2 剩余）。
+- 协调恢复：旧 epoch 写入被拒、新 epoch 经 `unassign → assign` 接管为 `{"inst-2"}`；记录到 assignment 是**集合 union 语义**，接管必须先撤旧。
+- `security_drill.py`（真实 HTTP）：无 token/错误 token 401；10 个弱 token 全 401；viewer 写 403、operator 高风险 403（拒绝审计 14 条）；无审批 403 → 审批 202 → **同一 `X-Approval-Id` 网络重放 403** → 跨动作复用 403；自审被拒；审计链完整；审计库/审批库无 token 明文。
+- 缺口如实记录：20 次失败鉴权**无 429**（无限速，`PERF-P1-01`）。
+- 台账拆分：新增 `S-P1-02`（审计留存/WORM/异地），S-P0-01 不再因 WORM 未做而无法复核。
+
+### 6.4 BATCH-8：P2 工程治理（2026-12-27）
+
+- **P2-1 演练冒烟入 CI**：新增 `tests/test_drill_scripts.py`，5 个用例（故障注入/灾备/安全/容量/清单），4.85s 通过；容量用例在缺少 `TASK_ENGINE_TEST_REDIS_URL` 时 skip，不伪造真实后端。
+- **P2-3 证据清单**：`evidence_manifest.py` 生成/校验 `manifest.json`；新增“篡改后校验必须失败”的用例，防止清单变成摆设。
+- **P2-5 `test_config` 根因**：失败原因是工作树里 `config/engine.json` 的 `runtime.excluded_tasks` 被本地改成 4 个 `video_*`，而代码默认是 `[]`。这是**配置漂移**，不是测试过严；按台账原则不削弱断言。已在 BATCH-9 通过还出厂文件解决（见 §6.5）。
+- **未做**：P2-4（baseline 收紧需单独批准，本批拒绝改 baseline）、P2-2/P2-6 仅部分完成（`_should_execute`/`_journal` 仍属受保护访问；指标段仍人工誊写）。
+
+**最终验证（BATCH-6/7/8 合计）**
+
+- 全量：BATCH-8 结束时 570 passed / 1 failed / 1 skipped；该失败在 BATCH-9 修复后为 **571 passed / 0 failed / 1 skipped**。
+- Ruff 全仓通过；类型门禁 **69 errors / 11 files**（baseline 85，未更新）。
+- 四个演练脚本退出码均 0；证据清单 `manifest.json` 校验通过（commit `882e9ab`，工作树仍脏）。
+
+### 6.5 BATCH-9：出厂配置归位，全量转绿（2026-12-27）
+
+**问题**：`test_config.py::test_shipped_engine_json_matches_code_defaults` 长期失败，被前几批记为“与本批无关”。
+
+**根因**（不是测试过严）：
+
+- `config/engine.json` 同时承担两个角色：①**出厂默认制品**（必须与 `config/store.py::_ENGINE_DEFAULTS` 逐键相等）；②**运行时可变状态**（`cli.py <name> delete` 会把任务名写进 `runtime.excluded_tasks`，README 明确“手改该列表恢复”）。
+- 本机曾用 `delete` 删掉 4 个 `video_*` 示例任务，于是出厂制品被写脏，`test_config` 如实报错。前几批把它归为“环境问题”，等于让一条真门禁长期红着——这正是台账 R-1 同类风险（人工判断替代机器信号）。
+
+**处置**：
+
+- `git checkout -- config/engine.json` 还原出厂文件（`excluded_tasks: []`），不放宽任何断言。
+- 记录该双角色冲突为已知设计债：建议后续把运行时可变状态外置（如 `TASK_ENGINE_CONFIG_DIR` 覆盖目录或 `engine.local.json` 覆盖层），使“出厂制品”与“本机状态”分离。在此之前，本地 `delete` 会再次让该测试变红，属预期行为，应还原后再提交/交付。
+
+**验证**：
+
+- `test_config.py`：17 passed。
+- 全量（真实 Redis 6.0.16 db2）：**571 passed、0 failed、1 skipped**（71.4s）。
+- Ruff 全仓通过；类型门禁 69 errors / 11 files（baseline 未动）。
+
+**影响面**：仅还原配置文件；4 个 `video_*` 示例任务恢复为可被发现（本地如需再次排除，用 `cli.py <name> delete` 或运行期 `--only`）。
+
+### 6.6 BATCH-10：P1-3 协调状态恢复（真实 Redis）（2026-12-27）
+
+**目标**：把 BATCH-7 只在内存 store 上验证的 epoch fencing，补成**真实 Redis 键路径**的证据，关闭 P1-3。
+
+**设计结论（按 §4.3）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 新增独立演练 `scripts/drill/coordination_recovery.py`，直接用 `RedisDesiredStateStore`（唯一协调实现），不新增生产代码路径；每次运行使用唯一前缀 `te:drill:coord:{ts}`，结束按前缀清理，绝不 flushdb。 |
+| 功能设计 | 三个场景各自可证伪：①Leader 租约过期 → B 以更高 epoch 上任，A 的 assign/unassign 均被拒；②assign 是 union，接管必须显式 unassign；③同一实例旧 token 不能续约、TTL 过期后新 token 接管且旧 token 失效。 |
+| 金融设计 | 不变量：INV-27 故障转移后旧 epoch 不得写入；INV-28 接管必须“先撤后添”，否则同一任务会同时分配给两个实例；INV-29 槽位锁 token 单调且旧 token 必须失去续约能力（这是 Agent 看门狗停本地的判据）。 |
+| 性能设计 | 演练用 400~500ms 租约，实测总耗时约 1s；不引入额外轮询线程，避免与测试库争用。 |
+| 消息设计 | 不改消息语义；`assign/unassign/acquire/renew/release` 仍由 Lua 脚本保证原子性，演练只验证结果。 |
+
+**验收记录（2026-12-27）**
+
+- 新增 `scripts/drill/coordination_recovery.py`（真实 Redis 6.0.16 db2）：epoch `1 → 2`，旧 epoch 的 assign 与 unassign 均被拒；union 语义下显式 unassign 后最终分配 `["inst-2"]`；token `1 → 2`，旧 token 续约被拒。
+- 新增 `tests/test_coordination_redis_recovery.py`（5 用例，1.04s 通过）：故障转移拒绝陈旧 epoch、接管需显式撤销、旧 token 不可续约、fencing 单调递增、释放锁必须匹配 token。
+- 演练纳入冒烟：`tests/test_drill_scripts.py` 增至 **6 用例**（6.05s），缺 Redis 时 skip 而非假通过。
+- Ruff 全仓通过；类型门禁 69 errors / 11 files（baseline 未动）。
+
+**已知边界（不夸大）**：演练验证的是 store 层的键语义与 fencing，不覆盖真实跨机房网络分区、Redis 主从切换丢写、以及 Leader 进程自身的选主竞争；这些属于部署层演练，需基础设施支持。
+
+### 6.7 BATCH-11：P1-6 GO 准入门禁（2026-12-27）
+
+**目标**：把“业务签字”从口头约定变成**可执行、可复核、不可代签**的机制。
+
+**设计结论（按 §4.3）**
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 新增 `scripts/drill/go_readiness.py`（纯校验器）+ `docs/go-approval.json`（签字产物模板）。校验器只读台账文本、证据清单和签字文件，不写任何状态，也不产出 GO 结论。 |
+| 功能设计 | 四类检查：①§5.1 P0 状态必须全部 `CLOSED`；②§6.0.1 复核记录不得再是“（待填）”；③`manifest --verify` 通过；④签字文件 13 个必填字段非空且 `decision` 只接受 `GO`。任一不满足即退出码 1 并列出阻断项。 |
+| 金融设计 | 关键约束：**门禁不替人签字**。脚本通过 ≠ 可以上线；`decision` 必须由签字人填写，且证据 commit 必须与复核绑定。 |
+| 性能设计 | 纯本地文本/JSON 校验 + 一次清单核验，耗时 < 0.2s，可放进发布流水线前置步骤。 |
+| 消息设计 | 不涉及。 |
+
+**验收记录（2026-12-27）**
+
+- 新增 `docs/go-approval.json` 模板（全部字段为 `null`，附模板说明）。
+- 新增 `scripts/drill/go_readiness.py`；对当前真实台账运行结果：**10 个 P0 条目**、清单通过、复核表未填、签字缺失 13 字段 → 退出码 1，阻断项逐条打印。
+- 新增 `tests/test_go_readiness.py`（**10 用例**，0.14s 通过）：P0 解析、`CLOSED-PENDING-REVIEW`/`PARTIAL`/`OPEN` 三类阻断、复核占位阻断、空模板缺字段、`decision≠GO` 拒绝、齐备通过、端到端 assemble。
+- 顺带修正：`S-P1-02` 之前误放在 §5.1（P0 表），已移到 §5.2；门禁正则收紧为只匹配 `*-P0-*`，避免 P1 条目被当成 P0。
+- 全量：**587 passed / 0 failed / 1 skipped**（72.2s）；Ruff 全仓通过。
+
+**仍未完成**：真实签字（需业务/风控填写 `docs/go-approval.json`）；`§6.0.1` 复核记录需复核人填写。
+
+### 6.8 BATCH-12 预案：PERF-P1-02 与 S-P1-02（已冻结，已于 §6.9–§6.13 实现）
+
+> 说明：这两项已按用户指定顺序**启动设计**，但尚未实现，状态保持 `OPEN`，不得计入完成。
+
+**PERF-P1-02（fsync 吞吐）方案草案**
+
+| 方案 | 做法 | 风险 | 结论 |
+|---|---|---|---|
+| A. 批量提交（group commit） | inbox `begin+complete` 与 outbox 状态更新按 N 条/每 t 毫秒合并为一次事务提交 | 崩溃时最多丢一批；需保证“副作用前必须先落 begin”的顺序 | 需先量化收益再实施 |
+| B. 合并 begin/complete | 新消息一次事务写 processing→applied | **破坏崩溃语义**：副作用执行中崩溃无法区分“已执行但未记账”，会重复执行 | ❌ 否决 |
+| C. 降级 `synchronous` | 台账改 NORMAL | 违背 D0/审计承诺（掉电丢最近提交） | ❌ 否决 |
+| D. 换存储引擎 | WAL 放独立盘 / 内存队列 + 定期落盘 | 依赖部署形态，非代码级改动 | 记录为部署建议 |
+
+**验收标准**：真实 Redis + 4 并发下吞吐提升 ≥ 2×，且 INV-20/22 用例与 `tests/test_drill_scripts.py` 全绿，审计链完整。
+
+**BATCH-12 实验结果（2026-12-27，`scripts/drill/fsync_baseline.py` + `capacity_benchmark.py --journal-dir`）**
+
+| 测量面 | 结果 | 说明 |
+|---|---|---|
+| 生产台账逐条提交（真实磁盘，WAL+FULL） | P50 2.97ms / 均值 2.94ms → 单写者 **340 条/s** | `DeliveryJournal.record_intent` 公共 API |
+| 同一代码放 tmpfs（无真实落盘） | P50 0.082ms / 均值 0.085ms → **11,765 条/s** | 与上者差值即落盘成本 |
+| fsync/磁盘占比 | **97%** | 单条记录成本几乎全部是落盘 |
+| 批量提交（合成表，每 N 行一次事务） | batch=1: 3.01ms/行；10: 0.31ms；50: 0.064ms；200: 0.020ms | 合成数据，只反映“提交次数”，**不可外推为吞吐** |
+| 端到端（真实 Redis 4 并发 1000 条） | 磁盘台账 **291 msg/s**；tmpfs 台账 **816 msg/s** | 后者是“fsync 完全消失”的**乐观上界** |
+
+**判定**：合成外推 13,531 msg/s 被实测上界 816 msg/s 封顶（group commit 不可能超过无 fsync 上限），取 **816 msg/s ≥ 2×291 = 582** → **方案 A 值得实现**。
+
+**实现约束（下一批，BATCH-13）**：
+1. 必须保持“**副作用执行前先落 begin**”的顺序，只允许把 begin 与 complete 的**提交**聚合，不允许合并成一次写入；
+2. flusher 聚合窗口（建议 2~5ms）会抬高 p99，验收需同时给 p50/p99 与恢复追峰；
+3. 批量失败要整批回滚，并保持 INV-22 fail-closed（写失败即不执行、不 ACK）；
+4. 完成后重跑 `capacity_benchmark.py`，要求 ≥582 msg/s 且 `PEL=0`、审计链完整。
+
+**S-P1-02（审计留存/WORM）方案草案**
+
+| 子项 | 做法 | 验收 |
+|---|---|---|
+| 保留期 | `audit_events` 增加按时间归档（导出到按月文件 + 校验链） | 归档后 `verify_chain()` 仍可跨文件校验 |
+| WORM | 归档文件写只读介质/对象锁（本地可用 `chattr +i` 或只读挂载模拟） | 篡改归档后校验失败并被记录 |
+| 异地留存 | 归档文件推送到独立目录/主机，纳入 manifest | 恢复演练可读取归档并校验 |
+
+> 已于 BATCH-16 实现并通过演练，验收记录见 §6.12（本地只读位为模拟，真实对象锁介质待选型）。
+
+### 6.9 BATCH-13：方案 A（group commit）落地与验收（2026-12-27）
+
+**改了什么（代码）**
+
+| 位置 | 变更 |
+|---|---|
+| `core/delivery/journal.py` | `DeliveryJournal(..., group_commit_window_ms=0.0, group_commit_max_batch=256)`；新增 `flush()`、`stats()["commit_batching"]`；9 个写方法（`record_intent`/`mark_sent`/`mark_failed`/`reset_for_retry`/`fail_stale_pending`/`prune_sent`/`begin_inbox`/`complete_inbox`/`fail_inbox`）统一走 `_write()`，由 flusher 线程按窗口合并 commit |
+| `tasks/redis_consumer.py` | 新增 `journal_group_commit_ms`（默认 0=关闭）与 `journal=`（注入共享台账，生命周期归创建方）；`journal` 与 `journal_path` 互斥 |
+| `scripts/drill/capacity_benchmark.py` | 新增 `--group-commit-ms`/`--journal-shared`、端到端 P50/P95/P99（取到消息→XACK）、`journal_writes`/`journal_commits` |
+
+默认 `group_commit_window_ms=0`，未开启时逐条 commit，行为与 BATCH-12 完全一致（`tests/test_delivery_journal.py::test_group_commit_is_off_by_default`）。
+
+**§6.8 四条约束的满足方式**
+
+| 约束 | 实现 | 证据 |
+|---|---|---|
+| 1. 只聚合提交，不合并写入；副作用前先落 begin | 每条写仍单独执行；`_write()` 只有等到自己的 commit 落盘才返回，`begin_inbox` 返回后才允许执行副作用 | `test_group_commit_keeps_begin_durable_before_side_effects`（另一个连接在 begin 返回时立刻可见 processing）、`test_group_commit_uses_one_commit_per_write_when_serial`（串行时 begin/complete 各一次 commit，绝不合并） |
+| 2. 窗口抬高 p99，需同时给 p50/p99 与恢复追峰 | 窗口可配；证据同时记录 `end_to_end_p50/p95/p99`、`drain_s`、`journal_commits`；恢复追峰用容量场景本身度量（1000 条积压一次性追平，`drain_s`） | 见下表；**实测与草案假设相反**：2~5ms 窗口反而更慢（3ms → 236 msg/s），0.05ms 最优；追峰 drain 5.66s → 2.89s |
+| 3. 批量失败整批回滚 + INV-22 fail-closed | `_abort_locked` 回滚整批并把 `sqlite3.OperationalError` 抛给批内每个等待者；commit 失败同样整批回滚再广播 | `test_group_commit_rolls_back_whole_batch_when_disk_is_full`（真实 `PRAGMA max_page_count` 注入 SQLITE_FULL，失败意图零残留，恢复后可继续写）；`test_redis_consumer_inbox.py` 中台账故障仍抛 `TransientDeliveryError` 不 ACK |
+| 4. 重跑 `capacity_benchmark.py`：≥582 msg/s、PEL=0、审计链完整 | PEL=0 与审计链已达成；**吞吐未达标** | 见下表与结论 |
+
+**吞吐实测（真实 Redis 6.0.16，4 并发，1000 条，3 轮取中位数）**
+
+| 配置（1 个/4 个台账） | 吞吐 | drain | 端到端 P50 | P95 | P99 | 写/commit |
+|---|---|---|---|---|---|---|
+| 4 台账、无分组提交（BATCH-12 基线重现） | **290.4 msg/s**（单轮） | 3.44s | 11.54ms | 15.90ms | 18.96ms | 2002/2002 |
+| 1 共享台账、无分组提交（同拓扑对照） | **176.7 msg/s** | 5.66s | 20.89ms | 26.47ms | 29.17ms | 2002/2002 |
+| 1 共享台账、分组提交 **0.05ms** | **345.9 msg/s** | 2.89s | 8.98ms | 13.70ms | 16.69ms | 2002/749 |
+| 1 共享台账、分组提交 0.3ms（单轮探索） | 344.0 / 328.4 / 319.0 | 2.9~3.1s | 9.1~10.2ms | — | 14.8~16.5ms | 2002/644~691 |
+| 1 共享台账、分组提交 3ms（单轮探索） | 236.4 | 4.23s | 14.37ms | 18.66ms | 20.94ms | 2002/502 |
+
+证据：`task_io_logs/drill/capacity_group_commit.json`、`capacity_group_commit_control.json`（`manifest.json` 已登记）。
+
+**结论（必须如实记）**
+
+1. 分组提交**确实生效**：2002 次写只用了 749 次 commit（2.67 写/次），同拓扑吞吐 **176.7 → 345.9 msg/s ≈ 1.96×**，P50 **20.89 → 8.98ms**、P99 **29.17 → 16.69ms**（p99 也改善，因为不再排队等各自的 fsync）。
+2. 但 §6.8 的绝对目标 **≥582 msg/s 未达成**（345.9 / 582 = 0.59）。相对 BATCH-12 的 291 只有 1.19×。
+3. 根因是**结构性的，不是窗口调参能解决的**：每条消息要两次**因果串行**的 commit（begin→副作用→complete）。同一线程的第二次 commit 不可能与自己的第一次合并，所以单条消息恒定要等 2 次 fsync（本机约 2.9~3.2ms）+ 约 1.9ms 的非台账开销（取数/写结果/ACK）。4 个单线程消费者的理论上界约为 `4 / (2×2.94ms + 1.9ms) ≈ 500 msg/s`，即使窗口归零也到不了 582；实测 345.9 已接近该上界扣除调度损耗后的水平。
+4. 草案“窗口 2~5ms”的假设被实测否定：窗口本身是纯加在每条消息上的延迟（每条消息加 2×窗口），3ms 时反而比不开分组提交更慢（236 vs 291）。
+5. 部署含义：分组提交只有在**同一台账存在并发写者**时才有收益；每进程一个台账（写者串行）时收益为零。单进程多消费线程应显式共享一个 `DeliveryJournal`（`journal=` 注入）。
+
+**BATCH-14 建议（已在 §6.10 实施）**：把 `complete_i` 的 commit 与 `begin_{i+1}` 合并成一次提交（跨消息流水线），使每条消息只付 1 次 fsync。代价：`run_once` 需要把 `XACK_i` 推迟到 `begin_{i+1}` 提交之后，并引入“已完成未确认”的跨调用状态；崩溃时该消息留在 PEL。实施后实测 547.6 msg/s（同拓扑对照 176.7 的 3.10×），仍未稳定达到 582 门槛，详见 §6.10。
+
+**质量门禁**：`598 passed / 0 failed / 1 skipped`（含新增 10 个分组提交与共享台账用例）；Ruff 全仓通过；类型门禁 69 errors / 11 files（基线 85，未上调）；`manifest.json` 9 个文件校验通过。
+
+### 6.10 BATCH-14：跨消息提交流水线（2026-12-27）
+
+**要解决的问题**：BATCH-13 的分组提交只能合并不同线程的写；同一条消息的 begin 与 complete 是因果串行的，单线程每条消息恒定等 2 次 fsync，4 个单线程消费者的上界约 500 msg/s（§6.9 结论 3）。
+
+**做法**：让 `complete_i` 的 commit 与 `begin_{i+1}` 合并成一次 commit，把每条消息的 fsync 从 2 次降到约 1 次。
+
+| 位置 | 变更 |
+|---|---|
+| `core/delivery/journal.py` | 新增 `CommitTicket`（`wait()` 前不得视为已持久化）与 `complete_inbox_deferred()`；`_write()` 拆成 `_enqueue()`（返回 `(结果, 凭据)`）+ `ticket.wait()`，未开分组提交时凭据立即 settled |
+| `tasks/redis_consumer.py` | 新增 `pipelined_commit`（默认 False）；`_pending_ack` 保存「已 complete 未 ACK」的消息；`_drain_pending_ack()` 在**下一次 begin 之后**执行 `ticket.wait() → XADD → XACK`；`run_once` 批末与 `stop()` 都会补齐；同一条消息被重投且仍待确认时只补断开销，不重复执行 |
+| `scripts/drill/capacity_benchmark.py` | 新增 `--pipelined-commit`、`--max-messages-per-poll`；证据记录 `pipelined_commit`/`max_messages_per_poll` |
+
+**顺序契约（未放宽）**
+
+| 时机 | 保证 |
+|---|---|
+| 副作用前 | `begin_i` 返回前 commit 已落盘（与 BATCH-13 相同） |
+| ACK 前 | `complete_i` 的 `CommitTicket.wait()` 已返回；ACK 仍在提交之后 |
+| 崩溃在 complete 与 commit 之间 | 结果丢失、消息留在 PEL，重投走 `applied`/租约重试，不重复执行副作用（窗口比 BATCH-13 略长：本条 complete 现在与下一条 begin 一起提交） |
+| 流水线中断（XADD/XACK/commit 失败） | 上一条消息保留 PENDING；当前条若已 begin 则 `fail_inbox` 释放租约，不等 300s 租约超时 |
+
+**吞吐实测（真实 Redis 6.0.16，4 并发，1000 条，同一次会话）**
+
+| 配置 | 吞吐（中位数） | drain | 端到端 P50 | P99 | 写/commit |
+|---|---|---|---|---|---|
+| 1 共享台账、无分组提交（BATCH-13 对照） | 176.7 msg/s（3 轮） | 5.66s | 20.89ms | 29.17ms | 2002/2002 |
+| 1 共享台账、分组提交 0.3ms（BATCH-13，poll=50） | **392.0 msg/s**（3 轮） | 2.55s | 8.74ms | 16.58ms | 2002/531 |
+| + 跨消息提交流水线（poll=50，0.3ms） | **547.6 msg/s**（5 轮） | 1.83s | **5.36ms** | **15.03ms** | 2002/**339** |
+| 同上单轮最快 | 620.0 msg/s | 1.61s | 4.96ms | 11.74ms | 2002/304 |
+| 4 台账、无分组提交（BATCH-12 基线） | 290.4 msg/s（单轮） | 3.44s | 11.54ms | 18.96ms | 2002/2002 |
+
+窗口与批量扫描（单轮探索）：poll=20/0.3ms 515.6；poll=50/0.3ms 547.6；poll=100/0.3ms 540.5；poll=50/0.5ms 548.1；poll=10/0.5ms 542.0。0.3ms 附近最稳，poll 超过 50 不再增益。
+
+证据：`task_io_logs/drill/capacity_group_commit_pipeline.json`（5 轮）、`capacity_group_commit_pipeline_control.json`（3 轮）。（`manifest.json` 已登记）
+
+**结论**
+
+1. 流水线生效且正确：2002 次写 / 339 次 commit（5.90 写/次），drain 5.66s → 1.83s，端到端 P50 20.89 → **5.36ms**、P99 29.17 → **15.03ms**，`PEL=0`。
+2. 相对同拓扑对照（176.7）是 **3.10×**；相对 BATCH-12 基线（290.4）是 **1.89×**；相对 BATCH-13（392.0，同参数）是 **1.40×**。
+3. **≥582 msg/s 门槛仍未稳定达成**：5 轮中位数 547.6（差 6%），最快单轮 620.0。原因不是 fsync 总量（339 次 commit ≈ 1.1s 磁盘，占用 337 次/s 能力的 33%），而是**车队效应**：flusher 持锁做 commit 的 ~3ms 里，所有写者都阻塞在锁上，只能赶下一批，于是每条消息平均要等 1.2~1.5 个 commit 周期（实测 `begin` 均值 4.08ms、p50 3.54ms，而单周期约 3.3ms）。单连接单写者是 SQLite 的硬约束，无法在 commit 期间执行下一条语句。→ 已在 BATCH-15（§6.11）用合并 XACK 补上这 6%，实测 607.6 msg/s。
+4. 已验证但不采用的下一档手段：合并 XACK（`XACK id...`）约省 0.4ms/条，但会把确认粒度放大到整批；提高并发消费者数可以线性扩展，但违反“4 并发”的验收口径。二者都记为后续可选项，不擅自改口径。
+5. 部署建议：`pipelined_commit=True` + 共享台账 + `group_commit_window_ms≈0.3` + `max_messages_per_poll≥20`；单条延迟会从 20ms 级降到 5ms 级，适合吞吐优先的消费链路。
+
+**质量门禁**：`604 passed / 0 failed / 1 skipped`（新增 6 个流水线用例：延迟提交可见性、跨消息合并成一次 commit、关闭分组提交时凭据立即完成、批内 ACK 与副作用顺序、重投不重复执行、`stop()` 补 ACK）；Ruff 全仓通过；类型门禁 69 errors / 11 files（基线 85，未上调）；`manifest.json` 11 个文件校验通过。
+
+### 6.11 BATCH-15：合并 XACK（2026-12-27）
+
+**要解决的问题**：BATCH-14 后每条消息仍有 2 次 Redis 往返（结果 `XADD` + `XACK`）。实测 `ack` p50 0.43ms/条、`xadd` p50 0.54ms/条（4 线程 GIL 争用下远高于单线程的 0.05ms），合计约占每条消息 7.3ms 墙钟的 13%。
+
+**做法**：只合并 `XACK`（`XACK key group id [id ...]` 原生支持多 id），`XADD` 仍逐条确认后再入队。
+
+| 位置 | 变更 |
+|---|---|
+| `tasks/redis_consumer.py` | 新增 `ack_batch_size`（默认 **1 = 逐条 ACK**，与 BATCH-14 完全一致）；`_unconfirmed` 由单条改为按到达顺序的列表；`_ready_ack_ids` 累积“结果已写入”的 id；`_flush_acks()` 一次 `XACK` 多条；达到上限、`run_once` 批末、`stop()` 都会 flush；错误路径用 `_flush_acks_quietly()` 收尾，不覆盖原始异常 |
+| `scripts/drill/capacity_benchmark.py` | 新增 `--ack-batch-size`，证据记录 `ack_batch_size` |
+
+**契约（未放宽）**：进入待确认队列的前置条件仍是「complete 的 `CommitTicket.wait()` 已返回 + 结果 `XADD` 成功」。合并只推迟**确认**动作，不推迟结果写入，也不改变「begin 落盘先于副作用」。
+
+**代价（如实记录）**：合并后崩溃窗口内的重投条数从 1 条放大到最多 `ack_batch_size` 条（本测 64，实际按批 50 条），这些消息重投时命中 `applied` 只重放结果、不重复执行副作用，即最多多写若干条重复结果记录 —— 与既有 at-least-once 语义一致，但比 BATCH-14 更粗。
+
+**吞吐实测（真实 Redis 6.0.16，4 并发，1000 条，共享台账 + 流水线 + 0.3ms 窗口 + poll=50）**
+
+| 配置 | 吞吐（中位数） | drain | 端到端 P50 | P95 | P99 | 写/commit |
+|---|---|---|---|---|---|---|
+| 逐条 ACK（BATCH-14，3 轮） | 542.7 msg/s | 1.84s | 5.64ms | 11.39ms | 14.68ms | 2002/340 |
+| **合并 XACK = 64（5 轮）** | **607.6 msg/s** | **1.65s** | **5.01ms** | 9.03ms | 13.23ms | 2002/288 |
+| 同上逐轮 | 586.1 / 606.1 / 608.1 / 606.6 / 607.6 | 1.65~1.71s | 4.89~5.19ms | — | 11.41~15.12ms | — |
+
+对照：同拓扑无分组提交 176.7 msg/s、BATCH-12 基线 290.4 msg/s。
+
+证据：`task_io_logs/drill/capacity_ack_batch.json`（5 轮）、`capacity_ack_batch_control.json`（3 轮）。`manifest.json` 已登记并 `--verify` 通过（13 个文件）。
+
+**结论**
+
+1. **≥582 msg/s 达成**：5 轮中位数 **607.6**，最低一轮 586.1，全部过线；相对 BATCH-12 基线 **2.09×**，相对同拓扑对照 **3.44×**，相对 BATCH-14 **1.12×**。
+2. 端到端 P50 20.89 → **5.01ms**、P99 29.17 → **13.23ms**、`PEL=0`、审计链用例全绿；合并 XACK 顺带减少了对 Redis 的 1000 次往返。
+3. 相对同拓扑对照的绝对提升：176.7 → 607.6（3.44×）；绝对吞吐已超过 §6.8 冻结的验收线，剩余项转入人工复核（§6.0.1）。
+4. 部署建议：`pipelined_commit=True` + 共享台账 + `group_commit_window_ms≈0.3` + `max_messages_per_poll≥20` + `ack_batch_size≈64`；对“崩溃后重复结果记录”敏感的场景把 `ack_batch_size` 调小即可线性收紧窗口。
+
+**质量门禁**：`607 passed / 0 failed / 1 skipped`（新增 3 个用例：两条消息合并成一次 XACK 且 id 齐全、批末/`stop()` 补发、`ack_batch_size<1` 拒绝）；Ruff 全仓通过；类型门禁 69 errors / 11 files（基线 85，未上调）；`manifest.json` 13 个文件校验通过。
+
+### 6.12 BATCH-16：S-P1-02 审计留存/WORM/异地落地（2026-12-27）
+
+**改了什么（代码）**
+
+| 位置 | 变更 |
+|---|---|
+| `core/security/audit.py` | `record(..., now=)`（仅供回放/演练）；`hash_event()` 公开供归档复算；新增 `audit_prune_state` 表、`rows_before()`、`prune_archived(until_seq, anchor_hash)`、`archived_until_seq`；`verify_chain()` 从归档锚点续算，台账被裁空后新事件仍接在归档链尾 |
+| `core/security/retention.py`（新增） | `AuditArchive`：按月 NDJSON 归档（一次写成、`chmod 0444` + 尽力 `chattr +i`）、`index.json` 记 sha256/链尾/封存方式、`verify()` 跨文件复算、`replicate()` 异地副本并独立校验、`stats()`；`month_start()` 提供 UTC 月边界 |
+| `scripts/drill/audit_retention.py`（新增） | 归档→裁撤→链校验→篡改检测→异地副本五步演练，产出 `task_io_logs/drill/audit_retention.json` |
+| `tests/test_audit_retention.py` / `tests/test_drill_scripts.py` | 10 个语义用例 + 1 个演练冒烟 |
+
+**§6.8 三个子项的验收对应**
+
+| 子项 | 实现 | 验收证据 |
+|---|---|---|
+| 保留期（按月归档 + 校验链） | `rows_before` + `archive(until_ts=month_start())` 只封存已走完的月份；`prune_archived` 裁行并把链起点固定为归档链尾 | 归档 3 文件/120 条后 `verify()` 通过；裁撤 120 条后 `verify_chain()=(True,None)` 且新事件续链成功 |
+| WORM（不可改写） | 文件 0444 + 尽力 `chattr +i`；每份文件 sha256 入清单；逐行哈希链兜底 | 篡改字节 → `verify()` 在 `sha256 mismatch` 处失败；**连清单哈希一起改** → 在逐行 `record hash mismatch` 处失败；失败结果写入审计链（`audit.archive.verify` outcome=failed） |
+| 异地留存 | `replicate()` 复制归档 + 清单到独立目录并设置只读，再用副本自身复算 | 副本 3 文件校验通过，`index.json` 与 3 份归档的 sha256 全部入证据 JSON |
+
+**演练结果（`audit_retention.json`）**
+
+| 步骤 | 结果 |
+|---|---|
+| 写入 | 125 条（3 个历史月 ×40 + 当月 5），链完整 |
+| 归档 | 3 个文件 / 120 条，封存方式 `chmod`（容器内 `chattr` 不可用，已降级并记录） |
+| 裁撤 | 删除 120 条，剩余 5 条，`archived_until_seq=120`，链仍完整 |
+| 压缩包篡改 | 改写 1 字节 → `ok=false / sha256 mismatch`；恢复原字节 → `ok=true` |
+| 异地副本 | 3 文件 + 清单复制并校验通过 |
+
+**诚实边界（必须一并复核）**
+
+1. `chmod 0444` 与 `chattr +i` 只是**本地模拟**；真实 WORM（对象锁/合规桶/一次写多次读介质）未接入，介质选型是待决策项。
+2. `index.json` 必须可更新（新增月份），因此不在只读保护内；对抗“改文件 + 改清单”靠逐行哈希链，且证据清单（`manifest.json`）另行绑定 `audit_retention.json`。
+3. 保留**月数**与到期销毁策略未定（合规决策），代码只提供“归档/裁撤/校验”的能力，不内置自动删除策略 —— 不擅自替业务决定留存期限。
+4. 未演练“删除归档文件”的恢复：`verify()` 会报 missing，但归档本身没有纠删冗余（副本目录是唯一冗余）。
+
+**质量门禁**：`618 passed / 0 failed / 1 skipped`；Ruff 全仓通过；类型门禁 69 errors / 11 files（基线 85，未上调，新增模块零错误）；`manifest.json` 14 个文件校验通过；`go_readiness.py` 证据清单通过（阻断项仍为 P0 复核）。
+
+### 6.13 BATCH-17：S-P1-02 存储策略、纠删码冗余与能力基线（2026-12-27）
+
+#### 一、审计保留与到期销毁策略（建议值，**待业务/合规批准**）
+
+| 参数 | 建议值 | 依据 / 说明 |
+|---|---|---|
+| 在线台账保留 | 3 个月 | 查询与排障都在近月；更老的事故追溯走归档，减少在线表膨胀 |
+| 归档保留 | **60 个月** | 证券业档案留存常见下限为 5 年；具体年限需合规确认，代码不硬编码 |
+| 归档粒度 | 按 UTC 月 | 与 `AuditArchive` 的封存单位一致（已走完的月份才封存） |
+| 到期销毁 | **默认关闭，且不由本代码执行** | WORM 与“可删除”天然冲突：归档的过期销毁应交给对象存储的 retention-until 生命周期规则，代码只做归档与校验 |
+| 在线裁撤 | `prune_archived()`，需归档校验通过后才允许 | 裁撤把链起点锚定到归档链尾，`verify_chain()` 仍完整（§6.12 已验） |
+| 销毁审批 | 双人复核 + 销毁记录写入审计链 | 复用 `ApprovalStore`（S-P0-01 已落地）；**审批流未接线**，属待办 |
+
+代码边界：本批只提供“归档 / 裁撤 / 校验”能力，**没有**实现自动删除，也不接受“到期自动静默删除”的默认行为。
+
+#### 二、WORM 介质选型评估
+
+| 候选 | 不可变性强度 | 成本 | 运维复杂度 | 异地能力 | 结论 |
+|---|---|---|---|---|---|
+| 本地只读位（`chmod 0444` + `chattr +i`） | 弱（有权限即可绕过） | 最低 | 低 | 无 | **仅演练**，不可用于生产合规留存 |
+| NFS/SMB 只读挂载 | 弱~中（依赖共享端策略） | 低 | 中 | 需自建复制 | 过渡方案 |
+| 对象存储 Object Lock（compliance 模式 + retention until） | **强**（保留期内任何人不可删改） | 中 | 低 | 原生多区复制 | **推荐用于生产** |
+| 磁带/一次写光盘（WORM 物理介质） | 强 | 高（离线周转） | 高 | 需异地库房 | 作为离线冷备补充 |
+
+推荐组合：**热层**=对象存储 Object Lock（compliance，60 个月）；**冷层**=磁带/光盘离线库房（按年归档）；本地只读位只保留在演练与单机部署。落地前需确认：供应商合规认证、保留期锁定不可提前解除、跨区复制的一致性证明。
+
+#### 三、归档目录结构精简（消除整份副本冗余）
+
+| 方案 | 结构 | 冗余开销 | 容错 |
+|---|---|---|---|
+| BATCH-16（旧） | `archive/`（月度文件 + index）+ `replica/`（**整份副本**） | **2.00×** | 丢一份还有一份 |
+| BATCH-17（新，默认） | `archive/`（月度文件 + index）+ `parity/`（XOR 4+1 分片） | **1.25×** | 任意**单分片**丢失/损坏可恢复 |
+| 保留能力 | `replicate()` 仍保留 | 2.00× | 仅用于离线交付/整份热备场景 |
+
+同样容错目标下空间占用下降 **37.5%**（`1 - 1.25/2.00`）。
+
+#### 四、纠删码实施（`ErasureStore`，XOR 4+1）
+
+| 项 | 说明 |
+|---|---|
+| 位置 | `core/security/retention.py::ErasureStore` |
+| 算法 | 文件补齐到 4 的整数倍后切 4 份数据分片，校验分片 = 各分片按字节异或（RAID-5 式）；任一单片可由其余分片异或还原 |
+| 接口 | `seal(path)` / `verify()` / `recover(name)` / `repair(name)` / `stats()` |
+| 完整性 | 清单 `shards.json` 记原文件 sha256、分片长度、每片 sha256；`recover()` 还原后必须与封存 sha256 一致，否则报错 |
+| 容错边界 | 丢 1 片 → `verify()` 标 `degraded` 并告警，可恢复可修复；丢 ≥2 片 → `verify()` 标 `unrecoverable`，`recover()` 直接抛错（**不假装可恢复**） |
+| 分片位置 | 分片落盘即 `chmod 0444`，与归档原件同等对待 |
+
+#### 五、能力基线初始数据（`archive_storage_baseline.json`）
+
+| 指标 | 实测值 |
+|---|---|
+| 事件量 / 归档结果 | 1200 条 → 3 个按月文件 / 1200 条（全量归档，无遗漏） |
+| 归档吞吐 | **240,000 条/s**（465,357 B / 5ms） |
+| 归档全量校验 | **134,831 条/s**（逐行复算哈希链） |
+| 单条归档体积 | 387.8 B/条 |
+| 冗余开销 | 逻辑 465,357 B → 物理 581,700 B = **1.25×**（整份副本需 2.00×） |
+| 单分片丢失恢复 | 检出 `degraded`，恢复 **0.5ms**，字节与封存 sha256 一致，修复后校验通过 |
+| 裁撤后链状态 | 裁撤 1200 条，`verify_chain()=(True, None)` |
+
+这组数字是 S-P1-02 的**初始基准**：后续改动归档格式、加密、压缩或介质时，用它判断“是否变慢/变大”。
+
+#### 六、状态说明（已于 2026-12-27 复核转 `CLOSED`）
+
+- 复核记录已按 §6.0.1 填入该章表格：复核人＝项目负责人（用户，本次会话授权；AI 仅代录、未参与判定），日期 2026-12-27，锚点是 `audit_retention.json` `3827e0d1810a` 与 `archive_storage_baseline.json` `20963203586d`（复核当时 manifest 快照 `8bb192fc45d1`；其后新增 BATCH-18 证据，manifest 现为 `1d14980f97d5`，两证据文件本身未变）。
+- 结论**限定为“方法正确”**：`manifest.json` 记 `git_dirty=true`（87 个未提交改动，R-P1-01 未关闭），按 §6.0.1 第 3 条不得声明“已发布版本达标”。
+- 复核记录**可失效**：任一份证据被改动后 `evidence_manifest.py --verify` 会失败，届时本行复核结论自动失效，状态须退回 `CLOSED-PENDING-REVIEW`。
+- 复核只覆盖**工程实现与容错边界**；下面三项业务参数仍待批准，不影响本次关闭。
+
+#### 七、待业务批准的三项参数
+
+1. 归档保留 **60 个月**（以及是否冷热分层）；
+2. WORM 介质：对象存储 Object Lock（compliance）是否为指定供应商/区域；
+3. 到期销毁的审批流：是否复用 `ApprovalStore` 的双人复核、销毁记录保留年限。
+
+**质量门禁**：`624 passed / 0 failed / 1 skipped`（新增 5 个纠删码用例 + 1 个基线演练冒烟）；Ruff 全仓通过；类型门禁 69 errors / 11 files（基线 85，未上调）；`manifest.json` 15 个文件校验通过。
+
+### 6.14 BATCH-18：M-P0-03 收口——NNG 入口与订阅链路共用 inbox（2026-12-27）
+
+**缺口**：此前只有 Redis 任务入口按 inbox 去重。NNG 入口直接 `dispatch()`（重投=重复执行副作用），`network/messaging` 订阅在 `handler()` 后 ACK 但没有幂等台账（重投=重复执行）。差异本身就是缺陷：同一条消息在不同入口的副作用次数不一致。
+
+**修法**：新增 `core/delivery/inbox_guard.py::InboxGuard`，把「一条消息只执行一次」的流程收口成一处，三个入口只负责传 `message_id`/`request_id` 与 `apply()`：
+
+| 状态 | 行为 |
+|---|---|
+| `new` | 执行一次；成功后写「已应用 + 结果快照」 |
+| `applied` | **不执行**，返回快照（重放） |
+| `in_flight` | 抛 `InboxBusy`：既不执行也不确认（调用方按通路语义重投或计数丢弃） |
+| 执行失败 | 先 `fail_inbox` 释放租约，再**原样抛出**（不吞异常、不复用失败结果） |
+| 未配置台账 | 直接执行且 `replayed=False`；NNG 入口额外打警告，不假装有去重 |
+| `None` 结果 | 归一成 `{"ok": True}`；台账里 `NULL` 保留为「已应用但快照丢失」的错误信号 |
+
+**接入点**（改动表）：
+
+| 入口 | 改动 | 关键约束 |
+|---|---|---|
+| NNG 任务入口 `tasks/nng_consumer.py` | `journal_path` / `inbox_topic` / `require_request_id`；经 `InboxGuard` 执行并在重放时同样回传结果 | 启用台账后缺 `request_id` **拒绝**（无法去重就不执行）；台账打不开 fail-closed |
+| 订阅链路（NNG/local）`adapters/nng.py` | `TransportSubscription.bind_inbox()`；`InboxBusy` 计入 `busy` 状态 | 实时通路失去的消息必须**可见计数**，不静默 |
+| 订阅链路（RELIABLE）`adapters/redis_stream.py` | `RedisStreamSubscription.bind_inbox()`；忙时**不 ACK**、`busy` 计数、留给 claim 重投 | 重放成功也要 ACK，否则 PEL 永不清理 |
+| 门面 `MessageBus` | `inbox_journal_path` / `inbox_lease_seconds`；只向适配器传非空 guard | 打开失败即失败，不降级 |
+
+**真实 NNG 演练**（`task_io_logs/drill/nng_inbox.json`，`all_passed=true`，真实 pynng PULL/PUSH，副作用为文件追加）：
+
+| 场景 | 结果 |
+|---|---|
+| 同一 `request_id` 连发两次 | 副作用 **1 次**；第一次 `replayed=false`，第二次 `replayed=true` |
+| 换 `request_id` 再发 | 副作用 2 次（去重不误杀正常消息） |
+| 缺 `request_id` | 拒绝，`MissingRequestId`，副作用不变（2 次） |
+| 另一消费者持租约 | 状态 `skipped`，不执行（副作用仍 2 次） |
+
+**诚实边界**：
+1. inbox 只解决**重复**，不解决**丢失**：NNG PULL 无 ACK，进程在 `dispatch` 前崩溃，这条消息就是丢了（要补丢需生产者侧 outbox，属 `M-P0-03` 之外）。
+2. 「消息订阅链路」的真实 Redis 重投证据缺失：本机 Redis 6.0.16 无 `XAUTOCLAIM`，可靠订阅按设计 fail-closed（`test_redis_stream_server_supports_reliable_subscription` 显式 skip）；当前该分支由 MagicMock 用例覆盖，**升级到 ≥6.2 后必须补一条真实重投证据**。
+3. 租约默认 300s：处理超过 300s 的任务会被另一消费者重复执行，属 inbox 机制的固有限制（业务需保证单次执行短于租约或调大 `inbox_lease_seconds`）。
+4. NNG 入口的重放结果仍通过同一个 `result_pub` 发回，生产者需要按 `request_id` 去重消费结果。
+
+**质量门禁**：`633 passed / 0 failed / 2 skipped`（新增 8 个 inbox 契约用例 + 1 个 NNG 演练冒烟；2 个 skip 是「真实 Redis 订阅」探针与既有 Redis 环境用例）；Ruff 全仓通过；类型门禁 69 errors / 11 files（基线 85，未上调）；`manifest.json` 16 个文件校验通过。
+
+### 6.15 BATCH-19：L-P1-01/L-P1-02 生命周期与停机收口（2026-12-27）
+
+#### 一、缺口（可定位到行）
+
+| 问题 | 旧行为 | 后果 |
+|---|---|---|
+| L-P1-01 | `ThreadService.start()` 只挡自己（`_abandoned`，`core/base.py` 旧 L201-L206），没有跨实例约束；而引擎侧多处「先把实例移出注册表，再 `stop()`」：`run.py` 面板重建、`api_server.py` `/terminate` 与 `DELETE /services/{name}`、`core/worker.py` `stop_service` | `stop()` 超时后旧线程仍在跑同一任务，新实例照常 `start()` 成功 → **新旧双跑**，且旧线程已不被任何注册表跟踪（既停不掉也观测不到） |
+| L-P1-02 | `JobRunner.stop()` 固定 join 调度线程 2s、再盲等 `_active` 清空 2s，然后静默返回；`JobQueueStore.close()` 直接 `sqlite3.Connection.close()` | 在跑任务超过 2s 就被放弃但**无任何信号**；调用方随即关库，迟到写回撞 `sqlite3.ProgrammingError: Cannot operate on a closed database`，任务终态丢失而台账仍显示 `running` |
+
+#### 二、修法
+
+| 子项 | 机制 | 关键约束 |
+|---|---|---|
+| L-P1-01 | `core/base.py` 新增进程内**同名实例租约**（`_LIVE_LEASES` + `_LEASE_LOCK`）：`start()` 在 `_lifecycle_lock` 内先抢租约，持有者线程仍存活则拒绝启动；`stop()` 确认线程退出后释放 | fail-closed：宁可拒绝启动并打 ERROR，也不允许两个线程执行同一个 `name`；租约跟随线程真实存活状态（僵尸线程退出后同名实例可再启动） |
+| L-P1-01 | `run.py::_restart_task` 先 `stop()` 再判 `alive`：旧实例未退出就直接返回失败，**不再把它从 `state.services` 摘掉** | 面板重建失败时旧实例仍被引擎跟踪，避免「摘表即失控」 |
+| L-P1-02 | `JobRunner.stop(drain_timeout=5.0)` 返回 `StopReport(drained, abandoned)`：停领取 → join 调度线程 → 按 deadline 排空 → 超时记 ERROR 并列出 job id | 超时是**显式升级**而非静默；被放弃任务保留租约，重启按 at-least-once 恢复（既有语义） |
+| L-P1-02 | `JobQueueStore`：新增 `_db` 统一连接出口、`closed` 属性、`JobQueueClosed`；`close()` 幂等（先置 `_closed` 再关连接） | 关闭后任何读写都抛 `JobQueueClosed`，`JobRunner._run_one` 与 `_loop` 分别按「保留租约」与「安静退出」处理，不再出现 sqlite 裸异常 |
+| L-P1-02 | `APIServer.stop()` 保存并检查 `StopReport`，未排空时记 ERROR；`run.py` 在 `api.stop()` 之后才 `job_store.close()` | 关闭顺序写进代码与注释，防止后续重排 |
+
+#### 三、能区分旧错误的回归测试（`tests/test_pytest_core.py`）
+
+| 用例 | 旧实现表现 | 现在断言 |
+|---|---|---|
+| `test_same_name_instance_cannot_start_while_old_thread_alive` | 旧实例 `stop()` 超时后，新同名实例 `start()` 返回 `True`（双跑） | 返回 `False` 且 `alive=False`；旧线程退出后同名租约可重新获取 |
+| `test_stop_drains_running_job_before_returning` | `stop()` 返回 `None` | 返回 `drained=True`，且任务在返回前已落 `done` |
+| `test_stop_escalates_then_close_fails_explicitly` | 排空失败无信号；关库后写回抛 `sqlite3.ProgrammingError` | `drained=False` 且 `abandoned` 含该 job；关库后读写抛 `JobQueueClosed`；`close()` 幂等 |
+| `test_drain_timeout_must_be_positive` | 无该校验 | `drain_timeout<=0` 抛 `ValueError` |
+
+#### 四、诚实边界
+
+1. Python 线程**无法被强杀**：`drain_timeout` 用尽后只能「放弃写回 + 保留租约」，靠重启后的 at-least-once 恢复。要让停机真正排空，仍须业务任务本身可中断（单次执行短于 `drain_timeout`）。
+2. 租约只在**进程内**生效：跨进程（如两个引擎进程同名任务）依赖既有的服务名唯一性与协调面，不在本批范围。
+3. `ProcessService` 未纳入同名租约：它的 `stop()` 有 `terminate()/kill()` 兜底，双跑风险与线程模型不同，留待需要时单独评估。
+4. 本批**未新增演练证据**，也未重跑既有演练（避免改写 sha256 使 `S-P1-02` 复核记录失效）；证据侧仍以 `tests/test_pytest_core.py` 的回归用例与全量测试为准。
+
+**质量门禁**：`637 passed / 0 failed / 2 skipped`（BATCH-18 的 633 + 本批 4 个新用例；2 个 skip 与上批同因）；Ruff 全仓通过；类型门禁 **69 errors / 11 files**（基线 85，未上调；本批未改 baseline 文件）；`evidence_manifest.py --verify` 通过（16 个文件，commit `882e9ab`，证据未改动）。
+
+### 6.16 BATCH-20：C-P1-01 外部控制指令 ACK 与幂等重投（2026-12-27）
+
+#### 一、旧缺陷与冻结语义
+
+旧 `ExternalTaskRegistry.pop_commands()` 在 GET 时直接清空 deque，外部进程在「已拉取、未执行」之间崩溃会永久丢指令；同时控制结果不可查询，RBAC 把所有 external POST 都记成 `external:register`，无法从审计区分下发与 ACK。
+
+本批冻结为**同一 task_id 租约内 at-least-once 交付**，不声称跨租约恢复或 exactly-once：
+
+| 环节 | 新契约 | 异常/重试行为 |
+|---|---|---|
+| 下发 | 生成或接受 1~128 位安全 `command_id`；记录 `created_at/expires_at` | 同任务同 ID 同指令返回原记录且不重复入队；同 ID 不同指令 409 |
+| 拉取 | GET 返回带 ID/TTL/投递次数的 `deliveries`，未 ACK 按心跳周期重投同一 ID | 重投间隔内不密集重复；过期指令不交付 |
+| ACK | `succeeded/failed + result/error`；failed 必须带非空 error | 同参数重复 ACK 返回 `ack_replayed=true`；不同结果 409，首次结果不可覆盖 |
+| 边界 | 未投递不能 ACK；首次迟到 ACK 拒绝；结果可按 ID 查询 | 未投递/冲突/过期均显式 4xx，不伪造成功 |
+| 配置 | `external.command_ttl_seconds=300.0`；重投间隔等于心跳周期 | 非有限值或 ≤0 启动即拒绝 |
+
+响应保留旧 `commands: list[str]` 字段供旧客户端读取；新客户端只使用 `deliveries` 并 ACK，旧引擎缺少该字段时直接报错，不静默降级。
+
+#### 二、代码与客户端落点
+
+- `core/external.py`：`ExternalCommand` 状态机（pending/delivered/succeeded/failed/expired）、投递租约、幂等提交/ACK、结果查询；任务快照新增 `command_counts`，`pending_commands` 只统计未终结指令。
+- `network/http/api_server.py`：新增 `GET .../commands/{command_id}` 与 `POST .../commands/{command_id}/ack`；控制 POST 可传 `command_id`，错误映射为 400/404/409。
+- `core/security`：新增 `external:ack` RBAC 动作，控制下发归到 `external:control`；通过 `SecurityGate.record_event()` 追加 `external:command:enqueue/deliver/ack` 审计，包含 ID、TTL、投递次数与结果，审计写失败原样抛出使请求失败。
+- 脚手架 `client.py/run.py` 与现有 `packages/projects/stock_screen`：执行前检查 TTL，执行后 ACK；ACK 失败记 ERROR，未确认指令后续按同 ID 重投。
+
+#### 三、验证
+
+- 外部/配置/RBAC/HTTP 安全专项 **64 passed**：覆盖未 ACK 同 ID 重投、重复 ACK 不覆盖、过期不交付、提交去重、失败 error 必填、审计主体与 command_id。
+- 脚手架与真实 mount **50 passed**：生成代码可编译；外部 project 实际执行 pause 后，结果查询为 `succeeded`。
+- 全量 **643 passed / 0 failed / 2 skipped**（BATCH-19 的 637 + 本批净增 6 个用例），真实 Redis 口径不变。
+- `ruff check task_engine` 通过；本批 13 个 Python 文件 `ruff format --check` 与 lint 均通过。额外执行的全仓 `ruff format --check task_engine` 仍报告既有格式漂移，本批未为制造绿灯而扩大格式化范围。
+- 类型门禁 **69 errors / 11 files**（基线 85，未上调）；`evidence_manifest.py --verify` 通过（16 文件，commit `882e9ab`）。未重跑任何既有演练，未改变证据哈希。
+
+#### 四、诚实边界与复核要求
+
+1. 重投只覆盖**同一 task_id 租约**。外部进程崩溃后若换新 ID，旧指令不会迁移；注销租约也会删除结果历史。本项不替代 jobs 的跨重启持久任务语义。
+2. 指令与结果历史仍是**进程内**状态，引擎重启后丢失，不改变 `D-P0-01` 的 RPO 缺口；启用 RBAC 时审计事件持久，但不能据此重放业务指令。
+3. at-least-once 意味着「执行成功、ACK 未达」会重复执行。当前 pause/resume/stop 幂等；未来新增非幂等指令必须另做 command_id 业务去重，不能套用本结论。
+4. 旧客户端不 ACK 时会在重投间隔后重复收到指令直到过期，必须升级到新 `deliveries + ACK` 协议；保留 `commands` 字段不代表旧客户端获得可靠语义。
+5. `C-P1-01` 置为 **CLOSED-PENDING-REVIEW**，须在 §6.0.1 人工填写复核人/日期/证据/结论后才能转 CLOSED；GO 门禁仍 **NO-GO**，未替业务签字。
+
+### 6.17 BATCH-21：O-P1-01 消息控制面统一接入 project 数据面（2026-12-27）
+
+#### 一、缺口
+
+`network/messaging` 的 `/api/v1/messaging` 只聚合本进程 `MessageBus.snapshot()`。project 是独立进程，各自持有一套 bus：它们的积压/重试/死信在控制面完全不可见；若按 topic 简单合并，同一 topic 的多个实例会被加成一个数（看起来吞吐翻倍，实际是重复计数）。同时没有任何机制阻止「旧进程租约」继续写指标。
+
+#### 二、修法（四个约束逐条落地）
+
+| 约束 | 实现 |
+|---|---|
+| 实例注册 | 沿用外部任务租约：注册返回 `generation`（单调递增），实例身份 = `task_id`，不新增第二套注册通道 |
+| 跨进程上报 | 心跳新增 `messaging` 字段（`{"contract_version":1,"channels":[{topic,backend,pending?,retries?,dead_letters?}]}`）；project 侧 `summarize_snapshot()` 把本进程 bus 快照压成该契约，未初始化的传输层不上报（不伪造 0） |
+| 唯一指标键 | 聚合键 = `"{task_id}#{generation}|{topic}"`；`totals` 只对唯一键求和并给出 `sources`；本进程通道以 `engine#0` 参与同一键空间 |
+| 目标代际 | `messaging` 必须配 `generation`：缺代际 400，代际不匹配 409 并累加 `stale_reports`；旧进程无法覆盖新实例数据 |
+
+失败可见性（不静默）：
+
+- `parse_report()` 严格校验：未知字段、负数/布尔计数、单次重复 topic、>64 通道一律 400；
+- 聚合输入出现重复唯一键 → 记入 `duplicate_keys` 且 `complete=false`，只计一次，不覆盖；
+- 非法上报结构 → 记入 `stale_instances` 且 `complete=false`；
+- 控制面未绑定租约表 → `data_planes.available=false` + 原因，仅显示本进程通道，不宣称完整。
+
+#### 三、验证
+
+- 新增 `tests/test_messaging_dataplane.py`（13 用例）：上报契约（版本/未知字段/负数/重复 topic/超限）、计数不补 0、同 topic 双实例 `sources=2`、重复键 `complete=false`、非法上报计入 stale、代际缺失/过期拒绝与计数、HTTP 端到端聚合与 `/instances`、未绑定租约表的 `available=false`。
+- 扩展真实挂载用例 `tests/test_scaffold_mount.py`：真实生成的 external project 进程随心跳上报 `data_plane`，租约返回的 `generation` 与上报一致，且 `contract_version=1`（不是 mock）。
+- 全量 **656 passed / 0 failed / 2 skipped**（BATCH-20 的 643 + 本批 13 个新用例）；Ruff `check .` 通过，本批文件 `ruff format --check` 通过；类型门禁 **69 errors / 11 files**（基线 85，未上调）。
+- `evidence_manifest.py --verify` 通过（16 文件，commit `882e9ab`）；未重跑演练，未改变证据哈希。
+
+#### 四、诚实边界
+
+1. 指标是**上报值**，不是引擎侧独立测量：project 卡死时会话租约转 `lost`，其最后一份指标仍留在快照里，需结合 `heartbeat_age_seconds` 判断新鲜度；面板不把它当作实时值。
+2. 计数器语义由适配器决定（Redis 的 `pending/retries/dead_letters`、NNG 的 `queue_depth/failures`）；拿不到的字段直接省略，`totals` 也不会补 0。不同后端的数值不可直接比较。
+3. 数据面指标随心跳写入**进程内租约**，引擎重启后丢失；跨重启历史仍依赖专门观测/归档，不属于本项。
+4. 并发上报由注册表锁串行化，单实例每秒一次量级；高频指标（如逐笔成交）不应塞进心跳，需走专门的指标通道。
+5. `O-P1-01` 置为 **CLOSED-PENDING-REVIEW**，须在 §6.0.1 人工复核后才能转 `CLOSED`；GO 门禁仍 **NO-GO**。
+
+### 6.18 BATCH-22：SEC-P1-01 配置/连接串脱敏（2026-12-27）
+
+#### 一、缺口
+
+`ConfigStore.snapshot()` 原样返回整个 `engine` 分组，其中 `server.auth_token` 与 `coordination.redis_url`（常带密码）直接下发到 `GET /api/v1/config`、`GET /api/v1/panel/state` 与 `GET /api/v1/config/tasks/{name}`。已有的 `core/security/redaction.py::redact()` 只按**键名**匹配（token/password/secret…），`redis_url` 键名不含这些词，值里的 `redis://:pw@host` 会原样回显。
+
+#### 二、修法
+
+| 层 | 改动 | 约束 |
+|---|---|---|
+| 值规则 | `redact_text()` 新增连接串 userinfo 规则：`redis://:pw@host`、`postgres://user:pw@host` 的密码段替换为 `***`，**保留协议、用户名、主机、端口、库号** | 排障仍能确认连的是谁；用户名不算凭据 |
+| 视图 | `ConfigStore.snapshot()` 默认返回脱敏视图；`load_task_raw(name, redact_sensitive=True)` 供读接口 | 内部构造服务仍用原文（`get_task().params`），不改变运行语义 |
+| 回写 | `save_task()` 用 `_restore_redacted()` 把提交值里的 `***` 还原成当前真实值 | 面板「读脱敏视图 → 改别的字段 → 写回」不会把密钥写成 `***` |
+| 出口 | `GET /api/v1/config`、`/api/v1/panel/state`、`GET /api/v1/config/tasks/{name}` 统一走脱敏视图 | 读接口不留第二条明文通道 |
+
+#### 三、验证（4 个新用例）
+
+| 用例 | 断言 |
+|---|---|
+| `tests/test_config.py::test_snapshot_redacts_engine_and_task_secrets` | 快照 JSON 全文不含 `auth_token` / 连接串密码 / 任务 `api_token`；`127.0.0.1:6379` 仍可读 |
+| `tests/test_config.py::test_save_task_restores_redacted_placeholders` | 脱敏视图改 `interval` 后写回，`api_token` 仍是原值（不是 `***`） |
+| `tests/test_security_rbac_approval.py::test_redact_text_masks_url_credentials` | redis / postgres 两种连接串密码段脱敏，主机与用户名保留 |
+| `tests/test_panel.py::test_config_endpoints_never_echo_secrets` | 真实 HTTP 扫 `/api/v1/config`、`/api/v1/panel/state`、`/api/v1/config/tasks/panel_task`，三个响应体都不含密钥 |
+
+**质量门禁**：`662 collected / 660 passed / 0 failed / 2 skipped`；Ruff `check task_engine` 通过；类型门禁 **69 errors / 11 files**（基线 85，未上调）；`evidence_manifest.py --verify` 通过（16 文件，commit `882e9ab`，本批未新增/未重跑证据）。
+
+#### 四、诚实边界
+
+1. **只完成脱敏，未完成 Secret 后端与轮换**：`config/engine.json` 仍是 0640 明文，拥有文件读权限的用户/进程可直接读原文；因此 `SEC-P1-01` 记为 **PARTIAL**，不是 `CLOSED-PENDING-REVIEW`。
+2. 脱敏是展示层防护，不是加密；`***` 回写还原只覆盖「提交值恰好是 `***` 且当前值为字符串」的情形，用户显式把配置改成 `***` 仍会被当成占位符。
+3. 连接串密码段若含 `/`（未 URL 编码）无法被现有正则完整识别，只能保证不匹配而不是误伤；建议使用 URL 编码密码，或等 Secret 后端落地。
+4. 本批未改动审计链路（审计 detail 早已走 `redact()`），也未新增演练 JSON；`manifest.json` 仍为 16 文件。
+
+### 6.19 BATCH-23：Q-P1-02 统一强制质量门禁（2026-12-27）
+
+#### 一、缺口
+
+`.github/workflows/audit-gate.yml` 的 quick/full 两个 job 均带 `continue-on-error: true`，CI 没有运行 Ruff、core 类型门禁、audit mypy 或全量 pytest；`Makefile test-all` 与部署清单还允许 Redis 不可用时以 SKIP 形成表面绿灯。性能脚本即使显式启用 Redis，`env-gated` 阈值失败也不参与 `--strict`，且没有禁止 SKIP 的开关。
+
+#### 二、五维设计结论
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 新增 `scripts/quality_gate.py` 作为本地/CI 共用编排；不改核心、业务、配置或消息状态机。 |
+| 功能设计 | Ruff lint、core 类型门禁、audit mypy、全量 pytest 全部执行并汇总退出码；基础设施错误返回 2，断言/阈值失败返回 1。 |
+| 金融设计 | 缺 `TASK_ENGINE_TEST_REDIS_URL` 直接失败；JUnit 中任何金融/核心 SKIP 都失败。唯一豁免是仓库外 `video_samples` 非金融示例引用测试。 |
+| 性能设计 | 既有阈值、基线和环境分类不改；权威性能证据仍由独占 `gate_perf` runner 的 full ×3 + jitter 产生。 |
+| 消息设计 | `--with-redis` 后 `env-gated` 阈值失败纳入 `--strict`；新增 `--forbid-skip`，真实 Redis 未测量不得通过。 |
+
+#### 三、实现
+
+| 层 | 改动 | fail-closed 约束 |
+|---|---|---|
+| 统一入口 | `quality_gate.py` 顺序执行静态检查与全量 pytest，保留各命令输出并汇总失败 | 任一非零即失败；pytest 成功但 JUnit 缺失/不可解析返回 2 |
+| SKIP 防护 | 解析 JUnit `<skipped>`；仅 `tests.test_video_reference` 可豁免 | 金融、核心、Redis、NNG 等其他 SKIP 全部返回 1 |
+| 金融旧版本断言 | Redis 6.0 无 XAUTOCLAIM 时断言可靠订阅 `RouteUnavailable`；无 XTRIM MINID 时断言容量满后 `BackpressureError` 且正文保留 | 原 2 个 SKIP 改为真实行为验证，不要求靠升级本机制造绿灯 |
+| 性能脚本 | `--strict` 覆盖 must-encode 与已启用 env-gated；新增 `--forbid-skip` | Redis 已启用后，失败与 SKIP 均阻断 |
+| CI | `quality`（全量质量）+ `gate_perf`（full strict）均使用隔离 Redis 7.2 service；移除所有 `continue-on-error` | 最终 `gate` 使用 `if: always()`，只有两个上游均为 `success` 才通过，失败/取消不跳过成假绿 |
+| 本地入口 | `make quality-gate`；`make gate = quality-gate + audit-gate-strict` | full strict 同样启用真实 Redis 与 forbid-skip |
+
+#### 四、回归与实测
+
+1. 新回归先在旧实现运行：**7 项失败**（无 `--forbid-skip`、env-gated 失败返回 0、统一入口不存在、CI report-only）；实现后专项 **46 passed**。
+2. 本批新增 **7 个用例**：`test_quality_gate.py` 5 个（金融 SKIP、唯一示例豁免、失败聚合、缺 Redis、CI 聚合门禁），`test_audit_gate.py` 2 个（性能 SKIP 阻断、env-gated 阈值阻断）。
+3. 最终统一入口实测：Ruff lint 通过；core 类型 **69 errors / 11 files**（基线 85 未上调）；audit mypy **8 source files** 通过；全量 **669 passed / 0 failed / 0 skipped**。
+4. quick SLO 诊断实测 **21 PASS / 2 FAIL / 0 SKIP**，脚本按设计退出 1：`low.order_single.p99_ms=5.0409 > 2.0`，`low.executor_noop.ops_per_s=198.5 < 15000`；3 个真实 Redis 指标均 PASS。**未改阈值、未改基线、未把失败记成性能达标。**
+5. `ruff format --check .` 实测 **28 files would be reformatted / 146 formatted**；属于 `Q-P1-03`，本批未格式化这些无关文件。统一入口只执行原部署清单已有的 Ruff lint，格式债不由本批掩盖或扩张整改范围。
+6. `evidence_manifest.py --verify` 通过（16 文件，commit `882e9ab`）；本批未新增、未重跑既有演练证据。常驻引擎在测试前正常停止，测试后按原参数重启并确认 `ready=true`。
+
+#### 五、诚实边界
+
+1. `Q-P1-02` 仅转 **CLOSED-PENDING-REVIEW**。代码中的唯一 `gate` 已 fail-closed，但 GitHub branch protection 的 required 设置是仓库管理面操作，本地无法验证；真实 CI 运行与管理员设置均待 §6.0.1 人工复核。
+2. full ×3 抖动门禁未在本机重跑；共享机 quick 的两项阈值失败已如实保留，需另做性能归因，不能据此宣称 full CI 已通过。
+3. `Q-P1-03` 的格式漂移与历史类型债仍 OPEN；本批类型数字 69/11 只表示既有增量门禁未回退。
+4. GO 门禁仍 **NO-GO**：`D-P0-01`、复核记录和业务签字均未由本批替代。
+
+### 6.20 BATCH-24：O-P1-01 数据面复核与 Q-P1-03 格式/core 类型清零（2026-12-27）
+
+#### 一、范围与五维设计结论
+
+本批处理两个既定条目，不新增业务功能：`O-P1-01` 只做实现复核、专项回归和静态类型补强，状态保持待人工复核；`Q-P1-03` 先消除格式漂移与核心类型债，其他生产模块和制品冻结继续后续分批。
+
+| 设计视角 | 本批结论 |
+|---|---|
+| 架构设计 | 只改统一质量编排、既有类型标注和机械格式，不引入新模块、状态、跨层调用或第二套真相。 |
+| 功能设计 | `ruff format --check .` 成为统一门禁的独立失败项；core 基线只能随实测下降，0 基线后任何错误均失败。O 的聚合、代际和错误响应语义不变。 |
+| 金融设计 | 不触碰副作用、台账提交、审计或签字；不用更新基线掩盖新增错误，不把核心清零扩张解释为全仓清零。 |
+| 性能设计 | 新增一次确定性的格式扫描；不调整性能阈值、不新增后台任务、不改变容量与背压参数。 |
+| 消息设计 | 不改动 at-least-once、ACK、重放、顺序或指标聚合语义；只补充数据面局部变量类型。 |
+
+#### 二、实现与红绿回归
+
+1. **格式防增长**：`quality_gate.py` 新增 `python -m ruff format --check .`。新增 `test_quality_gate_blocks_format_drift`，旧入口下该用例失败且误报“质量门禁通过”，实现后 `test_quality_gate.py` **6 passed**。随后机械执行 `ruff format .`：**28 files reformatted / 146 unchanged**；最终 **174 files already formatted**。
+2. **core 类型清零**：修复 `base/hot_registry/process_service/worker/worker_pool/registry/params` 与 `coordination/{store,models,leader,agent}` 的缺失标注、内置 `list` 被类方法遮蔽、Redis 返回类型、可选值窄化和迁移参数过宽等问题。未改公开方法名或运行时状态机，未新增 `type: ignore` 掩盖错误。`mypy core` 从 **69 errors / 11 files** 降为 **0 errors / 35 source files**，`type_baseline.json` 收紧为 `{}`。
+3. **O 数据面补强**：复核心跳代际、重复键、聚合与真实 project 挂载；`test_messaging_dataplane.py + test_messaging_api.py + test_scaffold_mount.py` **21 passed**。另为 `dataplane.py` 的 channels/row 添加精确标注，包级 mypy 从 4 errors 降为 0；没有改变聚合行为，也没有把 `O-P1-01` 转为 `CLOSED`。
+
+#### 三、全量验证
+
+- 统一 `quality_gate.py`：Ruff lint 通过；Ruff 格式 **174 files** 通过；core 类型 **0/0（baseline 0）**；audit mypy **8 source files** 通过；全量 **670 passed / 0 failed / 0 skipped**。
+- 分组专项：基础/热注册 **57 passed**；协调（含真实 Redis 恢复）**39 passed**；进程/Worker/配置 **30 passed**；O 数据面与真实挂载 **21 passed**。
+- 生产包剩余口径（工作区根 `/opt/plugins`，排除 tests）：`./env/bin/python -m mypy --config-file task_engine/pyproject.toml --exclude '/tests/' -p task_engine`，实测 **330 errors / 33 files / 143 checked**。该口径包含 examples 等生产包内模块，不能与 BATCH-0 的旧“286/32”直接作同范围增减比较。
+- `evidence_manifest.py --verify` 通过（**16 文件**，commit `882e9ab`）；未重跑、未改写既有演练证据。常驻引擎在全量测试前通过控制 API 正常停止，测试后按原参数重启，`/ready=true` 且四项 checks 全 true。
+
+#### 四、诚实边界
+
+1. `Q-P1-03` 仅为 **IN PROGRESS**：格式与 core 已清零，但生产包其余 **330 errors / 33 files** 尚未清理，不能转 `CLOSED-PENDING-REVIEW` 或 `CLOSED`。
+2. 工作树仍包含前序与本批未提交改动；本批未获提交、签名或发布授权，**干净提交、运行配置冻结、唯一制品与证据绑定仍未完成**，不得声称当前证据对应唯一已发布制品。
+3. `O-P1-01` 仍为 **CLOSED-PENDING-REVIEW**，§6.0.1 复核人/日期/证据/结论仍待人工填写；BATCH-24 只是补充代码与测试证据。project 卡死后的最后上报值仍需结合心跳年龄判断，原有边界不变。
+4. GO 门禁仍 **NO-GO**：`D-P0-01`、人工复核和业务签字均未由本批替代。
+
+### 6.21 BATCH-25：Q-P1-02 CI 契约补强与远端可验证性复核（2026-12-27）
+
+#### 一、本批范围
+
+不重复实现 BATCH-23，不修改生产行为。只补强 CI 契约回归，并以只读方式核对真实 CI 与 required 设置是否已有可认领证据；不把本地测试或远端空记录解释为通过。
+
+#### 二、本地补验
+
+- `test_ci_has_one_fail_closed_aggregate_gate` 除原有 report-only/needs 检查外，新增精确断言：full 性能命令必须同时包含 `--strict --strict-jitter --with-redis --forbid-skip --repeat 3`，最终聚合必须实际执行 `QUALITY_RESULT == success && PERF_RESULT == success` 判断，避免只出现 env 变量名却没有强制比较。
+- `test_quality_gate.py + test_audit_gate.py`：**45 passed**；相关 3 文件 Ruff lint 与格式通过。没有新增测试用例数，当前全量收集基线仍为 **670**；BATCH-24 的 670 passed 是最近一次全量实测，本批未冒充重跑。
+- BATCH-24 加入的 `ruff format --check .` 已位于同一个 CI `quality` job，不存在第二条绕过格式检查的 CI 入口。
+
+#### 三、远端只读核验（不是 CI 通过证据）
+
+| 检查 | 实测结果 | 可得结论 |
+|---|---|---|
+| `git ls-remote --symref origin HEAD refs/heads/main` | `origin/main = aeb6eb043b1650e20cd264325c81b07cb82530d0` | 远端落后本地证据提交 `882e9ab`；当前 workflow 与 BATCH-23/24/25 工作树改动尚未推送，远端没有这套门禁的可运行制品 |
+| `GET /repos/281011824/task_engine/actions/runs?per_page=10` | HTTP 200，`total_count=0`、`workflow_runs=[]` | 没有可认领的 Actions 运行记录；不得写“真实 CI 已通过” |
+| `GET /repos/281011824/task_engine/branches/main/protection` | HTTP 401，`Requires authentication` | required 设置**未核验**；不能推断为已设置，也不能推断为未设置 |
+
+#### 四、仍需外部动作与状态
+
+1. 需经用户明确授权后提交并推送/发起 PR，再运行 `audit-gate`；必须取得同一 commit 上 `quality`、`gate_perf` 和唯一 `Required quality gate` 均为 success 的 run URL 与日志/制品。当前未提交、未推送、未触发远端运行。
+2. 需仓库管理员核验并把唯一聚合检查设为 required；不能用 `quality` 或 `gate_perf` 其中一项替代，也不能保留 report-only 旁路。
+3. 真实 CI 与 required 证据齐备后，仍需人工在 §6.0.1 填写复核记录。`Q-P1-02` 本批继续保持 **CLOSED-PENDING-REVIEW**，没有转 `CLOSED`。
+4. GO 仍为 **NO-GO**；本批未替业务签字，未新增或重跑演练 JSON，既有 16 文件证据清单仍需保持原哈希。
+
+## 7. 调度整改契约
+
+| 项目 | BATCH-1 约定 | BATCH-3A 后 |
+|---|---|---|
+| 到期判断 | 目标时点前不执行；同一窗口只推进一次 | 持久窗口台账防止跨重启重复（INV-9） |
+| 唤醒间隔 | 60 秒仅为最大轮询，不改变到期状态 | 可配置且有调度延迟指标 |
+| 错过窗口 | 默认 `collapse_to_latest`：跳过旧窗口、只执行最近已到期窗口，并累计 `missed_windows` | 三种策略可选：`collapse_to_latest`（默认）/ `skip` / `backfill`，均需幂等 |
+| 时间基准 | 保持现有本地时间语义，不在本批隐式改变 | 显式 `timezone`（zoneinfo）处理 DST：跳过窗口不产生 fire_id（INV-10），重复窗口以 UTC offset 区分（INV-11） |
+| deadline | 无 | `deadline_seconds` 过期窗口标为 `skipped` 并计数，不静默丢弃（INV-12） |
+| 重叠 | 沿用单服务串行，不新增后台并发 | 单写者/锁/deadline 与超时处置（BATCH-3 fencing） |
+| 完成证据 | 快照暴露下一窗口和错过数 | 持久 `fire_id`、`applied_windows` 查询、`skipped_windows` 计数和缺跑告警 |
+
+## 8. 消息保留与能力契约（BATCH-2A 冻结）
+
+以下语义一经冻结，后续批次只能在其上扩展，不得回退：
+
+| 项目 | 冻结语义 | 禁止做法 |
+|---|---|---|
+| 发布保留 | `XADD` 不携带 `MAXLEN`；正文只能由后续安全回收删除 | 用近似裁剪“控制内存” |
+| 容量水位 | `maxlen` 表示水位；达到水位且无法安全回收时返回背压错误 | 静默丢最旧消息、无限扩内存 |
+| 安全回收 | 仅删除严格早于“最早未确认 ID”的条目；无未确认时以 `last-delivered-id` 为界；需服务端支持 `XTRIM MINID` | 用 `MAXLEN` 裁剪代替边界计算 |
+| 能力预检 | 探测 `XAUTOCLAIM`；不支持则可靠订阅 fail-closed、健康非绿 | 把“连接成功”当成“可靠语义可用” |
+| 版本要求 | RELIABLE + Redis 需 >= 6.2（PENDING 可接管） | 在 6.0/6.1 上宣称 at-least-once |
+| 错误可见性 | 背压、能力缺失、回收失败都进入 `status()`/`health()` | 只写日志后继续运行 |
+| 幂等责任 | 仍为 at-least-once；业务必须自带幂等键（BATCH-2B 建台账） | 把传输层当 exactly-once |
+| 消费去重 | 三个入口（Redis / NNG / 订阅）共用 `InboxGuard`：`applied` 只重放、`in_flight` 不执行不确认、失败先释放租约；启用台账后缺幂等键即拒绝 | 各入口自己拼流程、无台账时假装有去重、把重放结果当新执行 |
+
+## 9. 每批提交检查表
+
+- [ ] 变更只落在声明的模块与问题 ID 内。
+- [ ] 按 §4.3 给出架构/功能/金融/性能/消息五维结论，并与问题 ID 一一对应。
+- [ ] 未越过 §4.4 的依赖顺序；未在前置批次语义冻结前扩展后继能力。
+- [ ] 先写或同步更新能区分旧错误与新行为的回归测试。
+- [ ] 测试验证正常、边界、异常和“未到期/未提交”路径，不只断言调用发生。
+- [ ] 公共状态快照包含必要的新状态，不泄露 secret。
+- [ ] 配置错误在启动前给出可操作信息。
+- [ ] 无隐式降级、无空成功、无新增不可停止后台任务。
+- [ ] 更新相关现有文档、问题状态和剩余风险。
+- [ ] 运行模块纯度、Ruff、格式、相关测试和适用的全量回归。
+- [ ] 未通过的门禁如实记录，不通过更新基线或放宽断言制造绿灯。
+- [ ] 保留回退方式；金融生产 NO-GO 状态只能由验收证据改变。
+
+## 10. 当前实测证据索引
+
+- 严格 full SLO 门禁：21 项阈值通过；两个 must-encode 指标有抖动提示，不能替代金融容量验证。
+- 持久队列：入队约 2754.7 ops/s，claim+succeed 约 1017.9 组/s。
+- HTTP：8 客户端端到端约 271.4 runs/s，p99 约 20.50 ms。
+- Redis 正确性（BATCH-2A 后）：6.0.16 上探测到 `XAUTOCLAIM` 不可用，健康/订阅 fail-closed；容量压力下 PENDING 正文未被裁剪，发布按背压拒绝；`XTRIM MINID` 需 >= 6.2，6.0 上按设计跳过该用例。
+- 持久幂等台账（BATCH-2B 后）：`synchronous=FULL` 下的意图/outbox/inbox 状态机用例 16 项通过；交易侧跨重启去重与“重启不重放未发布意图”用例通过。
+- Redis 任务入口 inbox（BATCH-2C 后）：真实 Redis 6.0.16 上注入“结果 XADD 失败”“XACK 未完成”，重投均只执行 1 次、重放结果、PENDING 清零；临时 Redis 故障/台账故障路径均不 ACK。NNG 入口与订阅链路的同等证据见下方 BATCH-18 条。
+- 调度窗口台账（BATCH-3A 后）：跨重启不重复执行、DST 跳过/重复窗口处理、deadline 过期标为 skipped、backfill 逐个补跑且各自幂等；`synchronous=FULL` 下窗口状态机用例 14 项通过；多实例 fencing 待 BATCH-3。
+- HA / 故障域（BATCH-3 后）：Leader epoch fencing 拒绝陈旧写者（8 项用例通过）；Agent 看门狗在协调失联时停止所有本地任务并清除心跳；`_reconcile`/`_ensure_running` fail-closed。真实网络分区测试仍待基础设施支持。
+- 安全与审计（BATCH-4/5 后）：API 写路径默认拒绝未登记动作；viewer 写 403、admin 高风险无审批 403、审批通过后 202、审批重放/跨动作复用被拒；审计哈希链可定位被改写/删除的行，`synchronous=FULL` 落库前已脱敏；共 38 项用例。**进程内**渗透/回放演练通过（BATCH-5）；真实 HTTP 重放与限速演练待补（R-9）。
+- 金融生产演练（BATCH-6/7 后）：故障注入四场景为真实注入（SQLITE_FULL / 双实例分区 / 注入时钟），SIGKILL 仍为 mock；灾备为 `VACUUM INTO` 在线备份 + 异地目录 + 冷启动 RTO **0.115s**；安全为真实 HTTP（重放/越权/弱 token/落库扫描）；容量为真实 Redis 6.0.16、4 并发、**296 msg/s**（PEL=0），瓶颈是每条消息两次 fsync。证据与 sha256 清单：`task_io_logs/drill/{fault_injection,recovery,security,capacity,manifest}.json`。
+- 落盘成本上界（BATCH-12 预案期）：同一代码换 tmpfs 台账后 816~829 msg/s（dispatch 口径 P99 0.16ms），磁盘台账 291 → 差值即 fsync 成本；`rss_delta_mb=0` 说明吞吐瓶颈不在内存。证据：`task_io_logs/drill/capacity_tmpfs.json`（仅上界参考，不能当作可达指标）。
+- 分组提交（BATCH-13 后）：真实 Redis 4 并发 1000 条，同拓扑对照 176.7 → 分组提交（0.05ms 窗口）**345.9 msg/s**（≈1.96×），端到端 P50 8.98ms / P99 16.69ms，PEL=0，2002 次写合并为 749 次 commit。证据：`task_io_logs/drill/{capacity_group_commit,capacity_group_commit_control}.json`。
+- 跨消息提交流水线（BATCH-14 后）：同一 4 并发场景，`pipelined_commit + 共享台账 + 0.3ms 窗口 + poll=50` 达 **547.6 msg/s**（5 轮中位数；最快单轮 620.0），同参数无流水线为 392.0、无分组提交为 176.7；端到端 P50 5.36ms / P99 15.03ms，PEL=0，2002 次写合并为 339 次 commit。证据：`task_io_logs/drill/{capacity_group_commit_pipeline,capacity_group_commit_pipeline_control}.json`。
+- 合并 XACK（BATCH-15 后）：在上述配置上再加 `ack_batch_size=64`，达 **607.6 msg/s**（5 轮：586.1/606.1/608.1/606.6/607.6，中位数 607.6），同参数逐条 ACK 为 542.7；端到端 P50 5.01ms / P99 13.23ms，PEL=0，2002 次写 / 288 次 commit。相对 BATCH-12 基线 290.4 → **2.09×**，相对同拓扑对照 176.7 → **3.44×**。证据：`task_io_logs/drill/{capacity_ack_batch,capacity_ack_batch_control}.json`。
+- 审计留存（BATCH-16 后）：125 条审计 → 3 个按月只读文件/120 条 → 裁撤 120 条后链仍完整 → 篡改 1 字节被 sha256 与逐行哈希链检出并写入审计链 → 异地副本 3 文件独立校验通过。证据：`task_io_logs/drill/audit_retention.json`（归档与副本产物在 `task_io_logs/drill/audit_retention/{archive,replica}/`）。
+- 归档存储能力基线（BATCH-17 后）：1200 条 → 3 个月度文件，归档 240,000 条/s、校验 134,831 条/s、387.8 B/条；XOR 4+1 冗余 1.25×（整份副本 2.00×，省 37.5%）；单分片丢失检出并 0.5ms 恢复、字节一致。证据：`task_io_logs/drill/archive_storage_baseline.json`。
+- NNG 入口幂等（BATCH-18 后）：真实 pynng PULL 连发同一 `request_id` → 副作用 1 次、第二次 `replayed=true`；换 id → 2 次；缺 id → `MissingRequestId` 拒绝；租约被占 → `skipped` 不执行。证据：`task_io_logs/drill/nng_inbox.json`。
+- 生命周期与停机（BATCH-19 后）：`stop()` 超时产生的僵尸线程会让同名新实例 `start()` 返回 `False`（进程内租约，覆盖摘表再重建的 4 条路径）；`JobRunner.stop()` 正常路径 `drained=True` 且任务已落 `done`，`drain_timeout` 用尽时返回 `drained=False` + `abandoned` 并在 `APIServer.stop()` 记 ERROR；关库后读写抛 `JobQueueClosed`（不再撞 `sqlite3.ProgrammingError`），租约保留待重启恢复。证据：`task_engine/tests/test_pytest_core.py` 4 个新增用例 + 全量 637 passed（本批未新增证据 JSON，`manifest.json` 仍 16 文件）。
+- 外部控制指令 ACK（BATCH-20 后）：未 ACK 按同一 `command_id` 重投、重复 ACK 不覆盖首次结果、过期不交付、失败必须显式 error；结果查询与 enqueue/deliver/ack 审计已接通。真实脚手架 mount 验证 pause 执行后结果为 `succeeded`。证据：`tests/test_external.py`、`tests/test_security_api_gate.py`、`tests/test_scaffold_mount.py` 与全量 **643 passed**；未新增演练 JSON，`manifest.json` 仍 16 文件。
+- 数据面聚合（BATCH-21 后）：真实 external project 进程随心跳上报 `channels`（含 `generation`），控制面按「实例+代际+topic」聚合；同 topic 双实例 `sources=2`、重复键 `complete=false`、旧代际 409、缺代际 400、未绑定租约表 `available=false`。证据：`tests/test_messaging_dataplane.py`（13 用例）、`tests/test_scaffold_mount.py` 真实挂载 + 全量 **656 passed**；未新增演练 JSON，`manifest.json` 仍 16 文件。
+- 配置/连接串脱敏（BATCH-22 后）：`auth_token`、`coordination.redis_url` 密码段、任务 `params` 中的 token 在快照与三个 HTTP 读接口一律显示为 `***`（协议/用户名/主机保留）；面板「读-改-写」把 `***` 还原为原值。证据：`tests/test_config.py`（2 例）、`tests/test_security_rbac_approval.py`（1 例）、`tests/test_panel.py`（真实 HTTP 1 例）+ 全量 **660 passed / 662 collected**；本地文件仍 0640 明文，Secret 后端与轮换未落地（`SEC-P1-01` 仍为 PARTIAL）。
+- 统一强制质量门禁（BATCH-23 后）：`quality_gate.py` 实跑 Ruff lint、core 类型、audit mypy 与全量 pytest；**669 passed / 0 skipped**，金融/核心 SKIP 由 JUnit 检出并非零退出。CI 移除 report-only，full 性能启用真实 Redis + strict + forbid-skip，唯一 `gate` 聚合状态 fail-closed。quick 诊断另有 2 项阈值 FAIL（未调阈值）；真实 required 设置与 full CI 运行待复核。证据：`tests/test_quality_gate.py`（5 例）、`tests/test_audit_gate.py`（2 个新增例）、两个 Redis 6.0 有效断言 + 全量输出；未新增演练 JSON，`manifest.json` 仍 16 文件。
+- 数据面复核与质量债清理（BATCH-24 后）：O 数据面/HTTP/真实 project 挂载专项 **21 passed**，`dataplane.py` 包级 mypy 0 errors；28 个格式漂移文件已清理并纳入统一门禁，core **0 errors / 35 files**、baseline `{}`。全量 **670 passed / 0 skipped**，Ruff lint、174 文件格式、audit mypy 均通过。生产包（排除 tests）仍 **330 errors / 33 files**，Q-P1-03 保持 IN PROGRESS；未新增演练 JSON，`manifest.json` 仍 16 文件。
+- CI 契约与远端可验证性（BATCH-25 后）：本地新增 full strict/jitter/repeat 和最终 success 聚合的精确断言，专项 **45 passed**，相关 lint/格式通过；远端 `origin/main=aeb6eb0`，尚未包含当前门禁改动，Actions `total_count=0`，branch protection 读取返回 401，故真实 CI 与 required 设置均无通过证据。Q-P1-02 仍待复核，未新增演练 JSON。
+- 演练脚本回归（BATCH-8/16/17/18 后）：`tests/test_drill_scripts.py` **10 个用例**覆盖 9 个演练/基准脚本 + 清单篡改检测；带真实 Redis 时 10 passed，无 Redis 时 2 skip。
+- 本地备份恢复：新路径可恢复 pending job；异地、协调状态恢复与真实 RTO/RPO **仍未验证**（BATCH-5 只做了单机同目录拷贝骨架）。
+- 静态质量：BATCH-24 后 core 类型门禁为 **0 errors / 35 source files**，`type_baseline.json={}`，Ruff lint 与 174 文件格式检查通过；生产包（排除 tests）另测 **330 errors / 33 files / 143 checked**，继续由 Q-P1-03 跟踪。BATCH-0 的“全量 Mypy 286 错误/32 文件”是旧口径，不能与当前包级数字直接作同范围比较。公共函数 docstring 约 29.8%，参数/返回标注率约 93.1%（后两项为历史快照，本批未重测）。
+
+这些证据用于确定整改优先级，不作为金融生产达标证明。

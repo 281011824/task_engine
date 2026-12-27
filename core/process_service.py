@@ -19,6 +19,8 @@ import os
 import sys
 import threading
 import time
+from multiprocessing.connection import Connection
+from multiprocessing.context import SpawnProcess
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +50,7 @@ def _load_task_class(spec: dict) -> type:
     return getattr(importlib.import_module(module_name), cls_name)
 
 
-def _drain_commands(conn, state: dict) -> str | None:
+def _drain_commands(conn: Connection, state: dict[str, Any]) -> str | None:
     """非阻塞处理父进程命令；返回 'stop' 表示应退出。"""
     while True:
         try:
@@ -70,7 +72,7 @@ def _drain_commands(conn, state: dict) -> str | None:
             conn.send({"type": "pong", "ts": time.time()})
 
 
-def _sleep_responsive(conn, state: dict, seconds: float) -> bool:
+def _sleep_responsive(conn: Connection, state: dict[str, Any], seconds: float) -> bool:
     """可被命令打断的休眠；返回 True 表示收到 stop。"""
     deadline = time.time() + max(0.0, seconds)
     next_hb = time.time() + 5.0
@@ -101,7 +103,9 @@ def _watch_parent(expected_ppid: int) -> None:
         time.sleep(0.5)
 
 
-def _child_main(conn, spec: dict, idle_default: float, log_level: int) -> None:
+def _child_main(
+    conn: Connection, spec: dict[str, Any], idle_default: float, log_level: int
+) -> None:
     threading.Thread(
         target=_watch_parent,
         args=(os.getppid(),),
@@ -137,16 +141,17 @@ def _child_main(conn, spec: dict, idle_default: float, log_level: int) -> None:
             break
         if not state["paused"]:
             try:
-                svc.execute_once()
-                consecutive_errors = 0
-                conn.send(
-                    {
-                        "type": "result",
-                        "inc_runs": 1,
-                        "result": getattr(svc, "last_result", None),
-                        "ts": time.time(),
-                    }
-                )
+                if svc._should_execute():
+                    svc.execute_once()
+                    consecutive_errors = 0
+                    conn.send(
+                        {
+                            "type": "result",
+                            "inc_runs": 1,
+                            "result": getattr(svc, "last_result", None),
+                            "ts": time.time(),
+                        }
+                    )
             except Exception as exc:
                 consecutive_errors += 1
                 conn.send(
@@ -221,8 +226,8 @@ class ProcessService:
         self._stop_evt = threading.Event()
         self._ready_evt = threading.Event()
         self._supervisor: threading.Thread | None = None
-        self._proc = None
-        self._conn = None
+        self._proc: SpawnProcess | None = None
+        self._conn: Connection | None = None
         self._paused = False
 
         self._runs = 0
@@ -243,7 +248,7 @@ class ProcessService:
         extra_deps: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         name: str | None = None,
-        **options,
+        **options: Any,
     ) -> ProcessService:
         kwargs = build_service_kwargs(
             descriptor.cls, extra_deps=extra_deps, params=params
@@ -257,7 +262,7 @@ class ProcessService:
         )
 
     @classmethod
-    def from_record(cls, record: Any, **options) -> ProcessService:
+    def from_record(cls, record: Any, **options: Any) -> ProcessService:
         """从 HotTaskRegistry 的版本记录创建（文件方式，支持热加载别名）。"""
         return cls(
             name=options.pop("name", None) or record.name,
@@ -385,7 +390,7 @@ class ProcessService:
             "kwargs": self._kwargs,
         }
 
-    def _spawn_once(self):
+    def _spawn_once(self) -> tuple[SpawnProcess, Connection]:
         parent_conn, child_conn = _CTX.Pipe(duplex=True)
         proc = _CTX.Process(
             target=_child_main,

@@ -12,6 +12,7 @@ import argparse
 import json
 import statistics
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -35,6 +36,7 @@ from task_engine.business.trading.engine import evaluate
 from task_engine.business.trading.executor import OrderExecutor
 from task_engine.business.trading.feed import RedisTickFeed
 from task_engine.business.trading.models import Tick
+from task_engine.core.delivery import DeliveryJournal
 from task_engine.core.events import EventBus, utc_ms_now
 from task_engine.core.extensions import RouteRegistry
 from task_engine.network.http.api_server import APIServer
@@ -232,6 +234,9 @@ def _run_executor(n: int, slow_ms: float) -> dict[str, Any]:
                 done.set()
 
     executor = OrderExecutor(
+        journal=DeliveryJournal(
+            Path(tempfile.mkdtemp(prefix="te_bench_lat_")) / "d.db"
+        ),
         redis_url="redis://127.0.0.1:1/0",
         stream="audit:orders",
         dry_run=True,

@@ -1,0 +1,8 @@
+"""数据模块：记录模型与有界存储，是跨模块的统一数据契约。"""
+
+from __future__ import annotations
+
+from .models import Record
+from .store import Store
+
+__all__ = ["Record", "Store"]

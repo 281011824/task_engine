@@ -1,0 +1,73 @@
+"""输入订阅模块：把 Message 交给工作流，不解释业务字段。
+
+可靠通道必须在 ``consume(handler)`` 的 handler 成功返回后才 ACK；``poll`` 仅为
+realtime 保留，避免调用方提前取走可靠消息却没有建立业务提交边界。
+MessageBus 与 Subscription 的生命周期统一由 ``services.transport`` 管理。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from task_engine.network.messaging import Message, MessageBus, Subscription
+
+from {{name}}.services import bus
+from {{name}}.services.transport import get_message_bus
+
+
+class Subscriber:
+    """输入主题订阅器；异常直接抛出，可靠消息保持 pending 等待重投。"""
+
+    def __init__(
+        self,
+        *,
+        message_bus: MessageBus | None = None,
+        poll_timeout: float = 0.05,
+    ) -> None:
+        if poll_timeout <= 0:
+            raise ValueError(f"poll_timeout must be > 0, got {poll_timeout}")
+        self._message_bus = message_bus or get_message_bus()
+        self._timeout = poll_timeout
+        self._topic = bus.input_topic()
+        route = self._message_bus.explain(self._topic)
+        self._guarantee = str(route["guarantee"])
+        self._backend = str(route["selected_backend"])
+        self._subscription: Subscription = self._message_bus.subscribe(self._topic)
+        self._received = 0
+
+    @property
+    def topic(self) -> str:
+        return self._topic
+
+    @property
+    def guarantee(self) -> str:
+        return self._guarantee
+
+    def consume(self, handler: Callable[[Message], None]) -> int:
+        """直接执行订阅的一轮处理；handler 返回是可靠消息的 ACK 边界。"""
+        handled = self._subscription.run_once(handler, timeout=self._timeout)
+        self._received += handled
+        return handled
+
+    def poll(self) -> list[dict[str, Any]]:
+        """realtime 兼容批拉接口；reliable 必须走 ``consume(handler)``。"""
+        if self._guarantee == "reliable":
+            raise RuntimeError(
+                "poll() only supports realtime; reliable input must use consume(handler)"
+            )
+        payloads: list[dict[str, Any]] = []
+        self.consume(lambda message: payloads.append(message.payload))
+        return payloads
+
+    def close(self) -> None:
+        """空操作：Subscription 由 MessageBus 统一关闭。"""
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "topic": self._topic,
+            "received": self._received,
+            "backend": self._backend,
+            "guarantee": self._guarantee,
+            "can_subscribe": True,
+        }

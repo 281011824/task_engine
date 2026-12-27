@@ -1,9 +1,11 @@
-"""{{task}} 任务（周期型）：每 {{tick_interval}}s 执行一次 ``tick()``。
+"""{{task}} 任务（周期型）：每 {{tick_interval}}s 走一轮「输入 → 计算 → 输出」。
 
-结构说明：
-* ``{{params_class}}`` 只放业务标识，可调阈值/端口一律放 ``config.Settings``；
-* 引擎按 ``name`` 去重并注入依赖，``name`` 必须全局唯一；
-* 异常直接抛给引擎（会记 error 并按指数退避重试），不要 try/except 后静默继续。
+自定义任务的步骤：
+1. 复制本文件成 ``<你的任务>.py``，改类名 / ``name``（全局唯一）/ 参数契约；
+2. 实现 ``tick(records)``：``records`` 是本轮从输入主题拉到的事件（可为空），
+   返回一个可 JSON 序列化的 dict；落库与发布由工作流统一完成；
+3. 需要复用业务能力时 import ``services`` 里的服务（本文件演示了 ``get_policy``）；
+4. 异常直接抛给引擎（会记 error 并按指数退避重试），不要 try/except 后静默继续。
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ from typing import Any
 
 from task_engine import TaskParams
 
+from {{name}}.data.models import Record
+from {{name}}.services.policy import get_policy
 from {{name}}.tasks.base import IntervalTask
 
 
@@ -41,7 +45,19 @@ class {{class_name}}(IntervalTask):
             raise TypeError("params_schema must be {{params_class}}")
         self._label = params.label
 
-    def tick(self) -> dict[str, Any]:
-        """一轮业务逻辑。把下面的示例换成真正要做的事。"""
-        # TODO: 在这里实现业务；需要观测就 runtime.incr("<指标名>")
-        return {"label": self._label, "ok": True}
+    def tick(self, records: list[Record]) -> dict[str, Any]:
+        """一轮业务逻辑；``records`` 来自输入订阅，可为空。
+
+        示例含义：统计本轮收到的事件数，并交给 ``services.policy`` 做一次
+        边界处理。替换成真正的业务时保留「读 records → 产出 dict」的形状即可。
+        """
+        payload: dict[str, Any] = {
+            "label": self._label,
+            "inputs": len(records),
+            "ok": True,
+        }
+        if records:
+            # 只取最后一条做示例，避免大 payload 撑爆 last_result
+            payload["last_input"] = records[-1].payload
+            payload["value"] = records[-1].payload.get("value")
+        return get_policy().apply(payload)

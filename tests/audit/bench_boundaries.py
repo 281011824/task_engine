@@ -28,6 +28,7 @@ from common import write_json
 from task_engine.business.trading import api as trading_api
 from task_engine.business.trading.executor import OrderExecutor
 from task_engine.business.trading.feed import RedisTickFeed
+from task_engine.core.delivery import DeliveryJournal
 from task_engine.core.events import EventBus
 from task_engine.core.extensions import RouteRegistry
 from trading_helpers import make_intent, make_rule, make_runtime, make_tick
@@ -208,6 +209,7 @@ def case_queue_full() -> dict[str, Any]:
         state = runtime.state()
         # 单测 sentinel 行为：队列满且消费线程未启动时 stop() 不得卡死
         probe = OrderExecutor(
+            journal=DeliveryJournal(Path(tmp) / "probe_delivery.db"),
             redis_url="redis://127.0.0.1:1/0",
             stream="audit:orders",
             dry_run=True,

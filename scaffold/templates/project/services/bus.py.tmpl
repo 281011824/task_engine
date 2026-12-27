@@ -1,0 +1,43 @@
+"""服务模块：消息主题与传输后端的唯一入口。
+
+职责边界：
+* ``services/transport.py`` 决定消息怎么传（进程内 EventBus / 跨进程 NNG）；
+* ``input/`` 与 ``output/`` 只负责"拉"和"发"，不关心底层用的是哪个后端；
+* 主题名来自 ``config.Settings``（``[messages]`` 或 ``*_INPUT_TOPIC``/``*_OUTPUT_TOPIC``），
+  地址来自 ``[transport]``（或 ``*_PUB_ADDRESS``/``*_SUB_ADDRESS``）。
+"""
+
+from __future__ import annotations
+
+from {{name}}.services import runtime
+
+
+def input_topic() -> str:
+    """本节点订阅的输入消息名。"""
+    return runtime.settings().input_topic
+
+
+def output_topic() -> str:
+    """本节点发布结果用的输出消息名。"""
+    return runtime.settings().output_topic
+
+
+def backend() -> str:
+    """消息后端：``local``（同进程）或 ``nng``（跨进程）。"""
+    return runtime.settings().transport
+
+
+def pub_address() -> str:
+    return runtime.settings().pub_address
+
+
+def sub_address() -> str:
+    return runtime.settings().sub_address
+
+
+def subscribe_topics() -> tuple[str, ...]:
+    """需要订阅的主题；NNG 且未配置 sub_address 时不订阅（纯发布节点）。"""
+    settings = runtime.settings()
+    if settings.transport == "nng" and not settings.sub_address.strip():
+        return ()
+    return (settings.input_topic,)

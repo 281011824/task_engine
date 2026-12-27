@@ -130,8 +130,8 @@ def build_params(schema: type[TaskParams], values: Mapping[str, Any]) -> TaskPar
             value = values[name]
         elif field.default is not MISSING:
             value = field.default
-        elif field.default_factory is not MISSING:  # type: ignore[misc]
-            value = field.default_factory()  # type: ignore[misc]
+        elif field.default_factory is not MISSING:
+            value = field.default_factory()
         else:
             missing.append(name)
             continue

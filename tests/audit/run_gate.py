@@ -1,8 +1,9 @@
 """低延迟 SLO 门禁：编排测量 -> 对比 slo.json -> 打印对比表。
 
-默认 report-only（只报告、退出码 0）；`--strict` 才让 must-encode 指标失败
-变成非零退出。所有基础设施错误（测量子进程失败、slo.json 与测量结果不一致）
-一律直接报错退出 2，绝不静默降级。
+默认 report-only（只报告、退出码 0）；`--strict` 让 must-encode 与已启用的
+env-gated 指标失败变成非零退出，`--forbid-skip` 禁止金融路径跳过测量。
+所有基础设施错误（测量子进程失败、slo.json 与测量结果不一致）一律直接
+报错退出 2，绝不静默降级。
 
 示例:
   python3 tests/audit/run_gate.py --profile quick
@@ -373,16 +374,20 @@ def summarize(results: list[MetricResult]) -> dict[str, Any]:
     counts: dict[str, int] = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     strict_failures: list[str] = []
     jitter_failures: list[str] = []
+    skipped_metrics: list[str] = []
     for item in results:
         counts[item.status] = counts.get(item.status, 0) + 1
-        if item.status == "FAIL" and item.klass == "must-encode":
+        if item.status == "FAIL" and item.klass in {"must-encode", "env-gated"}:
             strict_failures.append(item.metric_id)
+        if item.status == "SKIP":
+            skipped_metrics.append(item.metric_id)
         if item.jitter_exceeded and item.klass == "must-encode":
             jitter_failures.append(f"{item.metric_id}(抖动 {item.jitter_pct}%)")
     return {
         "counts": counts,
         "strict_failures": strict_failures,
         "jitter_failures": jitter_failures,
+        "skipped_metrics": skipped_metrics,
     }
 
 
@@ -454,6 +459,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="", help="把对比表写入 JSON")
     parser.add_argument("--from", dest="from_dir", default="", help="复用既有测量目录")
     parser.add_argument("--with-redis", action="store_true", help="附带真实 Redis 测量")
+    parser.add_argument(
+        "--forbid-skip",
+        action="store_true",
+        help="任何已声明指标被跳过时非零退出（金融验证路径）",
+    )
     parser.add_argument("--jitter-limit", type=float, default=None)
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--slo", default=str(SLO_PATH), help="阈值文件路径")
@@ -533,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         "repeat": args.repeat,
         "mode": "strict" if args.strict else "report-only",
         "strict_jitter": args.strict_jitter,
+        "forbid_skip": args.forbid_skip,
         "jitter_limit_pct": jitter_limit,
         "measured_at": time.strftime("%Y-%m-%d"),
     }
@@ -573,6 +584,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.strict and summary["strict_failures"]:
         print(
             "strict 阈值失败: " + ", ".join(summary["strict_failures"]),
+            file=sys.stderr,
+        )
+        failed = True
+    if args.forbid_skip and summary["skipped_metrics"]:
+        print(
+            "金融验证路径禁止 SKIP: " + ", ".join(summary["skipped_metrics"]),
             file=sys.stderr,
         )
         failed = True

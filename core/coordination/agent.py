@@ -87,7 +87,9 @@ class InstanceAgent(BackgroundService):
         capacity: int = 10,
         engine_version: str = "",
         registry: Any = None,
-        **kwargs,
+        watchdog_enabled: bool = True,
+        max_renew_failures: int = 3,
+        **kwargs: Any,
     ) -> None:
         super().__init__(name=f"coord_agent:{instance_id}", interval=interval, **kwargs)
         self._store = store
@@ -102,15 +104,129 @@ class InstanceAgent(BackgroundService):
         self._capacity = capacity
         self._engine_version = engine_version
         self._registry = registry
+        self._watchdog_enabled = watchdog_enabled
+        self._max_renew_failures = max_renew_failures
 
         self._managed: dict[str, _Managed] = {}
         self._managed_lock = threading.RLock()
+        self._consecutive_renew_failures = 0
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._coord_lost = False  # 一旦失联，阻止心跳重设（直到手动恢复）
+        # 协调心跳：ProcessService 通过此 Event 检查 Agent 是否存活
+        self.coord_heartbeat = threading.Event()
+        self.coord_heartbeat.set()  # 初始为存活
+
+        if watchdog_enabled:
+            self._start_watchdog()
+        else:
+            logger.warning(
+                "agent %s: watchdog disabled — split-brain protection off",
+                instance_id,
+            )
 
         # 事件订阅 → 提前唤醒对账（丢失由轮询兜底）
         try:
             self._store.subscribe(self._on_event)
         except Exception:
             logger.warning("agent: event subscribe unavailable, polling only")
+
+    # ---------------------------------------------------------------- 看门狗
+    def _start_watchdog(self) -> None:
+        """启动看门狗线程：周期性检查协调心跳，失联时停止所有本地任务。"""
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            name=f"coord-watchdog:{self._instance_id}",
+            daemon=True,
+        )
+        self._watchdog_thread.start()
+
+    def _watchdog_loop(self) -> None:
+        """看门狗主循环：检查协调心跳，连续失败即 fail-closed。"""
+        check_interval = self._slot_ttl_ms / 3000.0  # TTL 的 1/3
+        while not self._watchdog_stop.wait(check_interval):
+            if self._coord_lost:
+                # 已失联：不再检查，等待手动恢复或停止
+                continue
+            try:
+                # 检查心跳是否在最近一次 reconcile 中更新
+                with self._managed_lock:
+                    has_tasks = bool(self._managed)
+                    items = list(self._managed.items())
+
+                if not has_tasks:
+                    # 无本地任务：如果之前有失败计数，继续累加（任务可能已被 _renew_and_report 停止）
+                    if self._consecutive_renew_failures > 0:
+                        self._consecutive_renew_failures += 1
+                        if self._consecutive_renew_failures >= self._max_renew_failures:
+                            logger.error(
+                                "agent %s watchdog: coordination lost (no tasks) — setting coord_lost",
+                                self._instance_id,
+                            )
+                            self._coord_lost = True
+                            self.coord_heartbeat.clear()
+                    continue
+
+                if not items:
+                    continue
+
+                # 检查所有任务的锁是否仍有效
+                all_ok = True
+                for task, m in items:
+                    try:
+                        if not self._store.renew_slot_lock(
+                            task, self._instance_id, m.fencing, self._slot_ttl_ms
+                        ):
+                            all_ok = False
+                            break
+                    except Exception:
+                        all_ok = False
+                        break
+
+                if all_ok and items:
+                    # 有任务且全部续约成功 → 协调正常
+                    self._consecutive_renew_failures = 0
+                    self.coord_heartbeat.set()
+                elif all_ok and not items:
+                    # 无任务 → 不改变心跳状态（保持当前）
+                    self._consecutive_renew_failures = 0
+                else:
+                    self._consecutive_renew_failures += 1
+                    logger.warning(
+                        "agent %s watchdog: renew failed (%d/%d)",
+                        self._instance_id,
+                        self._consecutive_renew_failures,
+                        self._max_renew_failures,
+                    )
+                    if self._consecutive_renew_failures >= self._max_renew_failures:
+                        logger.error(
+                            "agent %s watchdog: coordination lost — stopping ALL local tasks",
+                            self._instance_id,
+                        )
+                        self._coord_lost = True  # 阻止后续检查和心跳重设
+                        self.coord_heartbeat.clear()  # 通知 ProcessService 停止
+                        self._stop_all_tasks(reason="watchdog: coordination lost")
+                        self._consecutive_renew_failures = 0
+            except Exception:
+                logger.exception("agent %s watchdog error", self._instance_id)
+
+    def _stop_all_tasks(self, *, reason: str) -> None:
+        """停止所有本地任务（fail-closed）。"""
+        with self._managed_lock:
+            items = list(self._managed.items())
+            self._managed.clear()
+        for task, m in items:
+            try:
+                m.svc.stop()
+            except Exception:
+                logger.exception("agent: watchdog stop %s failed", task)
+            with self._managed_lock:
+                self._remove_from_shared(m.svc)
+            self._safe_release(task, m.fencing)
+            self._emit_observed(task, m.version, OBS_ERROR, reason)
+        logger.info(
+            "agent %s: stopped all %d tasks (%s)", self._instance_id, len(items), reason
+        )
 
     # ---------------------------------------------------------------- 事件
     def _on_event(self, event: dict) -> None:
@@ -128,6 +244,17 @@ class InstanceAgent(BackgroundService):
 
     def _reconcile(self) -> None:
         store = self._store
+
+        # 协调心跳被清除（看门狗判定失联）→ 不启动新任务，只停止现有任务
+        if self._watchdog_enabled and not self.coord_heartbeat.is_set():
+            if not self._coord_lost:
+                logger.warning(
+                    "agent %s: coordination lost (heartbeat cleared), stopping all tasks",
+                    self._instance_id,
+                )
+                self._coord_lost = True  # 阻止看门狗重设心跳
+            self._stop_all_tasks(reason="coordination lost")
+            return
 
         # 1) 心跳（带上本地任务清单，便于全局视图）
         with self._managed_lock:
@@ -178,6 +305,11 @@ class InstanceAgent(BackgroundService):
 
     # ------------------------------------------------------------ 启动/升级
     def _ensure_running(self, task: str, desired: DesiredState) -> None:
+        # 协调失联时不启动新任务（fail-closed）
+        if self._watchdog_enabled and not self.coord_heartbeat.is_set():
+            logger.debug("agent: coordination lost, not starting %s", task)
+            return
+
         with self._managed_lock:
             m = self._managed.get(task)
 
@@ -191,7 +323,7 @@ class InstanceAgent(BackgroundService):
         #  - 全新启动 → 抢占本实例槽位锁（防脑裂 / 上代残留）
         #  - 原地升级 → 已持有本实例槽位锁，复用 token 并续期，不重新抢占
         upgrading = m is not None
-        if upgrading:
+        if m is not None:
             token = m.fencing
             try:
                 self._store.renew_slot_lock(
@@ -323,9 +455,12 @@ class InstanceAgent(BackgroundService):
             logger.exception("agent: renew lock %s failed", task)
             # 续约失败按"可能失联"处理：停本地，下一轮重新抢锁
             self._stop_managed(task, reason="lock renew error")
+            # 通知看门狗：协调可能失联（计数由看门狗统一管理）
+            if self._watchdog_enabled and not self._coord_lost:
+                self._consecutive_renew_failures += 1
             return
 
-        snap = {}
+        snap: dict = {}
         try:
             snap = m.svc.snapshot() or {}
         except Exception:
@@ -436,7 +571,11 @@ class InstanceAgent(BackgroundService):
 
     # ---------------------------------------------------------------- 停机
     def stop(self) -> None:
-        # 先停对账循环，再停所有托管任务
+        # 先停看门狗，再停对账循环，最后停所有托管任务
+        self._watchdog_stop.set()
+        if self._watchdog_thread is not None:
+            self._watchdog_thread.join(timeout=5.0)
+        self.coord_heartbeat.clear()  # 通知 ProcessService 停止
         super().stop()
         with self._managed_lock:
             items = list(self._managed.items())

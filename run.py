@@ -305,6 +305,7 @@ class _EngineState:
         self.external_registry = None
         self.health = None
         self.api = None
+        self.security_gate = None
         self.job_store = None
         self.config_sync = None
         self.pid_file = None
@@ -574,24 +575,37 @@ def _attach_remote_consumers(state: _EngineState) -> int:
             return 1
         from task_engine.tasks.redis_consumer import RedisConsumerTask
 
-        consumer = RedisConsumerTask(
-            redis_url=state.redis_stream_url,
-            stream=state.redis_stream or None,
-            group=state.redis_group or None,
-            result_stream=state.redis_result_stream or None,
-            name="redis_consumer",
-        )
+        journal_path = None
+        if state.redis_ingest_journal and state.redis_ingest_journal != "off":
+            journal_path = state.redis_ingest_journal
+        try:
+            consumer = RedisConsumerTask(
+                redis_url=state.redis_stream_url,
+                stream=state.redis_stream or None,
+                group=state.redis_group or None,
+                result_stream=state.redis_result_stream or None,
+                journal_path=journal_path,
+                name="redis_consumer",
+            )
+        except RuntimeError as exc:
+            log.error("Redis transport consumer inbox unavailable: %s", exc)
+            return 1
         if not consumer.ready:
             log.error(
                 "Redis transport consumer failed to connect: %s", state.redis_stream_url
             )
             return 1
+        if journal_path is None:
+            log.warning(
+                "Redis transport ON without inbox ledger — redelivery can repeat side effects"
+            )
         state.services.append(consumer)
         log.info(
-            "Remote transport ON: Redis Stream %s (group=%s, result=%s)",
+            "Remote transport ON: Redis Stream %s (group=%s, result=%s, inbox=%s)",
             state.redis_stream or RedisConsumerTask.DEFAULT_STREAM,
             state.redis_group or RedisConsumerTask.DEFAULT_GROUP,
             state.redis_result_stream or RedisConsumerTask.DEFAULT_RESULT_STREAM,
+            journal_path or "off",
         )
 
     if state.nng_bind_url:
@@ -625,7 +639,7 @@ def _attach_remote_consumers(state: _EngineState) -> int:
     return 0
 
 
-def _setup_extensions(state: _EngineState) -> None:
+def _setup_extensions(state: _EngineState) -> int:
     """④.5 业务扩展：加载即启用，核心只提供契约与路由表。"""
     from task_engine.core.events import get_event_bus
     from task_engine.core.extensions import ExtensionContext, RouteRegistry
@@ -665,6 +679,15 @@ def _setup_extensions(state: _EngineState) -> None:
             log.exception(
                 "extension %s failed to start", getattr(extension, "name", extension)
             )
+            if getattr(extension, "required", False):
+                for active in reversed(state.active_extensions):
+                    try:
+                        active.stop()
+                    except Exception:
+                        log.exception("stop active extension after startup failure")
+                state.active_extensions.clear()
+                return 1
+    return 0
 
 
 def _setup_hot_registry(state: _EngineState) -> None:
@@ -803,8 +826,16 @@ def _restart_task(state: _EngineState, name: str) -> tuple[bool, str]:
         )
     with state.services_lock:
         old = next((s for s in state.services if s.name == name), None)
-        if old is not None:
-            old.stop()
+    if old is not None:
+        old.stop()
+        # L-P1-01：旧实例没能在 stop_timeout 内退出时，不能把它从注册表摘掉再建新的，
+        # 否则旧线程会带着未被跟踪的副作用与新实例并发（双跑）。
+        if getattr(old, "alive", False):
+            return False, (
+                "旧实例未在 stop_timeout 内退出，拒绝重建以避免新旧双跑；"
+                "请排查 run_once 是否阻塞，或重启引擎"
+            )
+        with state.services_lock:
             state.services.remove(old)
     try:
         service = _make_service(state, descriptor)
@@ -904,6 +935,63 @@ def _engine_metrics(state: _EngineState) -> str:
     return "\n".join(lines)
 
 
+def _build_security_gate(state: _EngineState) -> Any:
+    """按 --rbac-config 构建安全网关；未配置时显式告警（不静默降级）。
+
+    rbac-config JSON 形如::
+
+        {"tokens": {"<token>": {"subject": "alice", "roles": ["operator"]}}}
+    """
+    if not state.rbac_config:
+        log.warning(
+            "RBAC disabled: API 仅做单 token 鉴权，写操作没有角色校验、双人审批与审计。"
+            "生产请用 --rbac-config 指定主体映射。"
+        )
+        return None
+    from task_engine.core.security import (
+        ApprovalStore,
+        AuditLog,
+        Principal,
+        SecurityGate,
+    )
+
+    path = Path(state.rbac_config).expanduser()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"cannot load rbac config {path}: {exc}") from exc
+    tokens = raw.get("tokens") if isinstance(raw, dict) else None
+    if not isinstance(tokens, dict) or not tokens:
+        raise RuntimeError(
+            f"rbac config {path} must contain non-empty 'tokens' mapping"
+        )
+    principals: dict[str, Principal] = {}
+    for token, spec in tokens.items():
+        if not isinstance(spec, dict):
+            raise RuntimeError(
+                f"rbac token entry must be an object, got {type(spec).__name__}"
+            )
+        try:
+            principals[str(token)] = Principal(
+                str(spec.get("subject") or ""), frozenset(spec.get("roles") or ())
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"invalid principal for token {token!r}: {exc}") from exc
+
+    gate = SecurityGate(
+        audit=AuditLog(state.audit_log),
+        approvals=ApprovalStore(state.approvals_db),
+        token_principals=principals,
+    )
+    log.info(
+        "RBAC enabled: %d principal(s), audit=%s, approvals=%s (high-risk needs 2-person approval)",
+        len(principals),
+        gate.audit_stats()["path"],
+        state.approvals_db,
+    )
+    return gate
+
+
 def _start_http(state: _EngineState) -> int:
     """⑥⑦ 启动 HealthServer 与可选控制 API；APIServer 失败返回 1。"""
     # ⑥ 启动 HealthServer（监控端点）
@@ -911,7 +999,15 @@ def _start_http(state: _EngineState) -> int:
     state.external_registry = ExternalTaskRegistry(
         heartbeat_interval=state.external_cfg["heartbeat_interval"],
         lost_factor=state.external_cfg["lost_factor"],
+        command_ttl_seconds=state.external_cfg["command_ttl_seconds"],
     )
+    # 消息控制面统一接入 project 数据面：绑定后 /api/v1/messaging 才聚合跨进程指标
+    for extension in state.active_extensions:
+        bind = getattr(extension, "bind_data_planes", None)
+        if bind is None:
+            continue
+        registry = state.external_registry
+        bind(lambda registry=registry: registry.snapshot()["tasks"])
     state.health = HealthServer(
         state.services,
         host=state.http_host,
@@ -935,11 +1031,15 @@ def _start_http(state: _EngineState) -> int:
         state.job_store = JobQueueStore(job_path, max_queue=state.job_max_queue)
         log.info("Durable job queue: %s (max_queue=%d)", job_path, state.job_max_queue)
 
+    # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计（未配置主体时显式告警，不静默降级）
+    state.security_gate = _build_security_gate(state)
+
     api_kwargs = {
         "services": state.services,
         "host": state.http_host,
         "port": state.api_port,
         "auth_token": state.auth_token,
+        "security": state.security_gate,
         "registry": state.registry,
         "worker": state.worker,
         "job_store": state.job_store,
@@ -1104,9 +1204,17 @@ def _shutdown(state: _EngineState) -> int:
     state.health.stop()
     if state.api is not None:
         state.api.stop()
+    if state.security_gate is not None:
+        try:
+            state.security_gate.close()
+        except Exception:
+            log.exception("close security gate failed")
     if state.config_sync is not None:
         state.config_sync.stop()
     if state.job_store is not None:
+        # L-P1-02：必须在上面的 api.stop() 之后关闭——那里已完成 job runner 的
+        # drain 与超时升级。关闭后仍在收尾的执行线程写回会拿到 JobQueueClosed
+        # （租约保留、重启按 at-least-once 恢复），不会写进已关闭的连接。
         try:
             state.job_store.close()
         except Exception:
@@ -1143,6 +1251,10 @@ def run_engine(
     auto_start_new: bool = False,
     api_port: int = 0,
     auth_token: str = "",
+    # 🔒 BATCH-4：RBAC / 双人审批 / 防篡改审计
+    rbac_config: str | None = None,
+    audit_log: str = "task_io_logs/audit.db",
+    approvals_db: str = "task_io_logs/approvals.db",
     isolation_all: bool = False,
     # 🆕 多实例协调
     coordination: bool = False,
@@ -1177,6 +1289,7 @@ def run_engine(
     redis_stream: str | None = None,
     redis_group: str | None = None,
     redis_result_stream: str | None = None,
+    redis_ingest_journal: str | None = None,
     nng_bind_url: str | None = None,
     nng_result_pub_url: str | None = None,
     nng_socket_type: str = "pull",
@@ -1202,6 +1315,9 @@ def run_engine(
         auto_start_new=auto_start_new,
         api_port=api_port,
         auth_token=auth_token,
+        rbac_config=rbac_config,
+        audit_log=audit_log,
+        approvals_db=approvals_db,
         isolation_all=isolation_all,
         coordination=coordination,
         redis_url=redis_url,
@@ -1228,6 +1344,7 @@ def run_engine(
         redis_stream=redis_stream,
         redis_group=redis_group,
         redis_result_stream=redis_result_stream,
+        redis_ingest_journal=redis_ingest_journal,
         nng_bind_url=nng_bind_url,
         nng_result_pub_url=nng_result_pub_url,
         nng_socket_type=nng_socket_type,
@@ -1247,7 +1364,8 @@ def run_engine(
         if rc:
             return rc
     # 控制面装配：业务扩展 → 热注册表 → 多实例协调 → Health/API
-    _setup_extensions(state)
+    if _setup_extensions(state):
+        return 1
     _setup_hot_registry(state)
     _setup_coordination(state)
     if _start_http(state):
@@ -1466,6 +1584,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--auth-token", default="", help="控制 API 鉴权 token（非回环地址时必须设置）"
     )
+    parser.add_argument(
+        "--rbac-config",
+        default=None,
+        help=(
+            'RBAC 主体映射 JSON（{"tokens": {"<token>": {"subject": "alice", '
+            '"roles": ["operator"]}}}）；不传则只做单 token 鉴权且无审计'
+        ),
+    )
+    parser.add_argument(
+        "--audit-log",
+        default="task_io_logs/audit.db",
+        help="防篡改审计台账路径（哈希链，synchronous=FULL）",
+    )
+    parser.add_argument(
+        "--approvals-db",
+        default="task_io_logs/approvals.db",
+        help="双人审批台账路径（高风险动作一次性核销）",
+    )
     # 🆕 多实例协调
     parser.add_argument(
         "--coordination",
@@ -1495,6 +1631,14 @@ def main(argv: list[str] | None = None) -> int:
         "--redis-result-stream",
         default=None,
         help="结果 Stream 名（默认 task_engine:results）",
+    )
+    parser.add_argument(
+        "--redis-ingest-journal",
+        default="task_io_logs/ingest.db",
+        help=(
+            "Redis 任务入口的持久 inbox 台账路径"
+            "（默认 task_io_logs/ingest.db；传 off 关闭去重，将无法抑制重投副作用）"
+        ),
     )
     parser.add_argument(
         "--nng-bind",
@@ -1598,6 +1742,9 @@ def main(argv: list[str] | None = None) -> int:
         auto_start_new=args.auto_start_new,
         api_port=args.api_port,
         auth_token=args.auth_token,
+        rbac_config=args.rbac_config,
+        audit_log=args.audit_log,
+        approvals_db=args.approvals_db,
         isolation_all=args.isolation,
         coordination=args.coordination,
         redis_url=args.redis_url,
@@ -1632,6 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
         redis_stream=args.redis_stream,
         redis_group=args.redis_group,
         redis_result_stream=args.redis_result_stream,
+        redis_ingest_journal=args.redis_ingest_journal,
         nng_bind_url=args.nng_bind,
         nng_result_pub_url=args.nng_result_pub,
         nng_socket_type=args.nng_socket_type,

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -23,7 +24,12 @@ if str(_PKG) not in sys.path:
 
 import pytest
 from task_engine import ThreadService
-from task_engine.core.job_queue import JobQueueStore, JobRunner, QueueFull
+from task_engine.core.job_queue import (
+    JobQueueClosed,
+    JobQueueStore,
+    JobRunner,
+    QueueFull,
+)
 
 
 # ================================================================== 1. TaskManager 状态机
@@ -594,6 +600,135 @@ class TestJobQueueTerminalPruneAndRecovery:
             finally:
                 runner.stop()
             assert len(calls) == 1  # 只有启动时那一次
+        finally:
+            store.close()
+
+
+# ================================================================== 7.5 生命周期租约与持久队列停机（BATCH-19）
+class _StuckService(ThreadService):
+    """run_once 长期阻塞，用来制造 stop() 超时后的"僵尸线程"。"""
+
+    name = "stuck_lease_probe"
+
+    def __init__(self, *, release: threading.Event, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._release = release
+        self.entered = threading.Event()
+
+    def run_once(self) -> None:
+        self.entered.set()
+        self._release.wait(30.0)
+
+    def idle_seconds(self) -> float:
+        return 0.05
+
+
+def _wait_until(predicate, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_same_name_instance_cannot_start_while_old_thread_alive() -> None:
+    """L-P1-01：旧实例 stop 超时后被移出注册表，同名新实例也不得启动（否则双跑）。"""
+    release = threading.Event()
+    old = _StuckService(release=release, stop_timeout=0.5)
+    try:
+        assert old.start() is True
+        assert old.entered.wait(5.0)
+        old.stop()  # run_once 阻塞 30s → 0.5s 内退不出去，进入 abandoned
+        assert old.alive is True, "旧线程应仍存活（模拟 stop 超时）"
+
+        new = _StuckService(release=release, stop_timeout=0.5)
+        assert new.start() is False, "旧线程仍存活时不得启动同名新实例"
+        assert new.alive is False
+    finally:
+        release.set()
+        assert _wait_until(lambda: not old.alive, 5.0), "旧线程未能退出"
+        old.stop()  # 线程已退出：join 立即返回并释放同名租约
+
+    new = _StuckService(release=release, stop_timeout=5.0)
+    assert new.start() is True, "旧线程退出后同名租约应可重新获取"
+    new.stop()
+    assert new.alive is False
+
+
+class TestJobRunnerStopContract:
+    """L-P1-02：停机必须 drain → 超时显式升级 → 关库后写回有名字的错误。"""
+
+    def test_stop_drains_running_job_before_returning(self, tmp_path) -> None:
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+
+            def execute(job) -> dict:
+                time.sleep(0.2)
+                return {"ok": True}
+
+            runner = JobRunner(
+                store,
+                execute,
+                poll_interval=0.02,
+                drain_timeout=5.0,
+                recover_on_start=False,
+            )
+            runner.start()
+            job_id = store.enqueue(class_path="x.Job")
+            runner.wake()
+            assert _wait_until(lambda: runner.active_jobs() == (job_id,), 5.0)
+
+            report = runner.stop()
+            assert report.drained is True
+            assert report.abandoned == ()
+            assert store.get(job_id)["status"] == "done"
+        finally:
+            store.close()
+
+    def test_stop_escalates_then_close_fails_explicitly(self, tmp_path) -> None:
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        release = threading.Event()
+        started = threading.Event()
+
+        def execute(job) -> dict:
+            started.set()
+            release.wait(10.0)
+            return {"ok": True}
+
+        runner = JobRunner(
+            store,
+            execute,
+            poll_interval=0.02,
+            drain_timeout=0.15,
+            recover_on_start=False,
+        )
+        runner.start()
+        try:
+            job_id = store.enqueue(class_path="x.Job")
+            runner.wake()
+            assert started.wait(5.0)
+
+            report = runner.stop()
+            assert report.drained is False, "drain_timeout 内排不空必须显式报告"
+            assert report.abandoned == (job_id,)
+
+            # 排空失败后关闭队列：迟到的写回必须是 JobQueueClosed，
+            # 而不是 sqlite3.ProgrammingError（旧实现的表现）。
+            store.close()
+            assert store.closed is True
+            with pytest.raises(JobQueueClosed):
+                store.get(job_id)
+            store.close()  # 幂等：重复关闭不报错
+        finally:
+            release.set()
+            assert _wait_until(lambda: not runner.active_jobs(), 5.0)
+
+    def test_drain_timeout_must_be_positive(self, tmp_path) -> None:
+        store = JobQueueStore(str(tmp_path / "jobs.db"))
+        try:
+            with pytest.raises(ValueError):
+                JobRunner(store, lambda job: None, drain_timeout=0)
         finally:
             store.close()
 

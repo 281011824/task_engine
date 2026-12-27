@@ -8,8 +8,10 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+from task_engine.core.delivery import DeliveryJournal
 from task_engine.core.events import utc_ms_now
 
 from .engine import evaluate
@@ -65,6 +67,7 @@ class TradingRuntime:
         self,
         *,
         rules_path: str,
+        journal_path: str | None = None,
         redis_url: str,
         tick_channel: str,
         snapshot_prefix: str,
@@ -152,7 +155,12 @@ class TradingRuntime:
         self.decisions = 0
         self.state_save_errors = 0
 
+        # 意图台账与规则状态同目录：去重判断必须跨重启有效，不能只靠进程内集合
+        self._journal = DeliveryJournal(
+            journal_path or str(Path(rules_path).with_suffix(".delivery.db"))
+        )
         self._executor = OrderExecutor(
+            journal=self._journal,
             redis_url=redis_url,
             stream=order_stream,
             dry_run=dry_run,
@@ -214,6 +222,7 @@ class TradingRuntime:
         if self._saver is not None:
             self._saver.join(2.0)
         self._save_now()
+        self._journal.close()
         log.info("trading runtime stopped")
 
     # ------------------------------------------------------------ 规则管理
@@ -355,6 +364,9 @@ class TradingRuntime:
                 "orders_sent": self._executor.sent,
                 "orders_failed": self._executor.failed,
                 "orders_deduped": self._executor.deduped,
+                "orders_pending": self._executor.pending,
+                "orders_abandoned": self._executor.abandoned,
+                "delivery": self._journal.stats(),
                 "brake_armed": self._executor.brake_armed,
                 "order_queue": self._executor.queue_depth,
                 "feed_status": self._feed_status,

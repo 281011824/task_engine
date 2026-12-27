@@ -1,9 +1,11 @@
-"""{{task}} 任务（流式型）：持续消费事件总线主题 ``{{prefix}}.input``。
+"""{{task}} 任务（流式型）：持续消费输入订阅消息 ``{{input_topic}}``。
 
 结构说明：
-* ``step()`` 每次处理一批事件并返回处理数量，异常直接抛给引擎；
+* ``step()`` 调用 ``pipeline.process``，让输入落库、``handle(payload)`` 与
+  ``complete`` 输出都位于可靠 Subscription 的 ACK handler 内；
 * 首次 ``step()`` 时才建主题/订阅（扩展启动顺序不确定，延迟建最稳）；
-* ``stop()`` 里关闭订阅并置幂等标志，引擎重试也不会重复释放。
+* ``stop()`` 里关闭订阅并置幂等标志，引擎重试也不会重复释放；
+* 异常直接抛给引擎（记 error 并按退避重试），不要 try/except 后静默继续。
 """
 
 from __future__ import annotations
@@ -12,11 +14,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from task_engine import TaskParams
-from task_engine.core.events import EventBus, Subscription, get_event_bus
 
 from {{name}}.services import runtime
 from {{name}}.tasks.base import StreamingTask
-from {{name}}.tasks.bus import INPUT_TOPIC, ensure_topic, require_subscription
+from {{name}}.workflow.pipeline import Pipeline, get_pipeline
 
 
 @dataclass(frozen=True)
@@ -37,49 +38,30 @@ class {{class_name}}(StreamingTask):
     params_schema = {{params_class}}
     execution = "{{task_execution}}"
 
-    def __init__(self, *, event_bus: EventBus | None = None, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         params = self.params
         if not isinstance(params, {{params_class}}):
             raise TypeError("params_schema must be {{params_class}}")
         self._label = params.label
-        self._bus = event_bus or get_event_bus()
-        self._subscription: Subscription | None = None
+        self._pipeline: Pipeline = get_pipeline()
         self._handled = 0
 
     def step(self) -> int:
-        """处理一批事件；没有事件时返回 0（基类会让出 CPU）。"""
-        subscription = self._ensure_subscription()
-        batch = subscription.poll(self.poll_timeout)
-        handled = 0
-        for event in batch.events:
-            # TODO: 把 payload 换成真正的业务处理；需要下发就先 bus.publish(...)
-            _ = (event.payload, self._label)
-            handled += 1
-        if batch.gaps:
-            runtime.incr(f"{self.name}.gaps", batch.gaps)
-        if handled:
-            self._handled += handled
-            runtime.incr(f"{self.name}.events", handled)
-        return handled
+        """逐条处理输入；没有新消息时返回 0（基类会让出 CPU）。"""
+        processed = self._pipeline.process(self.name, self.handle)
+        self._handled += processed
+        if processed:
+            runtime.incr(f"{self.name}.events", processed)
+        return processed
 
-    def _ensure_subscription(self) -> Subscription:
-        if self._subscription is not None:
-            return self._subscription
-        ensure_topic(self._bus, INPUT_TOPIC)
-        self._subscription = require_subscription(self._bus, INPUT_TOPIC)
-        self.logger.info("%s 已订阅 %s", self.name, INPUT_TOPIC)
-        return self._subscription
-
-    def stop(self) -> None:
-        super().stop()
-        subscription, self._subscription = self._subscription, None
-        if subscription is not None:
-            subscription.close()
+    def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """TODO：把输入 payload 换成真正的业务处理。"""
+        return {"label": self._label, "echo": payload, "ok": True}
 
     def status(self) -> dict[str, Any]:
         return {
             **super().status(),
             "handled": self._handled,
-            "topic": INPUT_TOPIC,
+            "topic": self._pipeline.subscriber.topic,
         }

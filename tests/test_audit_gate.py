@@ -488,3 +488,36 @@ def test_cli_strict_jitter_is_noop_without_repeat(
         )
         == 0
     )
+
+
+def test_cli_forbid_skip_rejects_unmeasured_financial_path(
+    measurement_dir: Path, slo_path: Path
+) -> None:
+    _write(measurement_dir / "redis.json", {"skipped": True, "reason": "no url"})
+    args = [
+        "--from",
+        str(measurement_dir),
+        "--slo",
+        str(slo_path),
+        "--with-redis",
+    ]
+    assert run_gate.main(args) == 0
+    assert run_gate.main([*args, "--forbid-skip"]) == 1
+
+
+def test_cli_strict_blocks_enabled_env_gated_failure(
+    measurement_dir: Path, slo_path: Path
+) -> None:
+    data = json.loads(slo_path.read_text(encoding="utf-8"))
+    data["metrics"] = [data["metrics"][2]]
+    _write(slo_path, data)
+    _write(measurement_dir / "redis.json", {"feed": {"latency": {"p99_ms": 9.0}}})
+    args = [
+        "--from",
+        str(measurement_dir),
+        "--slo",
+        str(slo_path),
+        "--with-redis",
+        "--strict",
+    ]
+    assert run_gate.main(args) == 1

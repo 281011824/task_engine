@@ -1,0 +1,48 @@
+"""数据模块（模型）：跨模块传递的统一数据契约。
+
+职责边界：
+* 只定义数据结构与最小校验，不读写存储、不发消息、不依赖任务实现；
+* 工作流用 ``Record.from_payload`` 把任务结果/输入事件包装成记录，
+  存储与发布都只认这一种类型，避免各模块各自定义字典格式。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Record:
+    """一条业务记录：谁产生的、第几条、何时产生、内容是什么。"""
+
+    task: str
+    payload: dict[str, Any]
+    captured_at: float = field(default_factory=time.time)
+    seq: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.task.strip():
+            raise ValueError("task must not be blank")
+        if not isinstance(self.payload, dict):
+            raise TypeError(f"payload must be dict, got {type(self.payload).__name__}")
+        if self.seq < 0:
+            raise ValueError(f"seq must be >= 0, got {self.seq}")
+
+    def to_payload(self) -> dict[str, Any]:
+        """序列化成可写进 ``last_result`` / 事件总线的普通字典。"""
+        return {
+            "task": self.task,
+            "seq": self.seq,
+            "captured_at": round(self.captured_at, 3),
+            "payload": dict(self.payload),
+        }
+
+    @classmethod
+    def from_payload(
+        cls, task: str, payload: dict[str, Any], *, captured_at: float | None = None
+    ) -> Record:
+        """由任务名 + 原始 payload 构造记录（seq 由存储层分配）。"""
+        moment = time.time() if captured_at is None else captured_at
+        return cls(task=task, payload=dict(payload), captured_at=moment)

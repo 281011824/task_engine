@@ -1,4 +1,4 @@
-"""``new-project`` 脚手架测试：模板完整性、优先级、校验、生成结果、引擎可发现。"""
+"""脚手架测试：模板完整性、优先级、校验、生成结果、引擎可发现。"""
 
 from __future__ import annotations
 
@@ -40,6 +40,10 @@ MINIMAL_CONFIG = """
 name = cfg_proj
 tasks = alpha, beta
 tick_interval = 2.5
+
+[messages]
+input = cfg_proj.input
+output = cfg_proj.output
 
 [engine]
 http_port = 9101
@@ -142,8 +146,16 @@ def test_generates_expected_tree(tmp_path: Path) -> None:
         "requirements.txt",
         "services/runtime.py",
         "services/health.py",
+        "services/bus.py",
+        "services/transport.py",
+        "services/policy.py",
+        "services/extension.py",
+        "input/subscriber.py",
+        "data/models.py",
+        "data/store.py",
+        "workflow/pipeline.py",
+        "output/publisher.py",
         "tasks/base.py",
-        "tasks/extension.py",
         "tasks/alpha_task.py",
         "tasks/beta_task.py",
         "tests/conftest.py",
@@ -197,6 +209,70 @@ def test_cli_overrides_config_per_key(tmp_path: Path) -> None:
     assert "tasks = alpha, beta" in tasks
 
 
+def test_reliable_cli_options_flow_into_generated_config(tmp_path: Path) -> None:
+    name = unique_name("reliable_cli")
+    code = scaffold_main(
+        [
+            "--name",
+            name,
+            "--dir",
+            str(tmp_path),
+            "--transport",
+            "auto",
+            "--guarantee",
+            "reliable",
+            "--redis-url",
+            "redis://127.0.0.1:6379/2",
+            "--redis-group",
+            "workers",
+        ]
+    )
+
+    assert code == 0
+    cfg = config_file.load_file(tmp_path / name / "project.cfg")
+    assert cfg["transport"] == "auto"
+    assert cfg["guarantee"] == "reliable"
+    assert cfg["redis_url"] == "redis://127.0.0.1:6379/2"
+    assert cfg["redis_group"] == "workers"
+    generated = (tmp_path / name / "config.py").read_text(encoding="utf-8")
+    assert '"GUARANTEE": "guarantee"' in generated
+    assert '"REDIS_URL": "redis_url"' in generated
+    assert '"REDIS_GROUP": "redis_group"' in generated
+
+
+def test_config_requires_message_topics(tmp_path: Path, capsys) -> None:
+    """配置文件里 input/output 为空必须拒绝：空话题等于消息链路没接上。"""
+    name = unique_name()
+    cfg = write(
+        tmp_path / "project.cfg",
+        MINIMAL_CONFIG.replace("cfg_proj", name)
+        .replace(f"input = {name}.input", "input =")
+        .replace(f"output = {name}.output", "output ="),
+    )
+
+    assert scaffold_main(["--config", str(cfg), "--dir", str(tmp_path)]) == 2
+
+    err = capsys.readouterr().err
+    assert "输入订阅消息名" in err and "不能为空" in err
+
+
+def test_workflow_and_policy_demo_are_wired(tmp_path: Path) -> None:
+    """空脚手架必须把「输入 → 工作流 → 输出」与可复用服务接好。"""
+    name = unique_name("wired")
+    assert (
+        scaffold_main(["--name", name, "--dir", str(tmp_path), "--tasks", "demo"]) == 0
+    )
+    root = tmp_path / name
+
+    pipeline = (root / "workflow" / "pipeline.py").read_text(encoding="utf-8")
+    assert "def run_cycle" in pipeline
+    assert "consume(" in pipeline and "complete(" in pipeline
+    task = (root / "tasks" / "demo_task.py").read_text(encoding="utf-8")
+    assert "def tick(self, records" in task
+    assert "get_policy()" in task
+    assert (root / "services" / "policy.py").is_file()
+
+
 def test_streaming_mode_generates_bus_and_streaming_base(tmp_path: Path) -> None:
     name = unique_name()
     assert (
@@ -216,11 +292,12 @@ def test_streaming_mode_generates_bus_and_streaming_base(tmp_path: Path) -> None
     )
 
     root = tmp_path / name
-    assert (root / "tasks" / "bus.py").is_file()
+    assert (root / "services" / "bus.py").is_file()
+    assert (root / "input" / "subscriber.py").is_file()
     assert "StreamingTask" in (root / "tasks" / "base.py").read_text(encoding="utf-8")
     task_file = (root / "tasks" / "ingest_task.py").read_text(encoding="utf-8")
     assert "def step(self)" in task_file
-    assert f"/{name}/status" in (root / "tasks" / "extension.py").read_text(
+    assert f"/{name}/status" in (root / "services" / "extension.py").read_text(
         encoding="utf-8"
     )
 
@@ -255,7 +332,7 @@ def test_inline_is_default_and_uses_app_entry(tmp_path: Path) -> None:
 
     root = tmp_path / name
     assert (root / "app.py").is_file()
-    assert (root / "tasks" / "extension.py").is_file()
+    assert (root / "services" / "extension.py").is_file()
     assert not (root / "run.py").exists()
     assert not (root / "client.py").exists()
     assert "execution = inline" in (root / "project.cfg").read_text(encoding="utf-8")
@@ -273,14 +350,14 @@ def test_external_generation_creates_runner_and_client(tmp_path: Path) -> None:
     assert (root / "run.py").is_file()
     assert (root / "client.py").is_file()
     assert not (root / "app.py").exists()
-    assert not (root / "tasks" / "extension.py").exists()
+    assert not (root / "services" / "extension.py").exists()
 
     config = (root / "config.py").read_text(encoding="utf-8")
     assert "DEFAULT_ENGINE_URL" in config
     assert "DEFAULT_HEARTBEAT_INTERVAL" in config
 
     task_file = (root / "tasks" / "demo_task.py").read_text(encoding="utf-8")
-    assert 'execution = "thread"' in task_file
+    assert 'execution = "process"' in task_file
 
     makefile = (root / "Makefile").read_text(encoding="utf-8")
     assert "$(PY) run.py" in makefile
@@ -405,14 +482,14 @@ def test_init_config_creates_pending_project_only(tmp_path: Path) -> None:
 
 
 def test_in_place_runner_generates_project_from_its_own_dir(tmp_path: Path) -> None:
-    """改完配置后在项目目录里 `python3 scaffold.py` 就地生成全部代码。"""
+    """改完配置后在项目目录里 `python3 scaffold.py init` 就地生成全部代码。"""
     name = unique_name("inplace")
     assert scaffold_main(["--name", name, "--dir", str(tmp_path), "--init-config"]) == 0
     root = tmp_path / name
 
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     first = subprocess.run(
-        [sys.executable, "scaffold.py"],
+        [sys.executable, "scaffold.py", "init"],
         cwd=root,
         env=env,
         capture_output=True,
@@ -422,11 +499,12 @@ def test_in_place_runner_generates_project_from_its_own_dir(tmp_path: Path) -> N
     assert first.returncode == 0, first.stdout + first.stderr
     assert (root / "__main__.py").is_file()
     assert (root / "tasks").is_dir()
+    assert (root / "workflow" / "pipeline.py").is_file()
     assert config_file.load_file(root / "project.cfg")["name"] == name
 
     # 二次执行：已存在文件保留而不是报错，配置不被覆盖
     second = subprocess.run(
-        [sys.executable, "scaffold.py"],
+        [sys.executable, "scaffold.py", "init"],
         cwd=root,
         env=env,
         capture_output=True,
@@ -438,14 +516,14 @@ def test_in_place_runner_generates_project_from_its_own_dir(tmp_path: Path) -> N
 
 
 def test_in_place_runner_forwards_extra_args(tmp_path: Path) -> None:
-    """`python3 scaffold.py --dry-run` 透传给 new-project，不落盘。"""
+    """`python3 scaffold.py init --dry-run` 透传给生成器，不落盘。"""
     name = unique_name("inplace_dry")
     assert scaffold_main(["--name", name, "--dir", str(tmp_path), "--init-config"]) == 0
     root = tmp_path / name
 
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     proc = subprocess.run(
-        [sys.executable, "scaffold.py", "--dry-run"],
+        [sys.executable, "scaffold.py", "init", "--dry-run"],
         cwd=root,
         env=env,
         capture_output=True,
@@ -511,6 +589,70 @@ def test_second_phase_is_idempotent(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------- 规格本身
+def _transport_spec(**overrides: object) -> ProjectSpec:
+    values: dict[str, object] = {
+        "name": "demo",
+        "input_topic": "demo.input",
+        "output_topic": "demo.output",
+    }
+    values.update(overrides)
+    return ProjectSpec(**values)  # type: ignore[arg-type]
+
+
+def test_default_transport_remains_local_realtime() -> None:
+    spec = _transport_spec()
+
+    assert spec.transport == "local"
+    assert spec.guarantee == "realtime"
+    assert validate(spec) == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"guarantee": "unknown"}, "guarantee"),
+        ({"transport": "auto", "guarantee": "reliable"}, "redis_url"),
+        ({"transport": "redis", "guarantee": "reliable"}, "redis_url"),
+        (
+            {"transport": "redis", "redis_url": "http://127.0.0.1:6379"},
+            "redis_url",
+        ),
+        (
+            {
+                "transport": "nng",
+                "guarantee": "reliable",
+                "pub_address": "tcp://127.0.0.1:5588",
+            },
+            "reliable",
+        ),
+        ({"transport": "local", "guarantee": "reliable"}, "reliable"),
+        ({"transport": "auto", "guarantee": "realtime"}, "pub_address"),
+    ],
+)
+def test_transport_and_guarantee_validation(
+    overrides: dict[str, object], expected: str
+) -> None:
+    errors = " ".join(validate(_transport_spec(**overrides)))
+
+    assert expected in errors
+
+
+def test_auto_reliable_and_manual_redis_are_valid() -> None:
+    auto = _transport_spec(
+        transport="auto",
+        guarantee="reliable",
+        redis_url="redis://127.0.0.1:6379/0",
+    )
+    redis = _transport_spec(
+        transport="redis",
+        guarantee="reliable",
+        redis_url="rediss://127.0.0.1:6379/0",
+    )
+
+    assert validate(auto) == []
+    assert validate(redis) == []
+
+
 def test_spec_rejects_duplicate_service_names(tmp_path: Path) -> None:
     spec = ProjectSpec(name="demo", directory=str(tmp_path), tasks=("a", "a"))
 

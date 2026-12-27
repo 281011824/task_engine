@@ -29,9 +29,11 @@
 | `coordination` | `enabled` / `redis_url` / `zone` / `capacity` / `key_prefix` | 多实例协调 |
 | `logging` | `daemon` / `log_file` / `log_max_bytes` / `log_backups` | 后台运行与日志轮转 |
 | `panel` | `enabled` / `refresh_interval` / `allow_engine_control` | 监控面板 |
-| `external` | `heartbeat_interval` / `lost_factor` | 外部任务租约判活 |
+| `external` | `heartbeat_interval` / `lost_factor` / `command_ttl_seconds` | 外部任务租约判活、未 ACK 指令有效期与重投间隔（=心跳周期） |
 
 未知分组或未知键会**直接报错并拒绝启动**（避免拼写错误被静默忽略）。
+
+**敏感信息**：`GET /api/v1/config`、`/api/v1/panel/state`、`GET /api/v1/config/tasks/{name}` 与 `ConfigStore.snapshot()` 返回的都是**脱敏视图**——`auth_token` 与连接串密码段显示为 `***`，协议/用户名/主机保留；面板写回时 `***` 会被还原成当前真实值（`SEC-P1-01`）。文件本身仍以 `0640` 明文保存，Secret 后端与轮换尚未落地。
 
 ## tasks/<task>.json
 

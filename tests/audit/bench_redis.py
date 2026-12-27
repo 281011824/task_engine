@@ -25,6 +25,7 @@ if __package__ in (None, ""):
 
 from common import stat_summary, write_json
 from task_engine.business.trading.executor import OrderExecutor
+from task_engine.core.delivery import DeliveryJournal
 from trading_helpers import (
     make_intent,
     make_rule,
@@ -176,6 +177,9 @@ def bench_order_xadd(url: str, n: int) -> dict[str, Any]:
                 done.set()
 
     executor = OrderExecutor(
+        journal=DeliveryJournal(
+            Path(tempfile.mkdtemp(prefix="te_bench_redis_")) / "d.db"
+        ),
         redis_url=url,
         stream=ORDER_STREAM,
         dry_run=False,

@@ -11,8 +11,12 @@
     services.append(NngConsumerTask(connect_url="tcp://localhost:5555"))
 
 NNG 模式说明：
-  - PULL 模式（默认）：引擎是 Pull socket，生产者 PUSH 进来 → 可靠、有背压
+  - PULL 模式（默认）：引擎是 Pull socket，生产者 PUSH 进来 → 有传输背压，但不持久化、无业务 ACK
   - SUB 模式：引擎是 Sub socket，生产者 PUB 广播 → 简单但无 ACK、可能丢消息
+
+持久去重（M-P0-03）：传 ``journal_path`` 启用 inbox，与 Redis 消费者、消息订阅
+链路共用同一套 ``InboxGuard`` 语义——同一条 ``request_id`` 重投只重放结果，
+不重复执行副作用。启用后**必须**带 ``request_id``，缺失即拒绝（否则无法去重）。
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ import logging
 import time
 
 from task_engine import ThreadService
+from task_engine.core.delivery.inbox_guard import InboxBusy, InboxGuard, InboxRun
+from task_engine.core.delivery.journal import DeliveryJournal
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +69,10 @@ class NngConsumerTask(ThreadService):
         socket_type: str = "pull",
         recv_timeout_ms: int = 3000,
         result_pub_url: str | None = None,
+        journal_path: str | None = None,
+        inbox_topic: str = "nng.tasks",
+        inbox_lease_seconds: float = 300.0,
+        require_request_id: bool = True,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -75,6 +85,36 @@ class NngConsumerTask(ThreadService):
         self._topic = topic
         self._socket_type = socket_type.lower()
         self._recv_timeout_ms = recv_timeout_ms
+        self._inbox_topic = inbox_topic
+        self._require_request_id = require_request_id
+        self._replayed = 0
+        self._rejected_no_id = 0
+        self._guard = InboxGuard(None)
+
+        if journal_path:
+            # 启用失败必须 fail-closed：静默退化成无去重会重复执行副作用
+            try:
+                self._guard = InboxGuard(
+                    DeliveryJournal(journal_path), lease_seconds=inbox_lease_seconds
+                )
+            except Exception as exc:
+                self.name = ""
+                self.logger.error(
+                    "nng_consumer: cannot open inbox ledger at %s: %s — disabled",
+                    journal_path,
+                    exc,
+                )
+                return
+            self.logger.info(
+                "nng_consumer: inbox ledger %s (dedupe by %s)",
+                journal_path,
+                self._inbox_topic,
+            )
+        else:
+            self.logger.warning(
+                "nng_consumer: inbox ledger disabled (no journal_path) — "
+                "同一条消息重投会重复执行"
+            )
 
         if not _NNG_AVAILABLE:
             # 没装依赖：把 name 设空 → discover_services 自动跳过
@@ -167,7 +207,6 @@ class NngConsumerTask(ThreadService):
 
         try:
             req = RunRequest.from_dict(payload)
-            result = dispatch(req)
         except Exception as exc:
             # M-1：非对象 JSON / 构造异常等必须在此拦截，不能逃出 run_once
             self.logger.error("nng_consumer: message rejected: %s", exc)
@@ -177,20 +216,64 @@ class NngConsumerTask(ThreadService):
             }
             return
 
-        # 结果回传
+        # 启用 inbox 时没有 request_id 就无法去重：拒绝并计数，不静默执行
+        if self._guard.enabled and self._require_request_id and not req.request_id:
+            self._rejected_no_id += 1
+            self.logger.error(
+                "nng_consumer: rejected message without request_id (cannot dedupe)"
+            )
+            self.last_result = {
+                "last_status": "error",
+                "last_error": "MissingRequestId",
+            }
+            return
+
+        def apply():
+            return dispatch(req).to_dict()
+
+        try:
+            if self._guard.enabled:
+                run = self._guard.run(req.request_id or "", self._inbox_topic, apply)
+            else:
+                run = InboxRun(apply(), False)
+        except InboxBusy:
+            # 另一消费者租约未过期：不执行；NNG 无重投，只能计数告警
+            self.logger.warning(
+                "nng_consumer: skip %s — inbox %s is leased by another consumer",
+                req.request_id,
+                InboxGuard.key(self._inbox_topic, req.request_id or ""),
+            )
+            self.last_result = {"last_status": "skipped", "last_error": "InboxBusy"}
+            return
+        except Exception as exc:
+            self.logger.error("nng_consumer: dispatch failed: %s", exc)
+            self.last_result = {
+                "last_status": "error",
+                "last_error": type(exc).__name__,
+            }
+            return
+
+        record = run.result if isinstance(run.result, dict) else {}
+        if run.replayed:
+            self._replayed += 1
+            self.logger.info(
+                "nng_consumer: replay result for %s (inbox already applied)",
+                req.request_id,
+            )
+
+        # 结果回传（含重放，保证生产者总能收到同一条结果）
         if self._result_pub is not None and req.request_id:
             try:
-                payload_bytes = json.dumps(result.to_dict(), ensure_ascii=False).encode(
-                    "utf-8"
-                )
+                payload_bytes = json.dumps(record, ensure_ascii=False).encode("utf-8")
                 self._result_pub.send(payload_bytes)
             except Exception as exc:
                 self.logger.error("nng_consumer: result send failed: %s", exc)
 
         self.last_result = {
             "last_request_id": req.request_id,
-            "last_status": result.status,
+            "last_status": record.get("status", "unknown"),
             "last_class": req.class_path,
+            "replayed": run.replayed,
         }
 
     @property
@@ -212,4 +295,5 @@ class NngConsumerTask(ThreadService):
                 self._result_pub.close()
             except Exception:
                 pass
+        self._guard.close()
         super().stop()

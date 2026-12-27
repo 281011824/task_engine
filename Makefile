@@ -5,7 +5,7 @@
 PYTHONPATH:=..
 
 .PHONY: list run demo once monitor test test-all bench compileall clean \
-        audit-gate audit-gate-full audit-gate-strict type-gate
+        audit-gate audit-gate-full audit-gate-strict type-gate quality-gate gate
 
 # ------------------------------------------------------------------ 基础运行
 list:
@@ -36,7 +36,7 @@ test: compileall
 	PYTHONPATH=$(PYTHONPATH) python3 -m pytest tests/test_coordination.py -q
 	PYTHONPATH=$(PYTHONPATH) python3 tests/test_task_manager.py
 
-# 全量回归（Redis 不可用时协调用例自动 skip 内存子集）
+# 本地全量回归（允许显式 skip；合并/部署必须改用 quality-gate）
 test-all: compileall
 	PYTHONPATH=$(PYTHONPATH) python3 -m pytest tests/ -q
 
@@ -54,14 +54,21 @@ audit-gate-full:
 	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile full \
 		--out /tmp/task_engine_audit_gate.json
 
-# 严格档：must-encode 阈值失败或 p99 抖动 > 30% 时非零退出（连续 3 轮）
+# 严格档：关键阈值、真实 Redis、SKIP 或 p99 抖动失败均非零退出（连续 3 轮）
 audit-gate-strict:
 	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile full \
-		--strict --strict-jitter --repeat 3
+		--strict --strict-jitter --with-redis --forbid-skip --repeat 3
 
 # 类型门禁：core 目录只卡新增错误（基线见 scripts/type_baseline.json）
 type-gate:
 	python3 scripts/type_gate.py
+
+# 本地与 CI 共用：静态检查 + 全量测试（金融 skip 失败）
+quality-gate:
+	PYTHONPATH=$(PYTHONPATH) python3 scripts/quality_gate.py
+
+# 与 CI 唯一 required 状态一致的本地入口
+gate: quality-gate audit-gate-strict
 
 # ------------------------------------------------------------------ 其他
 monitor:

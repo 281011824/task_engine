@@ -20,12 +20,14 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import logging
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from typing import Any, cast
 
 from .models import (
     CoordEvent,
@@ -50,7 +52,7 @@ class DesiredStateStore(ABC):
     def get(self, task: str) -> DesiredState | None: ...
 
     @abstractmethod
-    def list(self) -> list[DesiredState]: ...
+    def list(self) -> builtins.list[DesiredState]: ...
 
     @abstractmethod
     def put_cas(
@@ -68,21 +70,38 @@ class DesiredStateStore(ABC):
     def get_assignment(self, task: str) -> set[str]: ...
 
     @abstractmethod
-    def assign(self, task: str, instance_ids: list[str]) -> set[str]: ...
+    def assign(self, task: str, instance_ids: builtins.list[str]) -> set[str]: ...
 
     @abstractmethod
-    def unassign(self, task: str, instance_ids: list[str]) -> set[str]: ...
+    def unassign(self, task: str, instance_ids: builtins.list[str]) -> set[str]: ...
 
     @abstractmethod
-    def unassign_instance_all(self, instance_id: str) -> list[str]:
+    def unassign_instance_all(self, instance_id: str) -> builtins.list[str]:
         """把某实例从所有任务分配中移除；返回受影响的 task 列表。"""
+
+    # -------------------------------------------------- assignment (fenced)
+    def assign_with_epoch(
+        self, task: str, instance_ids: builtins.list[str], epoch: int
+    ) -> tuple[bool, set[str]]:
+        """带 epoch 的 CAS 写入：仅当当前 Leader epoch 匹配时才写入。
+
+        返回 (是否成功, 写入后的 assignment)。epoch 不匹配时返回 (False, 当前 assignment)。
+        默认实现回退到无 fencing 的 assign；子类应覆盖以提供真正的 fencing。
+        """
+        return True, self.assign(task, instance_ids)
+
+    def unassign_with_epoch(
+        self, task: str, instance_ids: builtins.list[str], epoch: int
+    ) -> tuple[bool, set[str]]:
+        """带 epoch 的 CAS 写入：仅当当前 Leader epoch 匹配时才写入。"""
+        return True, self.unassign(task, instance_ids)
 
     # --------------------------------------------------------- instances
     @abstractmethod
     def heartbeat(self, info: InstanceInfo, ttl: float) -> None: ...
 
     @abstractmethod
-    def list_instances(self) -> list[InstanceInfo]: ...
+    def list_instances(self) -> builtins.list[InstanceInfo]: ...
 
     @abstractmethod
     def get_instance(self, instance_id: str) -> InstanceInfo | None: ...
@@ -91,11 +110,22 @@ class DesiredStateStore(ABC):
     @abstractmethod
     def acquire_leader(self, instance_id: str, ttl_ms: int) -> bool: ...
 
+    def acquire_leader_with_epoch(
+        self, instance_id: str, ttl_ms: int
+    ) -> tuple[bool, int]:
+        """原子抢 Leader + 递增 epoch。默认实现回退到无 epoch 的 acquire。"""
+        ok = self.acquire_leader(instance_id, ttl_ms)
+        return ok, 0
+
     @abstractmethod
     def renew_leader(self, instance_id: str, ttl_ms: int) -> bool: ...
 
     @abstractmethod
     def get_leader(self) -> str | None: ...
+
+    def get_leader_epoch(self) -> int:
+        """返回当前 Leader epoch；无 Leader 时返回 0。"""
+        return 0
 
     @abstractmethod
     def release_leader(self, instance_id: str) -> bool: ...
@@ -138,7 +168,7 @@ class DesiredStateStore(ABC):
     def get_observed(self, instance_id: str, task: str) -> ObservedState | None: ...
 
     @abstractmethod
-    def list_observed(self, task: str) -> list[ObservedState]: ...
+    def list_observed(self, task: str) -> builtins.list[ObservedState]: ...
 
     # ------------------------------------------------------------ events
     @abstractmethod
@@ -166,12 +196,13 @@ class MemoryDesiredStateStore(DesiredStateStore):
             str, tuple[InstanceInfo, float]
         ] = {}  # id → (info, expire_at)
         self._leader: tuple[str, float] | None = None  # (holder, expire_at)
+        self._leader_epoch: int = 0  # 单调递增的 Leader epoch（fencing）
         self._locks: dict[str, tuple[int, float]] = {}  # key → (fencing, expire_at)
         self._fencing: dict[str, int] = {}
         self._observed: dict[
             str, tuple[ObservedState, float]
         ] = {}  # key → (obs, expire_at)
-        self._subscribers: list[EventCallback] = []
+        self._subscribers: builtins.list[EventCallback] = []
 
     # ---- 内部 TTL 辅助 ------------------------------------------------
     def _expired(self, expire_at: float) -> bool:
@@ -185,7 +216,7 @@ class MemoryDesiredStateStore(DesiredStateStore):
         with self._lock:
             return self._desired.get(task)
 
-    def list(self) -> list[DesiredState]:
+    def list(self) -> builtins.list[DesiredState]:
         with self._lock:
             # 全部返回，status 过滤由调用方做（stopped 记录保留用于审计/回滚）
             return list(self._desired.values())
@@ -229,14 +260,14 @@ class MemoryDesiredStateStore(DesiredStateStore):
         with self._lock:
             return set(self._assign.get(task, set()))
 
-    def assign(self, task: str, instance_ids: list[str]) -> set[str]:
+    def assign(self, task: str, instance_ids: builtins.list[str]) -> set[str]:
         with self._lock:
             s = self._assign.setdefault(task, set())
             s.update(instance_ids)
             self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
             return set(s)
 
-    def unassign(self, task: str, instance_ids: list[str]) -> set[str]:
+    def unassign(self, task: str, instance_ids: builtins.list[str]) -> set[str]:
         with self._lock:
             s = self._assign.get(task)
             if s is None:
@@ -247,9 +278,9 @@ class MemoryDesiredStateStore(DesiredStateStore):
             self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
             return set(s)
 
-    def unassign_instance_all(self, instance_id: str) -> list[str]:
+    def unassign_instance_all(self, instance_id: str) -> builtins.list[str]:
         with self._lock:
-            affected: list[str] = []
+            affected: builtins.list[str] = []
             for task in list(self._assign.keys()):
                 if instance_id in self._assign[task]:
                     self._assign[task].discard(instance_id)
@@ -259,13 +290,40 @@ class MemoryDesiredStateStore(DesiredStateStore):
                     self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
             return affected
 
+    # -------------------------------------------------- assignment (fenced)
+    def assign_with_epoch(
+        self, task: str, instance_ids: builtins.list[str], epoch: int
+    ) -> tuple[bool, set[str]]:
+        with self._lock:
+            if epoch != self._leader_epoch:
+                return False, set(self._assign.get(task, set()))
+            s = self._assign.setdefault(task, set())
+            s.update(instance_ids)
+            self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
+            return True, set(s)
+
+    def unassign_with_epoch(
+        self, task: str, instance_ids: builtins.list[str], epoch: int
+    ) -> tuple[bool, set[str]]:
+        with self._lock:
+            if epoch != self._leader_epoch:
+                return False, set(self._assign.get(task, set()))
+            s = self._assign.get(task)
+            if s is None:
+                return True, set()
+            s.difference_update(instance_ids)
+            if not s:
+                self._assign.pop(task, None)
+            self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
+            return True, set(s)
+
     # --------------------------------------------------------- instances
     def heartbeat(self, info: InstanceInfo, ttl: float) -> None:
         info.last_seen = time.time()
         with self._lock:
             self._instances[info.instance_id] = (info, time.time() + ttl)
 
-    def list_instances(self) -> list[InstanceInfo]:
+    def list_instances(self) -> builtins.list[InstanceInfo]:
         with self._lock:
             now = time.time()
             alive = [info for info, exp in self._instances.values() if exp > now]
@@ -288,7 +346,19 @@ class MemoryDesiredStateStore(DesiredStateStore):
             if self._leader is not None and not self._expired(self._leader[1]):
                 return False
             self._leader = (instance_id, time.time() + ttl_ms / 1000.0)
+            self._leader_epoch += 1  # 每次新 Leader 上任递增 epoch
             return True
+
+    def acquire_leader_with_epoch(
+        self, instance_id: str, ttl_ms: int
+    ) -> tuple[bool, int]:
+        """原子抢 Leader + 递增 epoch。返回 (是否成功, epoch)。"""
+        with self._lock:
+            if self._leader is not None and not self._expired(self._leader[1]):
+                return False, self._leader_epoch
+            self._leader = (instance_id, time.time() + ttl_ms / 1000.0)
+            self._leader_epoch += 1
+            return True, self._leader_epoch
 
     def renew_leader(self, instance_id: str, ttl_ms: int) -> bool:
         with self._lock:
@@ -306,6 +376,13 @@ class MemoryDesiredStateStore(DesiredStateStore):
                 self._leader = None
                 return None
             return self._leader[0]
+
+    def get_leader_epoch(self) -> int:
+        """返回当前 Leader epoch；无 Leader 时返回 0。"""
+        with self._lock:
+            if self._leader is None or self._expired(self._leader[1]):
+                return 0
+            return self._leader_epoch
 
     def release_leader(self, instance_id: str) -> bool:
         with self._lock:
@@ -383,10 +460,10 @@ class MemoryDesiredStateStore(DesiredStateStore):
                 return None
             return entry[0]
 
-    def list_observed(self, task: str) -> list[ObservedState]:
+    def list_observed(self, task: str) -> builtins.list[ObservedState]:
         suffix = ":" + task
         with self._lock:
-            out: list[ObservedState] = []
+            out: builtins.list[ObservedState] = []
             now = time.time()
             for key, (obs, exp) in list(self._observed.items()):
                 if exp <= now:
@@ -452,6 +529,42 @@ else
 end
 """
 
+# Lua: 原子抢 Leader + 递增 epoch。KEYS[1]=leader key；KEYS[2]=epoch key；
+# ARGV[1]=instance_id；ARGV[2]=ttl_ms
+_LUA_ACQUIRE_LEADER_WITH_EPOCH = """
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+  local epoch = redis.call('INCR', KEYS[2])
+  return {1, epoch}
+else
+  return {0, 0}
+end
+"""
+
+# Lua: 带 epoch 的 assignment 写入。KEYS[1]=assign key；KEYS[2]=epoch key；
+# ARGV[1]=expected epoch；ARGV[2..]=instance_ids
+_LUA_ASSIGN_WITH_EPOCH = """
+local epoch = redis.call('GET', KEYS[2]) or '0'
+if epoch ~= ARGV[1] then
+  return {0, 'epoch mismatch'}
+end
+for i = 2, #ARGV do
+  redis.call('SADD', KEYS[1], ARGV[i])
+end
+return {1, 'ok'}
+"""
+
+# Lua: 带 epoch 的 unassign 写入。同上但 SREM
+_LUA_UNASSIGN_WITH_EPOCH = """
+local epoch = redis.call('GET', KEYS[2]) or '0'
+if epoch ~= ARGV[1] then
+  return {0, 'epoch mismatch'}
+end
+for i = 2, #ARGV do
+  redis.call('SREM', KEYS[1], ARGV[i])
+end
+return {1, 'ok'}
+"""
+
 
 class RedisDesiredStateStore(DesiredStateStore):
     """Redis 实现。Lua 保证 CAS / 续约 / 释放的原子性。
@@ -466,7 +579,7 @@ class RedisDesiredStateStore(DesiredStateStore):
         redis_url: str = "redis://localhost:6379/0",
         *,
         prefix: str = "te",
-        redis_client: object | None = None,
+        redis_client: Any = None,
     ) -> None:
         try:
             import redis  # 延迟导入：core 保持零硬依赖
@@ -487,8 +600,15 @@ class RedisDesiredStateStore(DesiredStateStore):
         self._cas_put = self._redis.register_script(_LUA_CAS_PUT)
         self._renew = self._redis.register_script(_LUA_RENEW)
         self._release = self._redis.register_script(_LUA_RELEASE)
+        self._acquire_leader_with_epoch = self._redis.register_script(
+            _LUA_ACQUIRE_LEADER_WITH_EPOCH
+        )
+        self._assign_with_epoch = self._redis.register_script(_LUA_ASSIGN_WITH_EPOCH)
+        self._unassign_with_epoch = self._redis.register_script(
+            _LUA_UNASSIGN_WITH_EPOCH
+        )
 
-        self._subscribers: list[EventCallback] = []
+        self._subscribers: builtins.list[EventCallback] = []
         self._sub_lock = threading.RLock()
         self._sub_thread: threading.Thread | None = None
         self._sub_stop = threading.Event()
@@ -498,7 +618,7 @@ class RedisDesiredStateStore(DesiredStateStore):
     def _k(self, *parts: str) -> str:
         return ":".join((self._prefix, *parts))
 
-    def _scan_keys(self, match: str) -> list[str]:
+    def _scan_keys(self, match: str) -> builtins.list[str]:
         return list(self._redis.scan_iter(match=match, count=100))
 
     # ----------------------------------------------------------- desired
@@ -508,8 +628,8 @@ class RedisDesiredStateStore(DesiredStateStore):
             return None
         return DesiredState.from_dict(raw)
 
-    def list(self) -> list[DesiredState]:
-        out: list[DesiredState] = []
+    def list(self) -> builtins.list[DesiredState]:
+        out: builtins.list[DesiredState] = []
         for key in self._scan_keys(self._k("desired", "*")):
             raw = self._redis.hgetall(key)
             if raw:
@@ -525,7 +645,7 @@ class RedisDesiredStateStore(DesiredStateStore):
         expected_generation: int,
     ) -> tuple[bool, int, DesiredState | None]:
         desired.validate()
-        fields: list[str] = []
+        fields: builtins.list[str] = []
         for k, v in desired.to_dict().items():
             if k == "generation":
                 continue
@@ -556,32 +676,61 @@ class RedisDesiredStateStore(DesiredStateStore):
 
     # -------------------------------------------------------- assignment
     def get_assignment(self, task: str) -> set[str]:
-        return set(self._redis.smembers(self._k("assign", task)))
+        return cast(set[str], self._redis.smembers(self._k("assign", task)))
 
-    def assign(self, task: str, instance_ids: list[str]) -> set[str]:
+    def assign(self, task: str, instance_ids: builtins.list[str]) -> set[str]:
         if not instance_ids:
             return self.get_assignment(task)
         key = self._k("assign", task)
         self._redis.sadd(key, *instance_ids)
         self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
-        return set(self._redis.smembers(key))
+        return cast(set[str], self._redis.smembers(key))
 
-    def unassign(self, task: str, instance_ids: list[str]) -> set[str]:
+    def unassign(self, task: str, instance_ids: builtins.list[str]) -> set[str]:
         if not instance_ids:
             return self.get_assignment(task)
         key = self._k("assign", task)
         self._redis.srem(key, *instance_ids)
         self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
-        return set(self._redis.smembers(key))
+        return cast(set[str], self._redis.smembers(key))
 
-    def unassign_instance_all(self, instance_id: str) -> list[str]:
-        affected: list[str] = []
+    def unassign_instance_all(self, instance_id: str) -> builtins.list[str]:
+        affected: builtins.list[str] = []
         for key in self._scan_keys(self._k("assign", "*")):
             if self._redis.srem(key, instance_id):
                 task = key[len(self._k("assign", "")) :]
                 affected.append(task)
                 self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
         return affected
+
+    # -------------------------------------------------- assignment (fenced)
+    def assign_with_epoch(
+        self, task: str, instance_ids: builtins.list[str], epoch: int
+    ) -> tuple[bool, set[str]]:
+        if not instance_ids:
+            return True, self.get_assignment(task)
+        res = self._assign_with_epoch(
+            keys=[self._k("assign", task), self._k("leader_epoch")],
+            args=[str(epoch), *instance_ids],
+        )
+        ok = bool(int(res[0]))
+        if ok:
+            self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
+        return ok, self.get_assignment(task)
+
+    def unassign_with_epoch(
+        self, task: str, instance_ids: builtins.list[str], epoch: int
+    ) -> tuple[bool, set[str]]:
+        if not instance_ids:
+            return True, self.get_assignment(task)
+        res = self._unassign_with_epoch(
+            keys=[self._k("assign", task), self._k("leader_epoch")],
+            args=[str(epoch), *instance_ids],
+        )
+        ok = bool(int(res[0]))
+        if ok:
+            self.publish(CoordEvent.make(CoordEvent.ASSIGN_CHANGED, task=task))
+        return ok, self.get_assignment(task)
 
     # --------------------------------------------------------- instances
     def heartbeat(self, info: InstanceInfo, ttl: float) -> None:
@@ -592,8 +741,8 @@ class RedisDesiredStateStore(DesiredStateStore):
             px=int(ttl * 1000),
         )
 
-    def list_instances(self) -> list[InstanceInfo]:
-        out: list[InstanceInfo] = []
+    def list_instances(self) -> builtins.list[InstanceInfo]:
+        out: builtins.list[InstanceInfo] = []
         for key in self._scan_keys(self._k("instances", "*")):
             raw = self._redis.get(key)
             if raw:
@@ -620,6 +769,16 @@ class RedisDesiredStateStore(DesiredStateStore):
             )
         )
 
+    def acquire_leader_with_epoch(
+        self, instance_id: str, ttl_ms: int
+    ) -> tuple[bool, int]:
+        """原子抢 Leader + 递增 epoch。返回 (是否成功, epoch)。"""
+        res = self._acquire_leader_with_epoch(
+            keys=[self._k("leader"), self._k("leader_epoch")],
+            args=[instance_id, str(ttl_ms)],
+        )
+        return bool(int(res[0])), int(res[1])
+
     def renew_leader(self, instance_id: str, ttl_ms: int) -> bool:
         return bool(
             self._renew(
@@ -629,7 +788,12 @@ class RedisDesiredStateStore(DesiredStateStore):
         )
 
     def get_leader(self) -> str | None:
-        return self._redis.get(self._k("leader"))
+        return cast(str | None, self._redis.get(self._k("leader")))
+
+    def get_leader_epoch(self) -> int:
+        """返回当前 Leader epoch；无 Leader 时返回 0。"""
+        raw = self._redis.get(self._k("leader_epoch"))
+        return int(raw) if raw else 0
 
     def release_leader(self, instance_id: str) -> bool:
         return bool(self._release(keys=[self._k("leader")], args=[instance_id]))
@@ -697,8 +861,8 @@ class RedisDesiredStateStore(DesiredStateStore):
             return None
         return ObservedState.from_dict(raw)
 
-    def list_observed(self, task: str) -> list[ObservedState]:
-        out: list[ObservedState] = []
+    def list_observed(self, task: str) -> builtins.list[ObservedState]:
+        out: builtins.list[ObservedState] = []
         for key in self._scan_keys(self._k("observed", "*", task)):
             raw = self._redis.hgetall(key)
             if raw:

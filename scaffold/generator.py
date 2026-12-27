@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import config_file
-from .spec import MODE_STREAMING, ProjectSpec, ScaffoldError, TaskEntry
+from .spec import ProjectSpec, ScaffoldError, TaskEntry
 
 TEMPLATE_ROOT = Path(__file__).resolve().parent / "templates" / "project"
 
@@ -111,7 +111,8 @@ def _readme_blocks(spec: ProjectSpec) -> dict[str, str]:
                 "```"
             ),
             "app_row": (
-                "| `app.py` | 组合根：预检、拼引擎参数、写 `.runtime/engine.pid` |"
+                "| `app.py` | 组合根：预检、拼引擎参数、写 `.runtime/engine.pid` |\n"
+                f"| `services/extension.py` | 引擎扩展：CLI 参数、`/{spec.prefix}/status` 路由 |"
             ),
             "config_extra_rows": (
                 f"| `{spec.env_prefix}HTTP_HOST` | `{spec.http_host}` | 绑定地址 |\n"
@@ -180,6 +181,20 @@ def build_context(spec: ProjectSpec) -> dict[str, str]:
     ctx: dict[str, str] = {
         "name": spec.name,
         "description": spec.description,
+        "resource": spec.resource,
+        "config_name": spec.config_name,
+        "create_command": spec.create_command,
+        "input_topic": spec.resolved_input_topic,
+        "output_topic": spec.resolved_output_topic,
+        "transport": spec.transport,
+        "guarantee": spec.guarantee,
+        "pub_address": spec.pub_address,
+        "sub_address": spec.sub_address,
+        "redis_url": spec.redis_url,
+        "redis_group": spec.redis_group,
+        "publish_output": (
+            "False" if external or spec.task_carrier == "process" else "True"
+        ),
         "prefix": spec.prefix,
         "env_prefix": spec.env_prefix,
         "class_prefix": class_prefix,
@@ -197,6 +212,7 @@ def build_context(spec: ProjectSpec) -> dict[str, str]:
         "engine_path": spec.engine_path,
         "task_count": str(spec.task_count),
         "task_bullets": bullets,
+        "task_carrier": spec.task_carrier,
         "service_names_literal": _literal(
             [f"{spec.prefix}_{entry.name}" for entry in entries]
         ),
@@ -210,9 +226,21 @@ def build_context(spec: ProjectSpec) -> dict[str, str]:
         "entry_module": "run" if external else "app",
         "layout_rows": (
             "    run.py         外部执行入口：跑任务 + 心跳上报（不启动引擎）\n"
-            "    client.py      引擎客户端：注册 / 心跳 / 拉取控制指令"
+            "    client.py      引擎客户端：注册 / 心跳 / 拉取控制指令\n"
+            "    input/         输入订阅模块：输入主题订阅与事件拉取\n"
+            "    services/      服务模块：配置单例、健康判定、总线原语\n"
+            "    data/          数据模块：记录模型与有界存储\n"
+            "    tasks/         任务模块：ThreadService 子类与任务基类\n"
+            "    workflow/      工作流模块：输入 → 落库 → 发布编排\n"
+            "    output/        输出发布模块：输出主题发布"
             if external
-            else "    app.py         组合根：预检 + 拼引擎参数 + 写 PID"
+            else "    app.py         组合根：预检 + 拼引擎参数 + 写 PID\n"
+            "    input/         输入订阅模块：输入主题订阅与事件拉取\n"
+            "    services/      服务模块：配置单例、健康判定、总线原语、引擎扩展\n"
+            "    data/          数据模块：记录模型与有界存储\n"
+            "    tasks/         任务模块：ThreadService 子类与任务基类\n"
+            "    workflow/      工作流模块：输入 → 落库 → 发布编排\n"
+            "    output/        输出发布模块：输出主题发布"
         ),
         "with_extension": "True" if (spec.with_extension and not external) else "False",
         "with_tests": "True" if spec.with_tests else "False",
@@ -261,8 +289,8 @@ def task_context(spec: ProjectSpec, entry: TaskEntry) -> dict[str, str]:
         "class_name": entry.class_name,
         "params_class": entry.params_class,
         "service_name": f"{spec.prefix}_{entry.name}",
-        # 外部进程里由 run.py 的主循环驱动，线程载体最贴近实际执行方式
-        "task_execution": "thread" if spec.is_external else "auto",
+        # external / module 走线程载体；内置 task 交给引擎动态决策
+        "task_execution": spec.task_carrier,
     }
 
 
@@ -289,10 +317,31 @@ def collect_files(spec: ProjectSpec) -> list[tuple[str, str]]:
             ("config.py", _render("config.py.tmpl", ctx)),
             ("pyproject.toml", _render("pyproject.toml.tmpl", ctx)),
             ("requirements.txt", _render("requirements.txt.tmpl", ctx)),
-            ("project.cfg", config_file.dump_resolved(spec)),
+            (spec.config_name, config_file.dump_resolved(spec)),
+            # 服务模块：配置单例、健康判定、总线原语（+ inline 的引擎扩展）
             ("services/__init__.py", _render("services/__init__.py.tmpl", ctx)),
             ("services/runtime.py", _render("services/runtime.py.tmpl", ctx)),
             ("services/health.py", _render("services/health.py.tmpl", ctx)),
+            ("services/bus.py", _render("services/bus.py.tmpl", ctx)),
+            (
+                "services/transport.py",
+                _render("services/transport.py.tmpl", ctx),
+            ),
+            ("services/policy.py", _render("services/policy.py.tmpl", ctx)),
+            # 输入订阅模块
+            ("input/__init__.py", _render("input/__init__.py.tmpl", ctx)),
+            ("input/subscriber.py", _render("input/subscriber.py.tmpl", ctx)),
+            # 数据模块
+            ("data/__init__.py", _render("data/__init__.py.tmpl", ctx)),
+            ("data/models.py", _render("data/models.py.tmpl", ctx)),
+            ("data/store.py", _render("data/store.py.tmpl", ctx)),
+            # 工作流模块
+            ("workflow/__init__.py", _render("workflow/__init__.py.tmpl", ctx)),
+            ("workflow/pipeline.py", _render("workflow/pipeline.py.tmpl", ctx)),
+            # 输出发布模块
+            ("output/__init__.py", _render("output/__init__.py.tmpl", ctx)),
+            ("output/publisher.py", _render("output/publisher.py.tmpl", ctx)),
+            # 任务模块
             ("tasks/__init__.py", _render("tasks/__init__.py.tmpl", ctx)),
             (
                 "tasks/base.py",
@@ -301,10 +350,10 @@ def collect_files(spec: ProjectSpec) -> list[tuple[str, str]]:
         ]
     )
 
-    if spec.mode == MODE_STREAMING:
-        files.append(("tasks/bus.py", _render("tasks/bus_streaming.py.tmpl", ctx)))
     if spec.with_extension and not external:
-        files.append(("tasks/extension.py", _render("tasks/extension.py.tmpl", ctx)))
+        files.append(
+            ("services/extension.py", _render("services/extension.py.tmpl", ctx))
+        )
 
     for entry in spec.entries:
         files.append(
@@ -319,8 +368,12 @@ def collect_files(spec: ProjectSpec) -> list[tuple[str, str]]:
 
     if spec.with_tests:
         files.append(("tests/conftest.py", _render("tests/conftest.py.tmpl", ctx)))
-        files.append(
-            ("tests/test_config.py", _render("tests/test_config.py.tmpl", ctx))
+        files.extend(
+            [
+                ("tests/test_config.py", _render("tests/test_config.py.tmpl", ctx)),
+                ("tests/test_data.py", _render("tests/test_data.py.tmpl", ctx)),
+                ("tests/test_workflow.py", _render("tests/test_workflow.py.tmpl", ctx)),
+            ]
         )
         for entry in spec.entries:
             files.append(

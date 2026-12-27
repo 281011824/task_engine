@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import importlib
 import importlib.util
@@ -25,6 +26,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .base import ThreadService
 
@@ -56,7 +58,7 @@ class TaskTypeRecord:
     status: str  # active | superseded | missing | conflict
     discovered_at: float
     updated_at: float
-    cls: type[ThreadService] = field(repr=False, default=None)
+    cls: type[ThreadService] = field(repr=False)
 
     def to_dict(self) -> dict:
         return {
@@ -78,7 +80,7 @@ class TaskTypeRecord:
 class _FileState:
     digest: str
     mtime: float
-    records: list[str]  # class_path 列表
+    records: builtins.list[str]  # class_path 列表
 
 
 class HotTaskRegistry:
@@ -86,12 +88,12 @@ class HotTaskRegistry:
 
     def __init__(
         self,
-        roots: list[str | Path],
+        roots: builtins.list[str | Path],
         *,
         package: str = "task_engine.tasks",
         on_change: Callable[[dict], None] | None = None,
     ) -> None:
-        self._roots: list[Path] = []
+        self._roots: builtins.list[Path] = []
         for r in roots:
             p = Path(r).expanduser().resolve()
             if p.is_dir() and p not in self._roots:
@@ -112,12 +114,18 @@ class HotTaskRegistry:
 
     # ------------------------------------------------------------------ public
     @property
-    def roots(self) -> list[str]:
+    def roots(self) -> builtins.list[str]:
         return [str(p) for p in self._roots]
 
     def refresh(self) -> dict:
         """扫描所有根目录，加载新增/变更文件，返回本次差异。"""
-        diff = {"added": [], "updated": [], "missing": [], "errors": [], "scanned": 0}
+        diff: dict[str, Any] = {
+            "added": [],
+            "updated": [],
+            "missing": [],
+            "errors": [],
+            "scanned": 0,
+        }
         changed = False
         now = time.time()
 
@@ -162,7 +170,7 @@ class HotTaskRegistry:
                     self._errors.pop(key, None)
                     self._failed_digest.pop(key, None)
 
-                    previous_version = None
+                    previous_version: str | None = None
                     if state is not None:
                         previous_version = state.digest[:12]
                         # 旧版本退居历史，运行中的实例不受影响
@@ -173,7 +181,7 @@ class HotTaskRegistry:
                                 old.updated_at = now
                                 self._active.pop(old.name, None)
 
-                    accepted: list[str] = []
+                    accepted: builtins.list[str] = []
                     for rec in new_records:
                         cur = self._active.get(rec.name)
                         if cur is not None and cur.file != key:
@@ -212,12 +220,12 @@ class HotTaskRegistry:
                 if key in seen:
                     continue
                 for cp in state.records:
-                    rec = self._records.get(cp)
-                    if rec is not None and rec.status == "active":
-                        rec.status = "missing"
-                        rec.updated_at = now
-                        self._active.pop(rec.name, None)
-                        diff["missing"].append(rec.to_dict())
+                    missing_rec = self._records.get(cp)
+                    if missing_rec is not None and missing_rec.status == "active":
+                        missing_rec.status = "missing"
+                        missing_rec.updated_at = now
+                        self._active.pop(missing_rec.name, None)
+                        diff["missing"].append(missing_rec.to_dict())
                 del self._files[key]
                 self._failed_digest.pop(key, None)
                 changed = True
@@ -271,11 +279,11 @@ class HotTaskRegistry:
                     return r
             return None
 
-    def active_records(self) -> list[TaskTypeRecord]:
+    def active_records(self) -> builtins.list[TaskTypeRecord]:
         with self._lock:
             return sorted(self._active.values(), key=lambda r: r.name)
 
-    def list(self, *, include_history: bool = True) -> list[dict]:
+    def list(self, *, include_history: bool = True) -> builtins.list[dict]:
         with self._lock:
             records = list(self._records.values())
         if not include_history:
@@ -324,7 +332,7 @@ class HotTaskRegistry:
         diff["errors"].append(item)
         logger.error("hot_registry: %s: %s", file, message)
 
-    def _load_file(self, path: Path, digest: str) -> list[TaskTypeRecord]:
+    def _load_file(self, path: Path, digest: str) -> builtins.list[TaskTypeRecord]:
         """以版本化别名加载文件，返回其中定义的 ThreadService 子类。"""
         stem = path.stem
         version = digest[:12]
@@ -346,7 +354,7 @@ class HotTaskRegistry:
 
         now = time.time()
         mtime = path.stat().st_mtime
-        records: list[TaskTypeRecord] = []
+        records: builtins.list[TaskTypeRecord] = []
         seen_names: set[str] = set()
         for attr_name in dir(module):
             if attr_name.startswith("_"):

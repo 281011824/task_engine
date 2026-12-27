@@ -1,0 +1,207 @@
+"""工作流模块测试：发布开关、可靠 ACK 边界与稳定 message_id 去重。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from task_engine.network.messaging import Message
+
+from {{name}}.data.models import Record
+from {{name}}.data.store import Store
+from {{name}}.input.subscriber import Subscriber
+from {{name}}.output import publisher as publisher_module
+from {{name}}.output.publisher import Publisher
+from {{name}}.services import runtime
+from {{name}}.workflow import get_pipeline
+from {{name}}.workflow.pipeline import Pipeline
+
+
+def test_complete_stores_record_and_exposes_payload() -> None:
+    pipeline = get_pipeline()
+
+    record = pipeline.complete("{{prefix}}_demo", {"value": 1})
+
+    assert pipeline.store.latest("{{prefix}}_demo") == record
+    assert record.to_payload()["payload"] == {"value": 1}
+    assert pipeline.status()["completed"] == 1
+
+
+def test_output_publish_switch_matches_carrier() -> None:
+    # process 载体（project / module）与引擎不共享总线，必须显式关闭发布
+    assert publisher_module.PUBLISH_OUTPUT is {{publish_output}}
+
+
+def test_reliable_publisher_cannot_silently_skip_unavailable_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if runtime.settings().guarantee != "reliable":
+        pytest.skip("仅 reliable 生成形态启用此检查")
+    publisher = Publisher()
+    monkeypatch.setattr(publisher._message_bus, "can_publish", lambda _topic: False)
+    with pytest.raises(RuntimeError, match="可靠输出通路不可用"):
+        publisher.publish(Record.from_payload("{{prefix}}_demo", {"value": 1}))
+
+
+class _ReliableSubscriber(Subscriber):
+    """可控的可靠订阅：只在 handler 成功返回后记录 ACK。"""
+
+    def __init__(self, *messages: Message) -> None:
+        self._topic = "{{input_topic}}"
+        self._guarantee = "reliable"
+        self.messages = list(messages)
+        self.events: list[str] = []
+        self.acked: list[str] = []
+
+    def consume(self, handler: Callable[[Message], None]) -> int:
+        handled = 0
+        while self.messages:
+            message = self.messages.pop(0)
+            self.events.append("receive")
+            handler(message)
+            self.acked.append(message.message_id)
+            self.events.append("ack")
+            handled += 1
+        return handled
+
+    def poll(self) -> list[dict[str, Any]]:
+        raise AssertionError("reliable input must not be polled")
+
+    def status(self) -> dict[str, Any]:
+        return {"topic": self.topic, "acked": len(self.acked)}
+
+
+class _RecordingPublisher(Publisher):
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.records: list[Record] = []
+
+    def publish(self, record: Record) -> bool:
+        self.events.append("publish")
+        self.records.append(record)
+        return True
+
+    def status(self) -> dict[str, Any]:
+        return {"published": len(self.records)}
+
+
+def _reliable_pipeline(
+    *messages: Message,
+) -> tuple[Pipeline, _ReliableSubscriber, _RecordingPublisher]:
+    subscriber = _ReliableSubscriber(*messages)
+    publisher = _RecordingPublisher(subscriber.events)
+    return (
+        Pipeline(
+            subscriber=subscriber,
+            store=Store(),
+            publisher=publisher,
+        ),
+        subscriber,
+        publisher,
+    )
+
+
+def test_reliable_tick_completes_business_work_before_ack() -> None:
+    message = Message("{{input_topic}}", {"value": 7}, message_id="stable-7")
+    pipeline, subscriber, publisher = _reliable_pipeline(message)
+
+    def compute(records: list[Record]) -> dict[str, Any]:
+        subscriber.events.append("compute")
+        assert [record.payload for record in records] == [{"value": 7}]
+        return {"ok": True}
+
+    result = pipeline.run_cycle("{{prefix}}_demo", compute)
+
+    assert result.payload == {"ok": True}
+    assert subscriber.events == ["receive", "compute", "publish", "ack"]
+    assert subscriber.acked == ["stable-7"]
+    assert len(publisher.records) == 1
+    assert pipeline.store.snapshot()["count"] == 2
+
+
+def test_reliable_tick_duplicate_does_not_compute_or_publish_empty_result() -> None:
+    message = Message("{{input_topic}}", {"value": 10}, message_id="stable-10")
+    pipeline, subscriber, publisher = _reliable_pipeline(message)
+    compute_inputs: list[list[dict[str, Any]]] = []
+
+    def compute(records: list[Record]) -> dict[str, Any]:
+        compute_inputs.append([record.payload for record in records])
+        return {"ok": True}
+
+    first = pipeline.run_cycle("{{prefix}}_demo", compute)
+    subscriber.messages.append(message)
+    second = pipeline.run_cycle("{{prefix}}_demo", compute)
+
+    assert second == first
+    assert compute_inputs == [[{"value": 10}]]
+    assert len(publisher.records) == 1
+    assert subscriber.acked == ["stable-10", "stable-10"]
+    assert pipeline.status()["dedupe"]["duplicates"] == 1
+
+
+def test_reliable_output_failure_prevents_ack() -> None:
+    message = Message("{{input_topic}}", {"value": 11}, message_id="stable-11")
+    subscriber = _ReliableSubscriber(message)
+
+    class UnavailablePublisher(_RecordingPublisher):
+        def publish(self, record: Record) -> bool:
+            self.events.append("publish_failed")
+            raise RuntimeError("output unavailable")
+
+    publisher = UnavailablePublisher(subscriber.events)
+    pipeline = Pipeline(subscriber=subscriber, store=Store(), publisher=publisher)
+    with pytest.raises(RuntimeError, match="output unavailable"):
+        pipeline.run_cycle("{{prefix}}_demo", lambda _records: {"ok": True})
+
+    assert subscriber.events == ["receive", "publish_failed"]
+    assert subscriber.acked == []
+    assert pipeline.status()["dedupe"]["size"] == 0
+
+
+def test_reliable_business_failure_does_not_ack() -> None:
+    message = Message("{{input_topic}}", {"value": 8}, message_id="stable-8")
+    pipeline, subscriber, publisher = _reliable_pipeline(message)
+
+    def fail(_records: list[Record]) -> dict[str, Any]:
+        raise RuntimeError("business failed")
+
+    with pytest.raises(RuntimeError, match="business failed"):
+        pipeline.run_cycle("{{prefix}}_demo", fail)
+
+    assert subscriber.acked == []
+    assert publisher.records == []
+    # 输入已落库但 handler 失败，消息仍 pending，重投不会被去重集拦截。
+    assert pipeline.store.snapshot()["count"] == 1
+    assert pipeline.status()["dedupe"]["size"] == 0
+
+
+def test_stable_message_id_suppresses_in_process_redelivery() -> None:
+    message = Message("{{input_topic}}", {"value": 9}, message_id="stable-9")
+    pipeline, subscriber, publisher = _reliable_pipeline(message)
+    handled: list[dict[str, Any]] = []
+
+    def handle(payload: dict[str, Any]) -> dict[str, Any]:
+        handled.append(payload)
+        return {"ok": True}
+
+    assert pipeline.process("{{prefix}}_demo", handle) == 1
+    subscriber.messages.append(message)
+    assert pipeline.process("{{prefix}}_demo", handle) == 0
+
+    assert len(handled) == 1
+    assert handled[0]["payload"] == {"value": 9}
+    assert subscriber.acked == ["stable-9", "stable-9"]
+    assert len(publisher.records) == 1
+    assert pipeline.status()["dedupe"] == {
+        "duplicates": 1,
+        "size": 1,
+        "capacity": 1000,
+    }
+
+
+def test_reliable_subscriber_rejects_poll() -> None:
+    if runtime.settings().guarantee != "reliable":
+        pytest.skip("仅 reliable 生成形态启用此检查")
+    with pytest.raises(RuntimeError, match="consume"):
+        get_pipeline().subscriber.poll()

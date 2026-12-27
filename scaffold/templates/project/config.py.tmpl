@@ -15,11 +15,21 @@ DEFAULT_HTTP_PORT = {{http_port}}
 DEFAULT_API_PORT = {{api_port}}
 DEFAULT_RUNTIME_DIR = ".runtime"
 DEFAULT_TICK_INTERVAL = {{tick_interval}}
+DEFAULT_INPUT_TOPIC = "{{input_topic}}"
+DEFAULT_OUTPUT_TOPIC = "{{output_topic}}"
 {{engine_constants}}
 
 _ENV_STR = {
     "HTTP_HOST": "http_host",
     "RUNTIME_DIR": "runtime_dir",
+    "INPUT_TOPIC": "input_topic",
+    "OUTPUT_TOPIC": "output_topic",
+    "TRANSPORT": "transport",
+    "GUARANTEE": "guarantee",
+    "PUB_ADDRESS": "pub_address",
+    "SUB_ADDRESS": "sub_address",
+    "REDIS_URL": "redis_url",
+    "REDIS_GROUP": "redis_group",
 {{engine_env_str}}}
 _ENV_INT = {"HTTP_PORT": "http_port", "API_PORT": "api_port"}
 _ENV_FLOAT = {
@@ -36,6 +46,14 @@ class Settings:
     api_port: int = DEFAULT_API_PORT
     runtime_dir: str = DEFAULT_RUNTIME_DIR
     tick_interval: float = DEFAULT_TICK_INTERVAL
+    input_topic: str = DEFAULT_INPUT_TOPIC
+    output_topic: str = DEFAULT_OUTPUT_TOPIC
+    transport: str = "{{transport}}"
+    guarantee: str = "{{guarantee}}"
+    pub_address: str = "{{pub_address}}"
+    sub_address: str = "{{sub_address}}"
+    redis_url: str = "{{redis_url}}"
+    redis_group: str = "{{redis_group}}"
 
 {{engine_fields}}    def __post_init__(self) -> None:
         if not self.http_host.strip():
@@ -52,6 +70,44 @@ class Settings:
             raise ValueError(
                 f"tick_interval must be in [0.1, 3600], got {self.tick_interval}"
             )
+        for name in ("input_topic", "output_topic"):
+            topic = getattr(self, name)
+            if not topic.strip():
+                raise ValueError(f"{name} must not be blank")
+            if any(char.isspace() for char in topic):
+                raise ValueError(f"{name} must not contain whitespace, got {topic!r}")
+        if self.input_topic.strip() == self.output_topic.strip():
+            raise ValueError("input_topic 与 output_topic 不能相同")
+        if self.transport not in ("local", "nng", "auto", "redis"):
+            raise ValueError(
+                f"transport must be local/nng/auto/redis, got {self.transport!r}"
+            )
+        if self.guarantee not in ("realtime", "reliable"):
+            raise ValueError(
+                f"guarantee must be realtime/reliable, got {self.guarantee!r}"
+            )
+        if self.guarantee == "reliable" and self.transport in ("local", "nng"):
+            raise ValueError("guarantee=reliable requires transport=auto or redis")
+        needs_nng = self.transport == "nng" or (
+            self.transport == "auto" and self.guarantee == "realtime"
+        )
+        if needs_nng:
+            for name in ("pub_address", "sub_address"):
+                address = getattr(self, name).strip()
+                if address and "://" not in address:
+                    raise ValueError(f"{name} needs a scheme, got {address!r}")
+            if not (self.pub_address.strip() or self.sub_address.strip()):
+                raise ValueError(
+                    "transport=nng or auto+realtime needs pub_address or sub_address"
+                )
+        needs_redis = self.transport == "redis" or (
+            self.transport == "auto" and self.guarantee == "reliable"
+        )
+        redis_url = self.redis_url.strip()
+        if needs_redis and not redis_url:
+            raise ValueError("transport=redis or auto+reliable requires redis_url")
+        if redis_url and not redis_url.startswith(("redis://", "rediss://")):
+            raise ValueError("redis_url must use redis:// or rediss://")
 
 {{engine_validation}}
 def from_env(environ: Mapping[str, str] | None = None) -> Settings:
@@ -90,6 +146,14 @@ def with_overrides(
     http_port: int | None = None,
     api_port: int | None = None,
     tick_interval: float | None = None,
+    input_topic: str | None = None,
+    output_topic: str | None = None,
+    transport: str | None = None,
+    guarantee: str | None = None,
+    pub_address: str | None = None,
+    sub_address: str | None = None,
+    redis_url: str | None = None,
+    redis_group: str | None = None,
 ) -> Settings:
     """命令行覆盖：只有显式传入（非 None）的字段才生效。"""
     interval = settings.tick_interval if tick_interval is None else tick_interval
@@ -99,4 +163,12 @@ def with_overrides(
         api_port=settings.api_port if api_port is None else api_port,
         runtime_dir=settings.runtime_dir,
         tick_interval=interval,
+        input_topic=settings.input_topic if input_topic is None else input_topic,
+        output_topic=settings.output_topic if output_topic is None else output_topic,
+        transport=settings.transport if transport is None else transport,
+        guarantee=settings.guarantee if guarantee is None else guarantee,
+        pub_address=settings.pub_address if pub_address is None else pub_address,
+        sub_address=settings.sub_address if sub_address is None else sub_address,
+        redis_url=settings.redis_url if redis_url is None else redis_url,
+        redis_group=settings.redis_group if redis_group is None else redis_group,
     )

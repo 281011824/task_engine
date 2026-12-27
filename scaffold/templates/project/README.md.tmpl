@@ -2,7 +2,7 @@
 
 {{description}}
 
-本目录由 `task_engine.cli new-project` 生成（execution = `{{execution}}`）。
+本目录由 `{{create_command}}` 生成（kind = `{{resource}}`，execution = `{{execution}}`）。
 
 {{execution_note}}
 
@@ -14,27 +14,71 @@
 
 | 路径 | 职责 |
 |---|---|
+| `{{config_name}}` | 配置参数文件（创建后仅它和 `scaffold.py` 存在） |
+| `scaffold.py` | 生成入口：`python3 scaffold.py init` 按配置生成代码 |
 | `config.py` | 唯一配置源（`Settings`），环境变量前缀 `{{env_prefix}}` |
 {{app_row}}
 | `__main__.py` | `python -m {{name}}` 入口 |
-| `tasks/` | 任务层：`ThreadService` 子类 + 基类 |
-| `services/` | 运行时层：配置单例、计数、健康判定 |
+| `input/` | 输入订阅模块：输入主题订阅与事件拉取 |
+| `services/` | 服务模块：配置单例、健康判定、总线原语 |
+| `data/` | 数据模块：记录模型与有界存储 |
+| `tasks/` | 任务模块：`ThreadService` 子类 + 基类 |
+| `workflow/` | 工作流模块：输入 → 落库 → 输出发布的编排 |
+| `output/` | 输出发布模块：输出主题发布（含发布开关） |
 | `tests/` | 不需要引擎即可运行的用例 |
 | `scripts/` | `smoke.py` 自动验收 |
-| `project.cfg` | 生成时的生效参数（可复制改后重新生成） |
 
-任务清单（{{mode}} 模式）：
+层次约束：`tasks` 只做业务计算、`workflow` 只做编排、`data` 只做模型与存取、
+`input` / `output` 只碰消息边界；跨层调用一律经过 `workflow`，不要互相直连。
+
+任务清单（{{mode}} 模式，任务载体 `{{task_carrier}}`）：
 
 {{task_bullets}}
 
 ## 新增一个任务
 
-1. 在 `tasks/` 下复制一个已有任务文件，改类名与 `name`（**必须全局唯一**）；
-2. 类名/module 名保持 `xxx_task.py` + `XxxTask` 风格；
-3. 跑 `make check`，再 `make up`。
+1. 在 `tasks/` 下复制 `demo_task.py`，改类名与 `name`（**必须全局唯一**）；
+2. 实现 `tick(records)`（tick 模式）或 `step()` / `handle()`（streaming 模式）：
+   `records` 是本轮从输入主题拉到的记录，返回值会被 `workflow` 落库并发布；
+3. 类名/module 名保持 `xxx_task.py` + `XxxTask` 风格；
+4. 跑 `make mount-check` 自检，再 `make up` 或 `python3 scaffold.py mount`。
 
 > ⚠️ `tasks/__init__.py` 不要 import 任务类：引擎用 `obj.__module__ == mod.__name__`
 > 判断归属，import 进来会导致漏发现。
+
+## 自定义服务
+
+服务是「无业务编排的纯能力」，放在 `services/`：
+
+1. 新建 `services/<名字>.py`，只做计算/校验/外部客户端封装，**不要订阅或发布消息**；
+2. 需要共享时用模块级单例 + `get_xxx()`，并给测试提供 `reset_xxx()`（参考 `services/policy.py`）；
+3. 任务里 `from {{name}}.services.<名字> import get_xxx` 直接用；服务不会被引擎自动发现，边界更清晰。
+
+## 工作流（组装任务与服务）
+
+`workflow/pipeline.py` 是唯一编排点，一轮流程固定为「输入 → 计算 → 数据 → 输出」：
+
+```python
+pipeline = get_pipeline()
+records = pipeline.consume(task)                   # ① 输入订阅
+payload = pipeline.complete(task, compute(records))  # ②计算 → ③落库 → ④发布
+# 或一步：record = pipeline.run_cycle(task, compute)
+```
+
+需要改动处理顺序（聚合、批量、失败重试策略）时只改 `Pipeline`，任务代码不动。
+初始 `demo_task.py` 与 `pipeline.run_cycle` 已带可运行的 demo 与注释。
+
+## 挂载与自检
+
+| 命令 | 说明 |
+|---|---|
+| `python3 scaffold.py check` | 只导入任务包并列服务/载体，不启动（排查“挂不上”的第一站） |
+| `python3 scaffold.py mount` | inline：启动引擎并挂载（自动补 `PYTHONPATH` 与 `--tasks-package`） |
+| `python3 scaffold.py mount`（project） | 运行外部执行入口，注册到已运行的引擎 |
+| `make mount-check` / `make mount` / `make up` | 等价快捷方式 |
+
+inline 资源（module/task）必须由**承载它们的引擎进程**导入，无法热插到已在运行的引擎；
+换包后需重启引擎（`make down && make up`）。project 是外部进程，可随时挂到已运行引擎。
 
 ## 配置
 
@@ -43,7 +87,20 @@
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
 | `{{env_prefix}}TICK_INTERVAL` | `{{tick_interval}}` | 执行周期（秒，≥0.1） |
+| `{{env_prefix}}INPUT_TOPIC` | `{{input_topic}}` | 输入订阅消息名 |
+| `{{env_prefix}}OUTPUT_TOPIC` | `{{output_topic}}` | 输出消息名 |
 {{config_extra_rows}}
+
+## 消息
+
+| 方向 | 配置项 | 生效值 |
+|---|---|---|
+| 输入订阅 | `[messages] input` | `{{input_topic}}` |
+| 输出发布 | `[messages] output` | `{{output_topic}}` |
+
+tick 任务每轮把结果交给 `workflow`，由它落库并发布到输出消息；streaming 任务持续消费输入消息。
+消息走引擎的进程内事件总线：`process` 载体的资源（project / module）总线只在本进程可见，
+因此生成时会关闭输出发布（见 `output/publisher.py` 的 `PUBLISH_OUTPUT`）。
 
 ## 观测
 

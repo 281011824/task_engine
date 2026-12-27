@@ -67,6 +67,7 @@ class Extension:
     """业务扩展基类；默认实现全部为空，按需覆盖。"""
 
     name = "extension"
+    required = False  # True：启动失败时引擎必须拒绝启动，禁止静默降级
 
     def register_cli(self, parser: argparse.ArgumentParser) -> None:
         """注册本业务自己的命令行参数。"""
