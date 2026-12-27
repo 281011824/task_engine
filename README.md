@@ -2315,16 +2315,16 @@ task_engine/tests/audit/
 | `make audit-gate` | quick | **report-only**，产出对比表；指标失败不阻塞，基础设施错误退出 2 | ~40s |
 | `make audit-gate-full` | full | report-only，对比表写入 `/tmp/task_engine_audit_gate.json` | ~90s |
 | `make audit-gate-strict` | full ×3 | `--strict --strict-jitter --with-redis --forbid-skip --repeat 3`：关键阈值、真实 Redis、SKIP 或抖动失败均退出非零 | ~5min |
-| `make quality-gate` | 全量 | Ruff lint + core 类型门禁 + audit mypy + 全量 pytest；金融/核心测试 SKIP 即失败 | ~2min |
+| `make quality-gate` | 全量 | Ruff lint + Ruff format + core 类型门禁 + audit mypy + 全量 pytest；金融/核心测试 SKIP 即失败 | ~2min |
 | `make gate` | 全量 + full ×3 | 与 CI 唯一 required 状态一致：`quality-gate` 后接 `audit-gate-strict` | 依环境 |
 | `python3 tests/audit/run_gate.py --from DIR` | — | 复用既有测量 JSON，只跑对比逻辑（秒级） | <1s |
 | `python3 tests/audit/run_gate.py --write-baseline GATE_JSON` | — | 用既有门禁产物回填 `baseline`（`threshold` 不动） | <1s |
 | `AUDIT_REDIS_URL=... python3 tests/audit/run_gate.py --with-redis` | full | 附带真实 Redis Pub/Sub 与 XADD 测量 | +15s |
-| `make type-gate` | core 目录 | mypy **增量**门禁：对比 [`scripts/type_baseline.json`](scripts/type_baseline.json)，新增类型错误即退出 1；修完用 `--update` 收紧基线 | ~3s |
+| `make type-gate` | core 目录 | mypy 门禁：当前 [`scripts/type_baseline.json`](scripts/type_baseline.json) 为 `{}`，**任何 core 类型错误均退出 1**；其他生产模块类型债由 `Q-P1-03` 继续跟踪 | ~3s |
 
 `quality-gate` 必须设置 `TASK_ENGINE_TEST_REDIS_URL`；`audit-gate-strict` 还必须设置 `AUDIT_REDIS_URL`。缺少真实 Redis 或出现金融 SKIP 均不能用退出码 0 冒充验证完成。
 
-门禁**不需要 pytest / 不连业务库**；除 `bench_redis.py` 外也不连 Redis（`redis_url` 指向 `127.0.0.1:1`，只构造不连接）。
+单独的 `run_gate.py` 性能门禁不需要 pytest、不连业务库；除 `bench_redis.py` 外也不连 Redis（`redis_url` 指向 `127.0.0.1:1`，只构造不连接）。`quality_gate.py` 则必须运行 pytest 和真实 Redis，两者不要混用口径。
 
 ### 阈值口径
 
@@ -2417,15 +2417,17 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 
 | job | runner | 命令 | 作用 |
 |---|---|---|---|
-| `quality` | `ubuntu-latest` + Redis 7.2 service | `python scripts/quality_gate.py` | Ruff、类型与全量 pytest；除仓库外示例外，任何 SKIP 都失败 |
+| `quality` | `ubuntu-latest` + Redis 7.2 service | `python scripts/quality_gate.py` | Ruff lint、Ruff format、core 0 类型门禁、audit mypy 与全量 pytest；除仓库外示例外，任何 SKIP 都失败 |
 | `gate_perf` | `[self-hosted, perf]` + Redis 7.2 service | `--profile full --strict --strict-jitter --with-redis --forbid-skip --repeat 3` | 唯一有权判定 ±30% 抖动的环境；真实 Redis 指标也阻断 |
 | `gate` | `ubuntu-latest` | 检查两个上游 result 必须都是 `success` | 唯一应设为 branch protection required 的状态；上游失败/取消时它仍运行并失败 |
 
 执行 job 均不带 `continue-on-error`，日志写入 `$GITHUB_STEP_SUMMARY` 并上传 artifact。Redis 由隔离 service 提供，测试库为 db2，无需把业务 Redis 密码写入 CI。
 
+workflow 只监听 `pull_request` 与 `workflow_dispatch`：**推送 `main` 本身不会触发运行**。合并/发布凭证必须记录同一 commit 的 run URL，并确认 `quality`、`gate_perf` 与聚合 `gate` 全为 success；当前远端运行和 required 核验状态见 [`docs/financial-production-guidance.md`](docs/financial-production-guidance.md)。
+
 - 非 GitHub 平台：保持同一 `quality_gate.py` 与 full strict 命令，并确保聚合结果在上游失败/取消时为失败。
-- `ruff check .` 覆盖全仓；`scripts/type_gate.py` 约束 `core` 增量类型错误，`python -m mypy` 另检查 `tests/audit`。
-- `ruff format` 的历史漂移由 `Q-P1-03` 单独治理，不在本项借机制绿灯；性能阈值失败也不通过调阈值消除。
+- `ruff check .` 与 `ruff format --check .` 覆盖全仓；`scripts/type_gate.py` 要求 core 0 类型错误，`python -m mypy` 另检查 `tests/audit`。
+- 格式漂移已清零并纳入强制门禁；其他生产模块的类型债继续由 `Q-P1-03` 跟踪，性能阈值失败也不得通过调阈值消除。
 
 ### 边界行为只记录、不改判
 
@@ -2519,8 +2521,8 @@ python3 tests/audit/run_gate.py --from /tmp/te_gate_xxx --out /tmp/gate.json
 python3 tests/audit/run_gate.py --write-baseline /tmp/task_engine_audit_gate.json
 ```
 
-回滚：门禁本体只新增 `tests/audit/`、`tests/test_audit_gate.py`、`pyproject.toml`（ruff/mypy 配置）与 `.github/workflows/audit-gate.yml`，**不改生产代码**。
-全部删除并移除 Makefile 的 3 个 `audit-gate*` 目标即可完全回退；由于默认 report-only，即使保留也不会阻塞合并。
+回滚：门禁本体最初只新增 `tests/audit/`、`tests/test_audit_gate.py`、`pyproject.toml`（ruff/mypy 配置）与 `.github/workflows/audit-gate.yml`，不改生产代码。
+当前强制 CI 已依赖这些文件，不能再靠删除 Makefile 目标或保留默认 report-only 绕过合并门禁。回滚必须同时评审并回退 workflow 与 branch protection 的 required 设置，且金融生产 NO-GO 状态不得随工具回退而解除。
 
 ---
 

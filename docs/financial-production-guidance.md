@@ -45,12 +45,14 @@ export TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2"
 
 当前基线（2026-12-27 最后一次实测，BATCH-24 后）：**670 collected / 670 passed / 0 skipped**，统一 `quality_gate.py` 通过，Ruff lint 与 **174 文件格式检查**通过，core 类型门禁 **0 errors / 0 files**，audit mypy 8 文件通过。生产包（排除 tests）尚有 **330 errors / 33 files**，不属于已清零范围。收集数请用 `pytest --collect-only` 核对（BATCH-19/20/21/22/23 的快照分别为 637/643/656/660/669 passed；本批新增 1 个格式门禁回归用例；口径以收集总数为准）。
 
+当前已推送源码锚点为 **`5b7f578`（origin/main 一致）**；它只标识源码，不表示真实 CI 已通过，也不把历史演练证据自动重绑定到该提交。BATCH-26 仅同步开发文档与当前状态，不改变上述最近全量测试基线；实际 HEAD/工作树仍以 `git rev-parse HEAD` 和 `git status --short` 为准。
+
 ### 0.2 当前状态一屏速览
 
 | 维度 | 现状 |
 |---|---|
 | 准入结论 | **NO-GO**；开发缺口只剩 `D-P0-01`（RPO 未定档），其余 P0 为 `CLOSED-PENDING-REVIEW`，未经人工复核不得转 `CLOSED` |
-| 已完成批次 | BATCH-0/1/2A/2B/2C/3A/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25（验收记录见 §6；§6 内各批数字是**当时快照**，当前状态以 §0.2/§5.2 为准） |
+| 已完成批次 | BATCH-0/1/2A/2B/2C/3A/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26（验收记录见 §6；§6 内各批数字是**当时快照**，当前状态以 §0.2/§5.2 为准） |
 | 未关闭 P0 | `D-P0-01` 仍 **OPEN**：代码侧已 `synchronous=FULL` + WAL，但 RPO 未定档、掉电窗口未量化，需业务签字；其余 P0 均为 `CLOSED-PENDING-REVIEW`（`M-P0-03` 见 §6.14，`S-P0-01`/`DR-P0-01` 见 §6.3） |
 | 待人工复核 | §6.0.1 复核记录表（复核人 / 日期 / 证据哈希 / 结论），输入是 `manifest.json`；`PERF-P1-02`（607.6 msg/s，5 轮全部 ≥586）、`S-P0-01`、`DR-P0-01`、`M-P0-03`（`nng_inbox.json`）、`L-P1-01`/`L-P1-02`（BATCH-19）、`C-P1-01`（BATCH-20）、`O-P1-01`（BATCH-21）、`Q-P1-02`（BATCH-23，代码+回归测试）仍未复核；**`S-P1-02` 已于 2026-12-27 复核转 `CLOSED`**（结论限定“方法正确”，`git_dirty=true`） |
 | 下一步开发入口 | **P0 开发项只剩 `D-P0-01`**（RPO 定档，业务签字）；`PERF-P1-02`/`M-P0-03`/`S-P0-01`/`DR-P0-01` 待人工复核；**P1 仍有 4 项未关闭**：`Q-P1-03` 为 **IN PROGRESS**（core 已清零，生产包其余 330 errors/33 files 与制品冻结待做，§6.20），`R-P1-01`/`H-P1-01`/`PERF-P1-01` 为 OPEN；`Q-P1-02` 已整改待复核（§6.19）；`SEC-P1-01` 为 **PARTIAL**（统一脱敏+泄露测试已完成，Secret 后端/轮换待做，§6.18）；`L-P1-01`/`L-P1-02`（§6.15）、`C-P1-01`（§6.16）与 `O-P1-01`（§6.17/§6.20）已整改待复核；三项业务参数待批准（审计保留月数、WORM 介质、销毁审批流） |
@@ -252,8 +254,8 @@ inbox 接入真实消费链路（Redis 任务入口）              ← BATCH-2C
 | C-P1-01 | 外部控制指令拉取即清空，无 ACK/执行结果 | **CLOSED-PENDING-REVIEW / BATCH-20** | `command_id` + TTL + 未 ACK 同 ID 重投 + 首次 ACK 固定结果 + 结果查询 + enqueue/deliver/ack 审计；同 ID 提交/ACK 幂等，失败结果必须有 error。真实脚手架挂载验证 pause 执行与 ACK；引擎重启持久化不在本项承诺内（§6.16） |
 | O-P1-01 | 消息控制面未统一接入所有 project 数据面，聚合可能重复 | **CLOSED-PENDING-REVIEW / BATCH-21（BATCH-24 补强）** | 数据面指标随租约心跳上报（`generation` + 紧凑 `channels`）；聚合键为「实例 + 代际 + topic」，`totals` 只对唯一键求和并给出 `sources`；旧代际 409、缺代际/非法上报 400，重复键或非法上报使 `complete=false`。控制面 `GET /api/v1/messaging[/instances]` 统一展示；真实 project 进程已端到端验证（§6.17）；BATCH-24 复核专项 21 passed 并清零数据面模块 4 个包级类型错误，仍待人工复核（§6.20） |
 | Q-P1-01 | 类型门禁在 mypy 缺失/空输出时可能假绿 | **CLOSED / BATCH-1** | 工具失败非零退出、空报告失败、回归退出码有测试（验收记录见 §6） |
-| Q-P1-02 | CI 性能/类型 report-only，全量测试未形成统一强制门禁 | **CLOSED-PENDING-REVIEW / BATCH-23（BATCH-25 补强）** | `quality_gate.py` 统一阻断 Ruff/格式/类型/全量 pytest；除仓库外非金融示例外 SKIP 即失败。CI 两个执行 job 均取消 `continue-on-error`，full 性能启用真实 Redis + strict + forbid-skip，唯一 `gate` 聚合状态在上游失败/取消时也失败。BATCH-25 补验 strict/jitter/repeat 与聚合条件，专项 45 passed；但远端 main 尚未包含这些改动、Actions 运行数为 0，required 设置因需认证而未核验，仍待真实 CI 与人工复核（§6.19/§6.21） |
-| Q-P1-03 | 全量类型错误 286 个、格式偏差（BATCH-23 实测 28 个文件）；本机运行期配置未冻结导致证据与制品不一致 | **IN PROGRESS / BATCH-24** | 已完成：28 个格式漂移文件清零并纳入强制门禁；core 69/11 → **0/0** 且 baseline 收紧为 `{}`；数据面模块 4 个包级类型错误清零。未完成：生产包（排除 tests）仍有 **330 errors / 33 files**；干净提交、运行配置冻结与唯一制品绑定未达成，证据不得声明绑定已发布版本（§6.20） |
+| Q-P1-02 | CI 性能/类型 report-only，全量测试未形成统一强制门禁 | **CLOSED-PENDING-REVIEW / BATCH-23（BATCH-25/26 补强）** | `quality_gate.py` 统一阻断 Ruff/格式/类型/全量 pytest；CI 两个执行 job 均取消 `continue-on-error`，full 性能启用真实 Redis + strict + forbid-skip，唯一 `gate` 聚合状态在上游失败/取消时也失败。源码 `5b7f578` 已推送 origin/main，但 workflow 仅监听 PR/手动 dispatch，推送后 Actions 仍为 0，required 设置因需认证而未核验；必须取得同一 commit 的真实 CI 与管理员证据后再人工复核（§6.19/§6.21/§6.22） |
+| Q-P1-03 | 全量类型错误 286 个、格式偏差（BATCH-23 实测 28 个文件）；本机运行期配置未冻结导致证据与制品不一致 | **IN PROGRESS / BATCH-24（BATCH-26 文档同步）** | 已完成：28 个格式漂移文件清零并纳入强制门禁；core 69/11 → **0/0** 且 baseline 收紧为 `{}`；数据面模块 4 个包级类型错误清零。未完成：生产包（排除 tests）仍有 **330 errors / 33 files**。源码已有 `5b7f578`，但历史证据仍绑定 `882e9ab`，干净工作树、运行配置冻结与唯一制品绑定尚未形成同一可复核快照，不得声明证据已绑定当前发布版本（§6.20/§6.22） |
 | R-P1-01 | 无锁依赖、SBOM、签名和唯一发布制品；工作树难绑定证据 | OPEN | 可复现构建、干净提交、制品摘要与灰度回滚 |
 | H-P1-01 | 无 AZ 反亲和、真实代码摘要和失败滚动自动回滚 | OPEN | 故障域调度、制品验真、滚动超时和回滚演练 |
 | SEC-P1-01 | 配置快照可能回显 Token/Redis URL 等敏感信息 | **PARTIAL / BATCH-22** | 已做**统一脱敏 + 泄露测试**：`GET /api/v1/config`、`/api/v1/panel/state`、`/api/v1/config/tasks/{name}` 与 `ConfigStore.snapshot()` 一律返回脱敏视图（token ⇒ `***`；连接串密码段 ⇒ `***`，保留协议/主机/用户名便于排障），面板「读-改-写」把 `***` 还原成原值。**未完成**：Secret 后端（`engine.json` 仍为 0640 明文）与密钥轮换流程（§6.18） |
@@ -1382,6 +1384,36 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 3. 真实 CI 与 required 证据齐备后，仍需人工在 §6.0.1 填写复核记录。`Q-P1-02` 本批继续保持 **CLOSED-PENDING-REVIEW**，没有转 `CLOSED`。
 4. GO 仍为 **NO-GO**；本批未替业务签字，未新增或重跑演练 JSON，既有 16 文件证据清单仍需保持原哈希。
 
+### 6.22 BATCH-26：开发文档与已推送源码/CI 状态同步（2026-12-27）
+
+#### 一、源码与远端事实
+
+- 用户明确授权后，BATCH-0 至 BATCH-25 的 152 个文件已提交为 **`5b7f578136123320259b32d96713dbc40a5ff106`**（`feat(prod-readiness): harden financial task engine and quality gates`）并普通推送到 `origin/main`；未强推、未跳过钩子。本地基准输出 `--jobs` 未纳入提交。
+- 推送后再次读取 `origin/main`，与上述提交一致。它证明源码已有可定位锚点，**不等于**历史证据、干净工作树、运行配置或唯一发布制品已经完成绑定。
+- 推送后再次查询 Actions，仍为 `total_count=0`。原因是 workflow 只监听 `pull_request` 与 `workflow_dispatch`，不监听 `push`；这次 main 推送没有自动产生质量或性能运行记录。branch protection 仍需管理员认证核验，不能由源码推送推断 required 已设置。
+
+#### 二、开发文档同步
+
+| 文档 | 当前化内容 |
+|---|---|
+| 根 `README.md` | `quality-gate` 明确包含 Ruff format；core 类型基线为 0；区分性能 `run_gate.py` 与全量 `quality_gate.py`；删除“格式债仍未治理”的过期现状；补充 PR/dispatch 触发与 run URL 要求 |
+| `docs/README.md` | 增加当前统一门禁、670 passed 最近基线、full strict 与真实 CI 凭证入口，链接本台账本节 |
+| `docs/STRUCTURE.md` | 脚本职责补入 `quality_gate.py` 与 `drill/`；验证命令统一为真实 Redis + quality gate + full strict，明确本地 quick 和 main 推送不能替代 CI |
+| `docs/deployment_checklist.md` | 格式检查独立列出；core 零基线禁止用 `--update` 接纳新错误；部署前需三个 CI job 全 success，main 推送不算 CI 通过 |
+| 本台账 | 更新当前源码锚点、Q-P1-02/Q-P1-03 边界和证据索引；BATCH-25 的远端状态保留为当时历史快照，不改写历史 |
+
+#### 三、文档与静态验证
+
+- 5 份变更文档的本地 Markdown 链接检查通过；`git diff --check` 通过，最终差异仅为这 5 个文档和未跟踪的既有 `--jobs`。
+- `test_go_readiness.py + test_quality_gate.py`：**16 passed**；Ruff lint、174 文件格式、core 0 类型门禁与 audit mypy 8 文件均通过。本批未重跑全量 pytest，最近全量仍为 BATCH-24 的 670 passed。
+- `evidence_manifest.py --verify` 通过：16 文件，manifest 仍指向 `882e9ab`；未生成新证据或篡改历史哈希。
+
+#### 四、未改变的状态与证据边界
+
+1. `Q-P1-02` 继续 **CLOSED-PENDING-REVIEW**：远端已有源码，但没有真实 CI run 和 required 核验证据，不得转 `CLOSED`。下一步是在同一 commit 上发起 PR 或手动 dispatch，取得 `quality`、`gate_perf`、聚合 `gate` 全 success 的 run URL 与制品。
+2. `Q-P1-03` 继续 **IN PROGRESS**：其他生产模块 330 errors/33 files 未清理；`manifest.json` 仍记录旧证据提交 `882e9ab`，本批不重跑演练、不重写证据、不宣称已绑定 `5b7f578`。
+3. 本批只改现有文档，不新增概念或文件，不改变生产代码、测试数量、性能阈值和 GO 门禁。GO 仍为 **NO-GO**，人工复核与业务签字不得由文档同步替代。
+
 ## 7. 调度整改契约
 
 | 项目 | BATCH-1 约定 | BATCH-3A 后 |
@@ -1449,7 +1481,7 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 - 配置/连接串脱敏（BATCH-22 后）：`auth_token`、`coordination.redis_url` 密码段、任务 `params` 中的 token 在快照与三个 HTTP 读接口一律显示为 `***`（协议/用户名/主机保留）；面板「读-改-写」把 `***` 还原为原值。证据：`tests/test_config.py`（2 例）、`tests/test_security_rbac_approval.py`（1 例）、`tests/test_panel.py`（真实 HTTP 1 例）+ 全量 **660 passed / 662 collected**；本地文件仍 0640 明文，Secret 后端与轮换未落地（`SEC-P1-01` 仍为 PARTIAL）。
 - 统一强制质量门禁（BATCH-23 后）：`quality_gate.py` 实跑 Ruff lint、core 类型、audit mypy 与全量 pytest；**669 passed / 0 skipped**，金融/核心 SKIP 由 JUnit 检出并非零退出。CI 移除 report-only，full 性能启用真实 Redis + strict + forbid-skip，唯一 `gate` 聚合状态 fail-closed。quick 诊断另有 2 项阈值 FAIL（未调阈值）；真实 required 设置与 full CI 运行待复核。证据：`tests/test_quality_gate.py`（5 例）、`tests/test_audit_gate.py`（2 个新增例）、两个 Redis 6.0 有效断言 + 全量输出；未新增演练 JSON，`manifest.json` 仍 16 文件。
 - 数据面复核与质量债清理（BATCH-24 后）：O 数据面/HTTP/真实 project 挂载专项 **21 passed**，`dataplane.py` 包级 mypy 0 errors；28 个格式漂移文件已清理并纳入统一门禁，core **0 errors / 35 files**、baseline `{}`。全量 **670 passed / 0 skipped**，Ruff lint、174 文件格式、audit mypy 均通过。生产包（排除 tests）仍 **330 errors / 33 files**，Q-P1-03 保持 IN PROGRESS；未新增演练 JSON，`manifest.json` 仍 16 文件。
-- CI 契约与远端可验证性（BATCH-25 后）：本地新增 full strict/jitter/repeat 和最终 success 聚合的精确断言，专项 **45 passed**，相关 lint/格式通过；远端 `origin/main=aeb6eb0`，尚未包含当前门禁改动，Actions `total_count=0`，branch protection 读取返回 401，故真实 CI 与 required 设置均无通过证据。Q-P1-02 仍待复核，未新增演练 JSON。
+- CI 契约与远端可验证性（BATCH-25/26 后）：本地新增 full strict/jitter/repeat 和最终 success 聚合的精确断言，专项 **45 passed**，相关 lint/格式通过。源码 `5b7f578` 已推送并与 origin/main 一致；workflow 仅监听 PR/手动 dispatch，推送后 Actions 仍 `total_count=0`，branch protection 读取仍需认证，故真实 CI 与 required 设置均无通过证据。Q-P1-02 仍待复核；开发文档已同步这些边界，未新增演练 JSON。
 - 演练脚本回归（BATCH-8/16/17/18 后）：`tests/test_drill_scripts.py` **10 个用例**覆盖 9 个演练/基准脚本 + 清单篡改检测；带真实 Redis 时 10 passed，无 Redis 时 2 skip。
 - 本地备份恢复：新路径可恢复 pending job；异地、协调状态恢复与真实 RTO/RPO **仍未验证**（BATCH-5 只做了单机同目录拷贝骨架）。
 - 静态质量：BATCH-24 后 core 类型门禁为 **0 errors / 35 source files**，`type_baseline.json={}`，Ruff lint 与 174 文件格式检查通过；生产包（排除 tests）另测 **330 errors / 33 files / 143 checked**，继续由 Q-P1-03 跟踪。BATCH-0 的“全量 Mypy 286 错误/32 文件”是旧口径，不能与当前包级数字直接作同范围比较。公共函数 docstring 约 29.8%，参数/返回标注率约 93.1%（后两项为历史快照，本批未重测）。

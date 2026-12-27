@@ -108,7 +108,7 @@ task_engine/
 | 内容 | 示例 |
 |------|------|
 | 运维脚本 | `db_maintenance.py`（WAL checkpoint + 一致性备份） |
-| 质量门禁 | `type_gate.py`（core 目录 mypy 增量门禁，基线 `type_baseline.json`） |
+| 质量门禁 | `quality_gate.py`（lint + format + 类型 + 全量 pytest）、`type_gate.py`（core 零基线）、`drill/`（演练与证据清单） |
 | 跨平台演示 / 联调 | `nng_cross_platform_server.py`、`windows_nng_producer.py` |
 | 状态面板 | `monitor.py` |
 | 部署模板 | `deploy/task-engine.service.example`（systemd，`Type=notify` + `WatchdogSec=60`） |
@@ -261,9 +261,13 @@ from task_engine.network.http import sse
 
 ```bash
 cd task_engine
-PYTHONPATH=.. python -m pytest tests/ -q          # 全量单测
-PYTHONPATH=.. python tests/audit/run_gate.py --profile quick   # SLO 门禁
-ruff check . && ruff format --check .             # 代码质量
-mypy                                              # tests/audit 类型检查
+export TASK_ENGINE_TEST_REDIS_URL='redis://:<password>@127.0.0.1:6379/2'
+export AUDIT_REDIS_URL="$TASK_ENGINE_TEST_REDIS_URL"
+PYTHONPATH=.. python scripts/quality_gate.py       # lint + format + core 0 类型 + audit mypy + 全量 pytest
+PYTHONPATH=.. python tests/audit/run_gate.py --profile quick   # 本地 SLO 诊断（report-only）
+make audit-gate-strict                            # full ×3 + 真实 Redis + forbid-skip
 make compileall                                   # 语法快速校验
 ```
+
+合并/发布以真实 CI 的 `quality`、`gate_perf` 和聚合 `Required quality gate` 为准；
+本地 quick/report-only、单独 pytest 或推送 main 都不能替代该证据。

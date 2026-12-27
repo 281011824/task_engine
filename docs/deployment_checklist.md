@@ -18,12 +18,15 @@ cd $ENGINE
 | # | 检查项 | 命令 | 通过标准 |
 |---|---|---|---|
 | 1.1 | Lint | `$PY -m ruff check .` | `All checks passed!` |
-| 1.2 | 统一质量门禁 | `TASK_ENGINE_TEST_REDIS_URL=... $PY scripts/quality_gate.py` | 退出码 0；0 failed，金融/核心测试不得 skip |
-| 1.3 | 类型门禁（core 增量） | `$PY scripts/type_gate.py` | 退出码 0，无 `✗` 行 |
-| 1.4 | 审计脚本类型 | `$PY -m mypy` | `Success: no issues found` |
-| 1.5 | 语法编译 | `$PY -m compileall -q core network tasks run.py cli.py` | 无输出 |
+| 1.2 | 格式 | `$PY -m ruff format --check .` | 没有文件需要重排 |
+| 1.3 | 统一质量门禁 | `TASK_ENGINE_TEST_REDIS_URL=... $PY scripts/quality_gate.py` | 退出码 0；lint、格式、类型与全量 pytest 全绿，金融/核心测试不得 skip |
+| 1.4 | 类型门禁（core 零基线） | `$PY scripts/type_gate.py` | `mypy core: 0 errors / 0 files (baseline 0)`；任何新增错误均失败 |
+| 1.5 | 审计脚本类型 | `$PY -m mypy` | `Success: no issues found` |
+| 1.6 | 语法编译 | `$PY -m compileall -q core network tasks run.py cli.py` | 无输出 |
 
-> 类型门禁只卡"新增错误"：基线在 `scripts/type_baseline.json`。修掉历史错误后可 `python scripts/type_gate.py --update` 收紧。
+> core 基线已收紧为 `scripts/type_baseline.json = {}`，不得用 `--update` 接纳新错误。其他生产模块类型债仍由金融台账 `Q-P1-03` 跟踪，不能把 core 清零写成全仓清零。
+>
+> 合并/发布还必须取得 `audit-gate` workflow 的真实运行证据：`quality`、`gate_perf` 与聚合 `Required quality gate` 均为 success。workflow 只监听 PR 和手动 dispatch，推送 main 不等于 CI 已通过；required 设置和当前状态按 [`financial-production-guidance.md`](financial-production-guidance.md) 复核。
 
 ---
 

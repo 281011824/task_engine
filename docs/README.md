@@ -28,6 +28,8 @@ task_engine 文档各有定位，互不替代：
 > **换设备续接开发**：直接跳到 [financial-production-guidance.md §0 换机续接指南](financial-production-guidance.md#0-换机续接指南先读这一节)。
 > 该节包含：五条命令恢复现场（全量测试 / Ruff / 类型门禁 / 9 个演练与基准脚本 + 证据清单）、当前状态一屏速览
 > （NO-GO 结论、已完成批次、待复核项、下一步入口）、目录与产物地图、不可回退的契约、以及换机易踩的三个坑。
+>
+> **当前开发门禁**：统一运行 `scripts/quality_gate.py`，覆盖 Ruff lint、Ruff format、core 0 类型、audit mypy 和全量 pytest；最近一次全量实测为 670 passed / 0 skipped。性能合并凭证另需 full ×3 strict。真实 CI 只认同一 commit 的 PR/手动 dispatch 运行记录，推送 main 或本地 report-only 均不算通过；最新状态见金融台账 §6.22。
 
 ---
 
