@@ -263,15 +263,17 @@ def _restore_redacted(payload: Any, current: Any) -> Any:
     if payload == REDACTED and isinstance(current, str):
         return current
     if isinstance(payload, dict):
-        base = current if isinstance(current, dict) else {}
+        dict_base = current if isinstance(current, dict) else {}
         return {
-            key: _restore_redacted(value, base.get(key))
+            key: _restore_redacted(value, dict_base.get(key))
             for key, value in payload.items()
         }
     if isinstance(payload, list):
-        base = current if isinstance(current, list) else []
+        list_base = current if isinstance(current, list) else []
         return [
-            _restore_redacted(value, base[index] if index < len(base) else None)
+            _restore_redacted(
+                value, list_base[index] if index < len(list_base) else None
+            )
             for index, value in enumerate(payload)
         ]
     return payload
@@ -580,7 +582,12 @@ class ConfigStore:
             for name in names:
                 service = live.get(name)
                 descriptor = desc_by.get(name)
-                cls = type(service) if service is not None else descriptor.cls
+                if service is not None:
+                    cls = type(service)
+                elif descriptor is not None:
+                    cls = descriptor.cls
+                else:
+                    continue
                 module = getattr(cls, "__module__", "")
                 execution = _declared_execution(cls)
                 source = (

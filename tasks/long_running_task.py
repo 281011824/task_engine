@@ -32,7 +32,7 @@ def _is_prime(n: int) -> bool:
     return True
 
 
-def _count_primes(limit: int, queue: mp.Queue) -> int:
+def _count_primes(limit: int, queue: mp.Queue) -> None:
     """子进程里跑：计算 2..limit 之间的素数个数。"""
     count = sum(1 for i in range(2, limit + 1) if _is_prime(i))
     queue.put(count)

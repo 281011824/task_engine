@@ -318,7 +318,9 @@ def drill_network_partition(output: dict[str, Any]) -> bool:
         metrics["stop_before_start_s"] = round(b_start - a_stop, 3)
 
         # 运行区间两两不重叠
-        intervals = [iv for iv in windows.snapshot() if iv[2] is not None]
+        intervals: list[tuple[str, float, float]] = [
+            (w, s, e) for (w, s, e) in windows.snapshot() if e is not None
+        ]
         intervals.sort(key=lambda iv: iv[1])
         for prev, nxt in zip(intervals, intervals[1:], strict=False):
             assert nxt[1] >= prev[2], f"运行区间重叠：{prev} 与 {nxt}"

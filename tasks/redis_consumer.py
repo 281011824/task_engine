@@ -89,6 +89,8 @@ class RedisConsumerTask(ThreadService):
     DEFAULT_STREAM = "task_engine:run_requests"
     DEFAULT_GROUP = "task-engine-grp"
     DEFAULT_RESULT_STREAM = "task_engine:results"
+    CLAIM_MIN_IDLE_MS = 60_000
+    CLAIM_SCAN_COUNT = 200
 
     def __init__(
         self,
@@ -105,12 +107,16 @@ class RedisConsumerTask(ThreadService):
         journal_group_commit_ms: float = 0.0,
         pipelined_commit: bool = False,
         ack_batch_size: int = 1,
+        result_maxlen: int | None = None,
+        dead_letter_maxlen: int | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
 
         # 无论有没有依赖，先把所有字段初始化 — 保证 stop() 不会炸
-        self._redis = None
+        self._redis: Any = None
+        self._init_error = ""
+        self._reclaim_mode = "unknown"
         self._redis_url = redis_url
         self._stream = stream or self.DEFAULT_STREAM
         self._group = group or self.DEFAULT_GROUP
@@ -118,6 +124,19 @@ class RedisConsumerTask(ThreadService):
         self._consumer_name = consumer_name or f"engine-{uuid.uuid4().hex[:8]}"
         self._block_ms = block_ms
         self._max_msg = max_messages_per_poll
+        for limit_name, limit_value in (
+            ("result_maxlen", result_maxlen),
+            ("dead_letter_maxlen", dead_letter_maxlen),
+        ):
+            if limit_value is not None and (
+                isinstance(limit_value, bool)
+                or not isinstance(limit_value, int)
+                or limit_value < 1
+            ):
+                raise ValueError(f"{limit_name} must be a positive int or None")
+        # 默认不携带 MAXLEN：未确认的结果/死信不允许被 XADD 盲裁剪（DATA-02）。
+        self._result_maxlen = result_maxlen
+        self._dead_letter_maxlen = dead_letter_maxlen
         self._journal: DeliveryJournal | None = None
         self._owns_journal = journal is None
         self._pipelined_commit = pipelined_commit
@@ -191,19 +210,132 @@ class RedisConsumerTask(ThreadService):
                 self._redis.xgroup_create(self._stream, self._group, mkstream=True)
             except redis.ResponseError:
                 pass  # group 已存在
+            # 能力预检 fail-closed：Redis 6.0 没有 XAUTOCLAIM，必须显式切到
+            # XPENDING+XCLAIM 等价回收路径；两者都不可用则启动失败。
+            self._init_reclaim_mode()
             self.logger.info(
-                "redis_consumer: connected %s, stream=%s, group=%s, consumer=%s",
+                "redis_consumer: connected %s, stream=%s, group=%s, consumer=%s, reclaim=%s",
                 redis_url,
                 self._stream,
                 self._group,
                 self._consumer_name,
+                self._reclaim_mode,
             )
         except Exception as exc:
+            self._init_error = str(exc)
             self.logger.error("redis_consumer: connect failed: %s", exc)
             self._redis = None
             if self._journal is not None and self._owns_journal:
                 self._journal.close()
                 self._journal = None
+
+    def _init_reclaim_mode(self) -> None:
+        """探测陈旧 PENDING 回收能力；任何未知错误都 fail-closed。"""
+        client = self._redis
+        if client is None:
+            raise RuntimeError("redis client is not connected")
+        try:
+            client.xautoclaim(
+                self._stream,
+                self._group,
+                self._consumer_name,
+                min_idle_time=self.CLAIM_MIN_IDLE_MS,
+                count=1,
+            )
+        except Exception as exc:
+            if "unknown command" not in str(exc).lower():
+                raise RuntimeError(
+                    f"XAUTOCLAIM capability probe failed: {exc}"
+                ) from exc
+            # Redis >= 5.0 具备 XPENDING_RANGE + XCLAIM，可作为 Redis 6.0 的等价回收路径
+            try:
+                client.xpending_range(self._stream, self._group, "-", "+", count=1)
+            except Exception as fallback_exc:
+                raise RuntimeError(
+                    "neither XAUTOCLAIM nor XPENDING/XCLAIM is available: "
+                    f"{fallback_exc}"
+                ) from fallback_exc
+            self._reclaim_mode = "xclaim"
+            self.logger.warning(
+                "redis_consumer: XAUTOCLAIM unavailable (Redis < 6.2); "
+                "falling back to XPENDING+XCLAIM stale-PENDING reclaim"
+            )
+        else:
+            self._reclaim_mode = "autoclaim"
+
+    def _claim_stale(self) -> None:
+        """回收空闲超过阈值的陈旧 PENDING；失败必须显式上抛而非静默跳过。"""
+        client = self._redis
+        if client is None:
+            raise TransientDeliveryError("redis client is not connected")
+        if self._reclaim_mode == "autoclaim":
+            try:
+                client.xautoclaim(
+                    self._stream,
+                    self._group,
+                    self._consumer_name,
+                    min_idle_time=self.CLAIM_MIN_IDLE_MS,
+                    count=50,
+                )
+            except Exception as exc:
+                raise TransientDeliveryError(f"XAUTOCLAIM failed: {exc}") from exc
+            return
+        if self._reclaim_mode == "xclaim":
+            self._claim_stale_with_xclaim()
+            return
+        raise TransientDeliveryError(
+            f"PENDING reclaim unavailable (mode={self._reclaim_mode})"
+        )
+
+    def _claim_stale_with_xclaim(self) -> None:
+        """Redis 6.0 兼容路径：扫描 XPENDING，按 idle 过滤后 XCLAIM 给当前 consumer。"""
+        client = self._redis
+        if client is None:
+            raise TransientDeliveryError("redis client is not connected")
+        try:
+            rows = client.xpending_range(
+                self._stream,
+                self._group,
+                "-",
+                "+",
+                count=self.CLAIM_SCAN_COUNT,
+            )
+        except Exception as exc:
+            raise TransientDeliveryError(f"XPENDING_RANGE failed: {exc}") from exc
+        ids: list[Any] = []
+        for row in rows or []:
+            if isinstance(row, dict):
+                mid = row.get("message_id", row.get("messageId"))
+                idle = row.get(
+                    "time_since_delivered",
+                    row.get("time_since_delivered_ms", 0),
+                )
+            else:
+                mid = row[0] if len(row) > 0 else None
+                idle = row[2] if len(row) > 2 else 0
+            idle_text = (
+                idle.decode("utf-8", "replace")
+                if isinstance(idle, (bytes, bytearray))
+                else str(idle)
+            )
+            try:
+                idle_ms = int(idle_text)
+            except ValueError:
+                idle_ms = 0
+            if mid is not None and idle_ms >= self.CLAIM_MIN_IDLE_MS:
+                ids.append(mid)
+        if not ids:
+            return
+        try:
+            client.xclaim(
+                self._stream,
+                self._group,
+                self._consumer_name,
+                self.CLAIM_MIN_IDLE_MS,
+                ids,
+            )
+        except Exception as exc:
+            raise TransientDeliveryError(f"XCLAIM failed: {exc}") from exc
 
     # ------------------------------------------------------------- 核心：消费 + 分发
     def run_once(self):
@@ -213,18 +345,9 @@ class RedisConsumerTask(ThreadService):
             time.sleep(1.0)
             return
 
-        # AF-09 fix: 每次 run_once 先轮转 PENDING 消息（空闲 60s 以上的转移到当前 consumer）
-        # 之前只在 stop() 里调 autoclaim(min_idle=3600_000) → 正常运行时 PENDING 消息等 1 小时
-        try:
-            self._redis.xautoclaim(
-                self._stream,
-                self._group,
-                self._consumer_name,
-                min_idle_time=60_000,  # 60 秒以上的 PENDING 就认领
-                count=50,
-            )
-        except Exception as exc:
-            self.logger.debug("redis_consumer: autoclaim skipped: %s", exc)
+        # 先轮转空闲超过阈值的陈旧 PENDING（多实例/重启后失联 consumer 的消息）。
+        # 失败会被 ThreadService 记录并按退避重试，不能 debug 吞掉后继续消费。
+        self._claim_stale()
 
         # ① 先回收本 consumer 名下的 PENDING（非阻塞；重启后未 ACK 的消息在这里补处理）
         pending = None
@@ -476,7 +599,14 @@ class RedisConsumerTask(ThreadService):
         }
 
     def _write_result(self, record: dict[str, Any], msg_id) -> None:
-        """结果回写到 result stream；失败不 ACK，由重投走 inbox 重放。"""
+        """结果回写到 result stream；失败不 ACK，由重投走 inbox 重放。
+
+        默认不携带 MAXLEN（DATA-02）：结果流被盲裁剪会让已执行任务的结果静默丢失；
+        如需容量上限必须由调用方显式传入并配套消费确认/归档策略。
+        """
+        kwargs: dict[str, Any] = {}
+        if self._result_maxlen is not None:
+            kwargs["maxlen"] = self._result_maxlen
         try:
             self._redis.xadd(
                 self._result_stream,
@@ -490,7 +620,7 @@ class RedisConsumerTask(ThreadService):
                     else json.dumps(record["result"], ensure_ascii=False),
                     "finished_at": record["finished_at"],
                 },
-                maxlen=10000,  # 结果 Stream 自动截断
+                **kwargs,
             )
         except Exception as exc:
             self.logger.error("redis_consumer: xadd result failed: %s", exc)
@@ -498,6 +628,9 @@ class RedisConsumerTask(ThreadService):
 
     def _dead_letter(self, msg_id, fields, exc) -> None:
         """M-1：把无法处理的消息写入死信 Stream，便于排查且不再重投。"""
+        kwargs: dict[str, Any] = {}
+        if self._dead_letter_maxlen is not None:
+            kwargs["maxlen"] = self._dead_letter_maxlen
         try:
             self._redis.xadd(
                 f"{self._stream}:dead",
@@ -511,7 +644,7 @@ class RedisConsumerTask(ThreadService):
                     "consumer": self._consumer_name,
                     "failed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 },
-                maxlen=1000,
+                **kwargs,
             )
         except Exception as dl_exc:
             self.logger.error("redis_consumer: dead-letter failed: %s", dl_exc)
@@ -531,6 +664,11 @@ class RedisConsumerTask(ThreadService):
         return self._redis is not None
 
     @property
+    def init_error(self) -> str:
+        """初始化失败原因（供启动日志明确暴露能力预检/连接错误）。"""
+        return self._init_error
+
+    @property
     def delivery(self) -> dict[str, Any]:
         """inbox 台账快照（含重放/跳过计数）；未启用时 enabled=False 显式暴露。"""
         snapshot: dict[str, Any] = {
@@ -540,7 +678,12 @@ class RedisConsumerTask(ThreadService):
             # 流水线里「已 complete 未 ACK」的条数与待合并 XACK 的条数
             "pending_ack": len(self._unconfirmed),
             "unacked_results": len(self._ready_ack_ids),
+            "reclaim_mode": self._reclaim_mode,
+            "result_maxlen": self._result_maxlen,
+            "dead_letter_maxlen": self._dead_letter_maxlen,
         }
+        if self._init_error:
+            snapshot["init_error"] = self._init_error
         if self._journal is not None:
             snapshot.update(self._journal.stats())
             snapshot["enabled"] = True
@@ -554,24 +697,29 @@ class RedisConsumerTask(ThreadService):
         return 0.0
 
     def stop(self) -> None:
-        """清理 PENDING（优雅关闭时更激进），并关闭自持的 inbox 台账。"""
+        """先停消费线程并确认退出，再排空待合并 ACK，最后关闭 Redis/台账。
+
+        原实现先 ``_drain_pending_ack`` 并关闭 Redis 再 ``super().stop()``：
+        消费线程可能仍在 run_once 里操作同一批 ``_unconfirmed``/``_ready_ack_ids``，
+        存在并发丢 ACK / 使用已关闭连接的竞态。
+        """
+        super().stop()
         if self._redis is not None:
-            # 流水线里「已 complete 未 ACK」的消息必须先确认，否则会留在 PENDING
+            # 线程退出后安全地补齐「已 complete 未 ACK」的消息
             try:
                 self._drain_pending_ack(flush=True)
             except TransientDeliveryError as exc:
                 self.logger.error("redis_consumer: pending ack on stop: %s", exc)
+            # 保留既有语义：优雅关闭时尝试回收陈旧 PENDING（Redis 6.0 走 XCLAIM 回退）
             try:
-                self._redis.xautoclaim(
-                    self._stream,
-                    self._group,
-                    self._consumer_name,
-                    min_idle_time=30_000,  # AF-09 fix: 原来 3600_000（1h）→ 30s，优雅关闭尽量认领
-                    count=100,
-                )
-            except Exception:
-                pass
-            self._redis.close()
+                self._claim_stale()
+            except TransientDeliveryError as exc:
+                self.logger.error("redis_consumer: reclaim on stop failed: %s", exc)
+            try:
+                self._redis.close()
+            except Exception as exc:
+                self.logger.error("redis_consumer: close failed: %s", exc)
+            self._redis = None
         if self._journal is not None:
             try:
                 self._last_delivery = dict(self._journal.stats())
@@ -580,4 +728,3 @@ class RedisConsumerTask(ThreadService):
             if self._owns_journal:
                 self._journal.close()
                 self._journal = None
-        super().stop()

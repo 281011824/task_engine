@@ -170,7 +170,10 @@ class SecurityGate:
                     principal.subject,
                 )
 
-        if method.upper() != "GET" or self._audit_reads:
+        # 读审计默认开启，但跳过面板 1s 轮询这类高频只读端点，避免 FULL fsync
+        # 被观测流量放大；敏感读（审计/配置/任务结果）仍保留审计。
+        read_audited = self._audit_reads and not path.startswith("/api/v1/panel/")
+        if method.upper() != "GET" or read_audited:
             self._audit.record(
                 actor=principal.subject,
                 roles=tuple(principal.roles),

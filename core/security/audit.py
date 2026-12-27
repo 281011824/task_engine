@@ -212,7 +212,18 @@ class AuditLog:
             log.warning("audit detail is not JSON-serializable (%s), storing repr", exc)
             text = json.dumps({"_unserializable": repr(safe)}, ensure_ascii=False)
         if len(text) > _MAX_DETAIL_CHARS:
-            text = text[:_MAX_DETAIL_CHARS] + ',"_truncated":true}'
+            # 截断后仍必须是合法 JSON，否则 events()/归档解析会直接失败；
+            # 用带原长度与预览的信封替代在字符串中途硬切。
+            preview_budget = max(0, _MAX_DETAIL_CHARS - 160)
+            text = json.dumps(
+                {
+                    "_truncated": True,
+                    "_original_chars": len(text),
+                    "_preview": text[:preview_budget],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
         return text
 
     # ------------------------------------------------------------- 校验
@@ -370,20 +381,29 @@ class AuditLog:
                 f"SELECT * FROM audit_events {where}ORDER BY seq DESC LIMIT ?",
                 params,
             ).fetchall()
-        return [
-            {
-                "seq": int(row["seq"]),
-                "ts": float(row["ts"]),
-                "actor": str(row["actor"]),
-                "roles": str(row["roles"]),
-                "action": str(row["action"]),
-                "target": str(row["target"]),
-                "outcome": str(row["outcome"]),
-                "detail": json.loads(str(row["detail_json"])),
-                "hash": str(row["hash"]),
-            }
-            for row in rows
-        ]
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            raw_detail = str(row["detail_json"])
+            try:
+                detail = json.loads(raw_detail)
+            except json.JSONDecodeError:
+                # 兼容旧版在字符串中间截断留下的非法 JSON：查询接口仍可读，
+                # 但显式标注损坏，哈希链原值保持不变供 verify_chain 判定。
+                detail = {"_invalid_json": True, "_preview": raw_detail[:500]}
+            events.append(
+                {
+                    "seq": int(row["seq"]),
+                    "ts": float(row["ts"]),
+                    "actor": str(row["actor"]),
+                    "roles": str(row["roles"]),
+                    "action": str(row["action"]),
+                    "target": str(row["target"]),
+                    "outcome": str(row["outcome"]),
+                    "detail": detail,
+                    "hash": str(row["hash"]),
+                }
+            )
+        return events
 
     def count(self) -> int:
         with self._lock:

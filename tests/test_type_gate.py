@@ -103,3 +103,36 @@ def test_baseline_not_exceeded_returns_zero(monkeypatch):
     monkeypatch.setattr(gate, "run_mypy", lambda: {"core/base.py": 1})
     monkeypatch.setattr(gate, "load_baseline", lambda: {"core/base.py": 1})
     assert gate.main([]) == 0
+
+
+def test_production_gate_fails_on_any_error(monkeypatch, capsys):
+    gate = _load_gate()
+    seen: list[str] = []
+
+    def fake_run(target: str) -> dict[str, int]:
+        seen.append(target)
+        return {"run.py": 1}
+
+    monkeypatch.setattr(gate, "run_mypy", fake_run)
+
+    assert gate.main(["--production"]) == 1
+    assert seen == [gate.PRODUCTION_TARGET]
+    output = capsys.readouterr().out
+    assert "required 0" in output
+    assert "run.py: 1" in output
+
+
+def test_production_gate_passes_when_zero(monkeypatch):
+    gate = _load_gate()
+    monkeypatch.setattr(gate, "run_mypy", lambda target="": {})
+    assert gate.main(["--production"]) == 0
+
+
+def test_production_mypy_excludes_tests_and_templates():
+    gate = _load_gate()
+    command = gate._mypy_command(gate.PRODUCTION_TARGET)
+    joined = " ".join(command)
+    assert "--exclude task_engine/tests" in joined
+    assert "--exclude task_engine/scaffold/templates" in joined
+    assert "--follow-imports=silent" in joined
+    assert "--ignore-missing-imports" in joined

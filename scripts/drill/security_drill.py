@@ -141,6 +141,9 @@ def main() -> int:
             port=port,
             auth_token="tok-viewer",
             security=gate,
+            # 前序功能场景的失败次数（2+10）需低于阈值，避免锁 IP 影响后续审批场景；
+            # 进入限速场景时会先成功认证一次清空计数，再触发 15→429。
+            auth_failure_limit=15,
             engine_control={"stop": lambda: None, "restart": lambda: None},
             service_control={"restart": lambda name: (True, "restarted")},
         )

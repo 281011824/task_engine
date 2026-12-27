@@ -127,6 +127,7 @@ def bench_message_throughput(
     done = threading.Event()
     lock = threading.Lock()
     counters = {"done": 0}
+    transport_any: Any = transport
     real_dispatch = transport.dispatch
 
     def timed_dispatch(req):
@@ -222,14 +223,19 @@ def bench_message_throughput(
         )
         # 预热一条，避免把首次建连/导入算进吞吐
         client.xadd(stream, {"json": payload})
-        warmup_id = client.xrange(stream, count=1)[0][0]
+        warmup_entries = client.xrange(stream, count=1)
+        if not warmup_entries:
+            raise RuntimeError("warmup message missing after XADD")
+        warmup_id = warmup_entries[0][0]
+        if warmup_id is None:
+            raise RuntimeError("warmup message has no id")
         consumers[0].run_once()
         client.xdel(stream, warmup_id)  # 预热消息已 ACK，删除正文
         counters["done"] = 0
         dispatches.clear()
         end_to_end.clear()
 
-        transport.dispatch = timed_dispatch
+        transport_any.dispatch = timed_dispatch
         with lock:
             counters["done"] = 0
 
@@ -251,7 +257,7 @@ def bench_message_throughput(
             t.join(timeout=10.0)
         drain_s = time.perf_counter() - start
 
-        transport.dispatch = real_dispatch
+        transport_any.dispatch = real_dispatch
 
         pending = client.xpending(stream, group)
         pending_count = int(pending.get("pending", 0)) if pending else 0
@@ -307,7 +313,7 @@ def bench_message_throughput(
         )
         return result
     finally:
-        transport.dispatch = real_dispatch
+        transport_any.dispatch = real_dispatch
         stop.set()
         for c in consumers:
             try:
@@ -502,7 +508,7 @@ def main() -> int:
 
     # 每个场景运行多次取中位数（内存取单次）
     journal_dir = Path(args.journal_dir) if args.journal_dir else None
-    if redis_ok:
+    if redis_ok and redis_url:
         runs = [
             bench_message_throughput(
                 redis_url,

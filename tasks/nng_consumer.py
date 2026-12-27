@@ -285,15 +285,19 @@ class NngConsumerTask(ThreadService):
         return 0.0  # run_once 自己阻塞
 
     def stop(self) -> None:
+        # 先停消费线程（recv_timeout 保证 3s 内返回）再关 socket/台账：
+        # 反过来会让在途 run_once 使用已关闭的 InboxGuard/SQLite 连接。
+        super().stop()
         if self._sock is not None:
             try:
                 self._sock.close()
             except Exception:
                 pass
+            self._sock = None
         if self._result_pub is not None:
             try:
                 self._result_pub.close()
             except Exception:
                 pass
+            self._result_pub = None
         self._guard.close()
-        super().stop()

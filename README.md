@@ -349,6 +349,8 @@ print(validate_registry('config/registry.json') or 'OK')"
 | `POST /api/v1/engine/stop` / `.../restart` | 停止 / 重启引擎（`allow_engine_control=false` 时返回 403） |
 | `GET /api/v1/audit` | 审计事件 + 哈希链完整性（需 `approver` 及以上；`--rbac-config` 未配置时返回 501） |
 
+控制面预算与安全（BATCH-28）：HTTP 并发上限默认 64，超限立即返回 `503` + `Retry-After: 1`；单连接读请求行/请求体超时默认 5s；按客户端 IP 统计认证失败，默认 5 次/60s 触发 60s 锁定并返回 `429` + `Retry-After`（成功认证清零）。`/ready` 会额外探测已配置 Redis 连接、扩展状态（`healthy`/`ready`）与 `job_runner` 存活，任一失败返回 503；面板 `/api/v1/panel/` 高频轮询读不再写审计，其余敏感读仍保留审计。
+
 ### 🔒 RBAC、双人审批与防篡改审计（BATCH-4）
 
 ```bash
@@ -1269,7 +1271,7 @@ while True: time.sleep(1)
 
 - **NNG 只做实时通信，不做数据保存**；任何“不允许丢失”的数据都不能只走 NNG。
 - **Redis Pub/Sub 不等于 Redis Stream**；前者仍是 best-effort，可靠投递只能使用 Stream 或持久任务队列。
-- Redis Stream 是**有保留上限的可靠消息缓冲**，不是永久归档；必须配置 `MAXLEN`/保留策略、持久化与内存策略。
+- Redis Stream 是**有保留上限的可靠消息缓冲**，不是永久归档；`maxlen` 是背压水位而不是 `XADD` 裁剪参数，未确认消息只能按 `XTRIM MINID` 安全回收，必须配置持久化、内存策略与长期归档方案。
 - Redis 恢复投递和 SQLite 队列均按 **at-least-once** 设计；业务必须用 `request_id` 等稳定键去重并保证副作用幂等。
 - 全量行情需要完整留存时，先写权威归档/可靠流并携带序号，再经 NNG 分发；不能把 NNG 发布成功当作落盘成功。
 
@@ -1296,7 +1298,9 @@ python run.py --http-port 8765 --api-port 8766 \
 | `--redis-stream-url` | 启用 Redis Stream 入口（**独立于**协调模式 `--redis-url`） | 关闭 |
 | `--redis-stream` / `--redis-group` | 任务 Stream / Consumer Group | `task_engine:run_requests` / `task-engine-grp` |
 | `--redis-result-stream` | 结果 Stream | `task_engine:results` |
+| `--redis-ingest-journal` | Redis 入口持久 inbox 台账路径（`off` 关闭） | `task_io_logs/ingest.db` |
 | `--nng-bind` | 启用 NNG 入口（PULL 或 SUB bind） | 关闭 |
+| `--nng-ingest-journal` | NNG 入口持久 inbox 台账路径（`off` 关闭） | `task_io_logs/nng_ingest.db` |
 | `--nng-result-pub` | 结果 PUB bind；**不填则只执行、不回传** | 关闭 |
 | `--nng-socket-type` | `pull`（传输背压，不持久化）或 `sub`（广播） | `pull` |
 
@@ -1359,9 +1363,9 @@ NNG 客户端在无引擎监听时会明确失败（退出码 2），不会假�
 
 ### 边界与注意事项（重要）
 
-- **幂等**：Redis 链路是 at-least-once（60s 未 ACK 会被 autoclaim 重投）；任务必须幂等或用 `request_id` 去重。NNG 无持久化，引擎崩溃时在途消息会丢。
-- **可靠 ACK 与去重**：`RedisConsumerTask` 已改为“结果快照持久化成功后才 `XACK`”，结果 `XADD` 或 `XACK` 失败都保留 PENDING；配置 `journal_path`（CLI `--redis-ingest-journal`，默认 `task_io_logs/ingest.db`）时用持久 inbox 以 `流名/组名:request_id` 收敛重投，重投只重放结果、不重复执行。语义仍为 at-least-once，“副作用已发生但未登记已应用”之间崩溃仍可能再执行一次，需要任务自带幂等键；详见[整改台账](docs/financial-production-guidance.md)。
-- **结果关联**：Redis 结果是**共享流**（`maxlen=10000`），客户端必须按 `request_id` 过滤；`reply_to` 字段目前未实现，不能指定每请求独立结果流。
+- **幂等**：Redis 链路是 at-least-once（60s 未 ACK 会被 XAUTOCLAIM 重投；Redis 6.0 无 XAUTOCLAIM 时自动走 XPENDING+XCLAIM 等价回收，两者都不可用则启动失败）；任务必须幂等或用 `request_id` 去重。NNG 无持久化，引擎崩溃时在途消息会丢。
+- **可靠 ACK 与去重**：`RedisConsumerTask` 已改为“结果快照持久化成功后才 `XACK`”，结果 `XADD` 或 `XACK` 失败都保留 PENDING；Redis 与 NNG 入口默认分别启用 `task_io_logs/ingest.db`、`task_io_logs/nng_ingest.db` 持久 inbox，以稳定键收敛重投，重投只重放结果、不重复执行；`--*-ingest-journal off` 会显式告警关闭去重。语义仍为 at-least-once，“副作用已发生但未登记已应用”之间崩溃仍可能再执行一次，需要任务自带幂等键；详见[整改台账](docs/financial-production-guidance.md)。
+- **结果关联**：Redis 结果是**共享流**，客户端必须按 `request_id` 过滤；结果流与死信流默认**不携带 `MAXLEN`**（避免未消费结果被盲裁剪），需要的容量上限必须由运维显式配置并配套归档/消费确认策略；`reply_to` 字段目前未实现，不能指定每请求独立结果流。
 - **NNG 安全**：数据面没有鉴权与加密，只允许可信内网；跨公网请套 VPN / SSH 隧道，并在防火墙只放通 16400/16401。
 - **NNG PUB/SUB**：客户端先 `subscribe` 再发送，并预热 0.5s（`--warmup`）；PUB 对慢订阅者不保证不丢首批结果。结果发送超时 2s，避免慢订阅者阻塞消费线程。
 - **中断退出**：`tests/remote_task.py` 的 NNG 接收最多阻塞 500ms，Ctrl+C 可在 1s 内退出并关闭 socket；旧版 `runner_new.py` 客户端没有 send_timeout，对端未启动时会卡死，请勿再用。
@@ -1729,7 +1733,7 @@ OrderExecutor ──► EventBus(trading.orders) ──► SSE /stream/orders
 3. 启动时加 `--extension task_engine.business.<name>`。
 4. 业务测试放在 `tests/test_business_<name>.py`；架构守护测试会自动禁止核心出现该业务标识。
 
-**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（70）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警与 `/state` 导出、脏日志键回收与上限、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）；`test_api_services.py`（3）固化 `POST /api/v1/services` 的状态码与错误字段；`test_worker_pool.py`（3）覆盖 Worker 子进程托管路径。全量套件当前为 `323 passed / 7 skipped`（引擎 daemon 常驻时 `test_cli.py` 有 3 个依赖“引擎未启动”的用例会假失败）。
+**测试与守护**：`test_events.py`（8）覆盖通用事件的重放/合并/Gap；`test_extensions.py`（3）覆盖扩展加载、路由与鉴权；`test_core_purity.py`（3）扫描 `core/` 与 `run.py`，禁止业务标识和反向依赖；`test_business_trading.py`（70）覆盖交易链路（含 intent_id 幂等、刹车复位、拒单不置 triggered、快照/乱序/脏价格/NaN/inf、基线重设的价位与时间双确认、换档可达性告警与 `/state` 导出、脏日志键回收与上限、时间戳归一且只在接纳后推进、observer 一致性、满队列停机、静默看门狗及其武装条件与 per-symbol 可见性、脏 tick 日志限流、CLI 接线、规则 rearm 与成功单重发、`parse_rule` 逐条边界）；`test_api_services.py`（3）固化 `POST /api/v1/services` 的状态码与错误字段；`test_worker_pool.py`（3）覆盖 Worker 子进程托管路径。当前全量基线以 `docs/README.md` 为准（BATCH-29 后真实 Redis 全量 **715 passed / 0 skipped**；以下历史数字为当时快照）。
 
 ---
 
@@ -2315,12 +2319,13 @@ task_engine/tests/audit/
 | `make audit-gate` | quick | **report-only**，产出对比表；指标失败不阻塞，基础设施错误退出 2 | ~40s |
 | `make audit-gate-full` | full | report-only，对比表写入 `/tmp/task_engine_audit_gate.json` | ~90s |
 | `make audit-gate-strict` | full ×3 | `--strict --strict-jitter --with-redis --forbid-skip --repeat 3`：关键阈值、真实 Redis、SKIP 或抖动失败均退出非零 | ~5min |
-| `make quality-gate` | 全量 | Ruff lint + Ruff format + core 类型门禁 + audit mypy + 全量 pytest；金融/核心测试 SKIP 即失败 | ~2min |
+| `make quality-gate` | 全量 | Ruff lint + Ruff format + core 类型门禁 + 生产包 0 类型门禁（`type_gate.py --production`）+ audit mypy + 全量 pytest；金融/核心测试 SKIP 即失败 | ~2min |
 | `make gate` | 全量 + full ×3 | 与 CI 唯一 required 状态一致：`quality-gate` 后接 `audit-gate-strict` | 依环境 |
 | `python3 tests/audit/run_gate.py --from DIR` | — | 复用既有测量 JSON，只跑对比逻辑（秒级） | <1s |
 | `python3 tests/audit/run_gate.py --write-baseline GATE_JSON` | — | 用既有门禁产物回填 `baseline`（`threshold` 不动） | <1s |
 | `AUDIT_REDIS_URL=... python3 tests/audit/run_gate.py --with-redis` | full | 附带真实 Redis Pub/Sub 与 XADD 测量 | +15s |
-| `make type-gate` | core 目录 | mypy 门禁：当前 [`scripts/type_baseline.json`](scripts/type_baseline.json) 为 `{}`，**任何 core 类型错误均退出 1**；其他生产模块类型债由 `Q-P1-03` 继续跟踪 | ~3s |
+| `make type-gate` | core + 生产包 | core 门禁（[`scripts/type_baseline.json`](scripts/type_baseline.json) 为 `{}`）与生产包 `type_gate.py --production`（排除 tests/scaffold/templates，无 baseline），**任何错误均退出 1**；当前两者均为 0 errors | ~6s |
+| `python3 scripts/freeze_artifact.py` | 发布冻结 | 仅在干净提交上生成配置/源码/依赖清单哈希与确定性 `artifact_digest`（不落盘敏感值）；`--verify <清单>` 校验当前检出与配置；脏工作树拒绝 | <2s |
 
 `quality-gate` 必须设置 `TASK_ENGINE_TEST_REDIS_URL`；`audit-gate-strict` 还必须设置 `AUDIT_REDIS_URL`。缺少真实 Redis 或出现金融 SKIP 均不能用退出码 0 冒充验证完成。
 
@@ -2417,7 +2422,7 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 
 | job | runner | 命令 | 作用 |
 |---|---|---|---|
-| `quality` | `ubuntu-latest` + Redis 7.2 service | `python scripts/quality_gate.py` | Ruff lint、Ruff format、core 0 类型门禁、audit mypy 与全量 pytest；除仓库外示例外，任何 SKIP 都失败 |
+| `quality` | `ubuntu-latest` + Redis 7.2 service | `python scripts/quality_gate.py` | Ruff lint、Ruff format、core 0 类型门禁、生产包 0 类型门禁、audit mypy 与全量 pytest；除仓库外示例外，任何 SKIP 都失败 |
 | `gate_perf` | `[self-hosted, perf]` + Redis 7.2 service | `--profile full --strict --strict-jitter --with-redis --forbid-skip --repeat 3` | 唯一有权判定 ±30% 抖动的环境；真实 Redis 指标也阻断 |
 | `gate` | `ubuntu-latest` | 检查两个上游 result 必须都是 `success` | 唯一应设为 branch protection required 的状态；上游失败/取消时它仍运行并失败 |
 
@@ -2426,8 +2431,8 @@ Phase B/C 重构（打流失败即报错、SSE 线程收尾、路由实测、ruf
 workflow 只监听 `pull_request` 与 `workflow_dispatch`：**推送 `main` 本身不会触发运行**。合并/发布凭证必须记录同一 commit 的 run URL，并确认 `quality`、`gate_perf` 与聚合 `gate` 全为 success；当前远端运行和 required 核验状态见 [`docs/financial-production-guidance.md`](docs/financial-production-guidance.md)。
 
 - 非 GitHub 平台：保持同一 `quality_gate.py` 与 full strict 命令，并确保聚合结果在上游失败/取消时为失败。
-- `ruff check .` 与 `ruff format --check .` 覆盖全仓；`scripts/type_gate.py` 要求 core 0 类型错误，`python -m mypy` 另检查 `tests/audit`。
-- 格式漂移已清零并纳入强制门禁；其他生产模块的类型债继续由 `Q-P1-03` 跟踪，性能阈值失败也不得通过调阈值消除。
+- `ruff check .` 与 `ruff format --check .` 覆盖全仓；`scripts/type_gate.py` 要求 core 0 类型错误，`scripts/type_gate.py --production` 要求生产包（排除 tests/scaffold/templates）0 类型错误，`python -m mypy` 另检查 `tests/audit`。
+- 格式漂移与生产包类型债已清零并纳入强制门禁（无 baseline 豁免）；BATCH-27/28/29 已提交为干净提交并生成/验真制品清单（`task_io_logs/release/artifact.json`，不入库），`Q-P1-03` 转 `CLOSED-PENDING-REVIEW` 待人工复核；性能阈值失败也不得通过调阈值消除。
 
 ### 边界行为只记录、不改判
 
@@ -2471,7 +2476,7 @@ workflow 只监听 `pull_request` 与 `workflow_dispatch`：**推送 `main` 本�
 - **§5 `parse_rule` 复杂度 D(27)**：拆成 `_symbol` / `_side` / `_optional_number` + 方向的 `_BAND_CHECKS` 表驱动校验，规则解析的每条资金边界都有参数化单测。
 - **§6 `job_queue.py` 覆盖盲区**：补齐失败退避（`2**n*5` 封顶 60s）、死信 `requeue`、租约过期回收（`LeaseExpired`）三类用例。
 
-未做、需要单独排期的：`run_engine`（radon F 级）等热点拆分、生产代码整体纳入 mypy、`cli.py` 的 `urlopen` scheme 白名单（URL 由固定 `http://` + 主机参数拼成，不存在用户可控 scheme）、以及上表仍开放的 2 条交易语义项（刹车期穿越的补偿单、缺口保护）。
+未做、需要单独排期的：`run_engine`（radon F 级）等热点拆分、生产代码整体纳入 mypy（已于 BATCH-29 完成，见 `docs/financial-production-guidance.md` §6.25）、`cli.py` 的 `urlopen` scheme 白名单（URL 由固定 `http://` + 主机参数拼成，不存在用户可控 scheme）、以及上表仍开放的 2 条交易语义项（刹车期穿越的补偿单、缺口保护）。
 
 ### 2026-12-23 第三轮复审（G1–G5）处理情况
 

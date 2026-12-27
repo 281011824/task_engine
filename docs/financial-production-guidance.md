@@ -20,10 +20,16 @@ PW=$(sed -n 's/^-a //p' ~/.rediscli) && \
 TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2" \
 PYTHONPATH=/opt/plugins ./env/bin/python task_engine/scripts/quality_gate.py
 
-# 3) 静态质量（core 基线 0 errors / 0 files；任何新增错误均失败）
+# 3) 静态质量（core 与生产包均要求 0 errors；任何新增错误均失败）
 ./env/bin/python -m ruff check task_engine
 ./env/bin/python -m ruff format --check task_engine
 cd /opt/plugins/task_engine && ../env/bin/python scripts/type_gate.py
+cd /opt/plugins/task_engine && ../env/bin/python scripts/type_gate.py --production
+
+# 3.1) 干净提交后的发布前冻结与验真（工作树脏会拒绝生成）
+cd /opt/plugins/task_engine && ../env/bin/python scripts/freeze_artifact.py
+cd /opt/plugins/task_engine && ../env/bin/python scripts/freeze_artifact.py \
+  --verify task_io_logs/release/artifact.json
 
 # 4) 全部演练 + 证据清单（证据固定写到 /opt/plugins/task_io_logs/drill/）
 cd /opt/plugins && PW=$(sed -n 's/^-a //p' ~/.rediscli)
@@ -43,29 +49,30 @@ export TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2"
 ./env/bin/python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill --verify
 ```
 
-当前基线（2026-12-27 最后一次实测，BATCH-24 后）：**670 collected / 670 passed / 0 skipped**，统一 `quality_gate.py` 通过，Ruff lint 与 **174 文件格式检查**通过，core 类型门禁 **0 errors / 0 files**，audit mypy 8 文件通过。生产包（排除 tests）尚有 **330 errors / 33 files**，不属于已清零范围。收集数请用 `pytest --collect-only` 核对（BATCH-19/20/21/22/23 的快照分别为 637/643/656/660/669 passed；本批新增 1 个格式门禁回归用例；口径以收集总数为准）。
+当前基线（2026-12-27 最后一次实测，BATCH-29 后）：**715 collected / 715 passed / 0 skipped**，统一 `quality_gate.py` 通过（真实 Redis 库 2），Ruff lint 与 **178 文件格式检查**通过，core 类型门禁 **0 errors / 0 files**，生产包类型门禁 **0 errors / 0 files / 119 checked**（`type_gate.py --production`，排除 tests、排除 scaffold/templates，`--follow-imports=silent`，无 baseline 豁免），audit mypy 8 文件通过。历史口径“330 errors / 33 files”的命令范围不同，比对新旧数字前必须对齐命令。BATCH-27/28/29 已提交为干净提交，并在该提交上运行 `scripts/freeze_artifact.py` 生成 `task_io_logs/release/artifact.json` 且 `--verify` 通过；清单保存在被 `.gitignore` 排除的发布目录、不写入源码以避免摘要自引用，具体 commit 与 `artifact_digest` 以 `git log -1` 和清单文件为准。
 
-当前已推送源码锚点为 **`5b7f578`（origin/main 一致）**；它只标识源码，不表示真实 CI 已通过，也不把历史演练证据自动重绑定到该提交。BATCH-26 仅同步开发文档与当前状态，不改变上述最近全量测试基线；实际 HEAD/工作树仍以 `git rev-parse HEAD` 和 `git status --short` 为准。
+历史演练证据仍绑定旧提交 `882e9ab`，不等于当前发布已通过真实 CI 或人工复核；当前源码锚点以 `git rev-parse HEAD` 与 `git status --short` 为准（提交与冻结后工作树保持干净）。既有本地杂项 `--jobs` 保留未动并通过 `.git/info/exclude` 排除，不纳入提交或制品。
 
 ### 0.2 当前状态一屏速览
 
 | 维度 | 现状 |
 |---|---|
-| 准入结论 | **NO-GO**；开发缺口只剩 `D-P0-01`（RPO 未定档），其余 P0 为 `CLOSED-PENDING-REVIEW`，未经人工复核不得转 `CLOSED` |
-| 已完成批次 | BATCH-0/1/2A/2B/2C/3A/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26（验收记录见 §6；§6 内各批数字是**当时快照**，当前状态以 §0.2/§5.2 为准） |
-| 未关闭 P0 | `D-P0-01` 仍 **OPEN**：代码侧已 `synchronous=FULL` + WAL，但 RPO 未定档、掉电窗口未量化，需业务签字；其余 P0 均为 `CLOSED-PENDING-REVIEW`（`M-P0-03` 见 §6.14，`S-P0-01`/`DR-P0-01` 见 §6.3） |
-| 待人工复核 | §6.0.1 复核记录表（复核人 / 日期 / 证据哈希 / 结论），输入是 `manifest.json`；`PERF-P1-02`（607.6 msg/s，5 轮全部 ≥586）、`S-P0-01`、`DR-P0-01`、`M-P0-03`（`nng_inbox.json`）、`L-P1-01`/`L-P1-02`（BATCH-19）、`C-P1-01`（BATCH-20）、`O-P1-01`（BATCH-21）、`Q-P1-02`（BATCH-23，代码+回归测试）仍未复核；**`S-P1-02` 已于 2026-12-27 复核转 `CLOSED`**（结论限定“方法正确”，`git_dirty=true`） |
-| 下一步开发入口 | **P0 开发项只剩 `D-P0-01`**（RPO 定档，业务签字）；`PERF-P1-02`/`M-P0-03`/`S-P0-01`/`DR-P0-01` 待人工复核；**P1 仍有 4 项未关闭**：`Q-P1-03` 为 **IN PROGRESS**（core 已清零，生产包其余 330 errors/33 files 与制品冻结待做，§6.20），`R-P1-01`/`H-P1-01`/`PERF-P1-01` 为 OPEN；`Q-P1-02` 已整改待复核（§6.19）；`SEC-P1-01` 为 **PARTIAL**（统一脱敏+泄露测试已完成，Secret 后端/轮换待做，§6.18）；`L-P1-01`/`L-P1-02`（§6.15）、`C-P1-01`（§6.16）与 `O-P1-01`（§6.17/§6.20）已整改待复核；三项业务参数待批准（审计保留月数、WORM 介质、销毁审批流） |
+| 准入结论 | **NO-GO**；BATCH-27 审核发现的开发级 P0 已整改（新增 `D-P0-02`/`M-P0-04`/`M-P0-05`/`S-P0-02`/`L-P0-03`/`F-P0-03`，均 `CLOSED-PENDING-REVIEW`）；BATCH-28 完成 P1 批次 `O-P1-02`/`L-P1-03`/`M-P1-03` 与 `PERF-P1-01` 剩余代码项（前 3 项待复核、PERF 仍保留峰值 SLO 压测）；BATCH-29 完成 `Q-P1-03`（生产包 mypy 208→0、生产零错误门禁入 `quality_gate`、运行配置/制品冻结工具与回归），已提交为干净提交并生成/验证实际制品清单（待人工复核）；`D-P0-01` 仍缺 RPO 数值定档与业务签字，未经人工复核不得转 `CLOSED` |
+| 已完成批次 | BATCH-0/1/2A/2B/2C/3A/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26/27/28/29（验收记录见 §6；§6 内各批数字是**当时快照**，当前状态以 §0.2/§5.2 为准） |
+| 未关闭 P0 | `D-P0-01` 仍 **OPEN**：BATCH-27 已将 `JobQueueStore` 实际 `synchronous=NORMAL` 改为 `FULL` + WAL 并加回归（修正此前台账与代码不一致），仍缺 RPO 数值定档、掉电窗口量化与业务签字；其余 P0 均为 `CLOSED-PENDING-REVIEW`（含 BATCH-27 新增 6 项，见 §5.1/§6.23） |
+| 待人工复核 | §6.0.1 复核记录表（复核人 / 日期 / 证据哈希 / 结论），输入是 `manifest.json`；`PERF-P1-02`、`S-P0-01`、`DR-P0-01`、`M-P0-03`/`M-P0-05`、`L-P1-01`/`L-P1-02`、`C-P1-01`、`O-P1-01`、`Q-P1-02`、BATCH-27 新增 P0、BATCH-28 的 `O-P1-02`/`L-P1-03`/`M-P1-03`、以及 BATCH-29 的 `Q-P1-03`（制品清单）均待复核；**`S-P1-02` 已于 2026-12-27 复核转 `CLOSED`**（结论限定“方法正确”，`git_dirty=true`） |
+| 下一步开发入口 | **P0 开发项仅剩 `D-P0-01`**（RPO 定档，业务签字）；新发现 P0 与 BATCH-28/29 P1（含 `Q-P1-03` 制品清单）待人工复核；**P1 未完成项**：`R-P1-01`/`H-P1-01` OPEN，`PERF-P1-01` **PARTIAL→代码项完成**（限速 429/并发预算 503/读超时/非法 Content-Length 已做，峰值与恢复追峰 SLO 压测待做），`SEC-P1-01` **PARTIAL**（Secret 后端/轮换待做），`M-P1-04` OPEN（订单流保留/归档）；`O-P1-02`/`L-P1-03`/`M-P1-03` 已整改待复核；三项业务参数待批准 |
 | GO 门禁 | `python task_engine/scripts/drill/go_readiness.py`（exit 0 仅代表材料齐备，不代表已 GO） |
 
 ### 0.3 目录与产物地图
 
 | 路径 | 作用 | 换机后注意 |
 |---|---|---|
-| `task_engine/core/` | 引擎核心：base、delivery（outbox/inbox + `inbox_guard.py` 消费去重）、scheduling（窗口台账）、coordination（协调/fencing）、security（RBAC/审批/审计 + `retention.py` 归档与纠删码） | 类型门禁只覆盖这里（`mypy core`） |
+| `task_engine/core/` | 引擎核心：base、delivery（outbox/inbox + `inbox_guard.py` 消费去重）、scheduling（窗口台账）、coordination（协调/fencing）、security（RBAC/审批/审计 + `retention.py` 归档与纠删码） | 类型门禁同时覆盖 core 与生产包（排除 tests/templates），均要求 0 errors |
 | `task_engine/tasks/` | 任务实现：`redis_consumer.py`（含 inbox 三态）、`nng_consumer.py`（同样经 inbox）、`timed_task.py`（窗口/时区/DST） | 改动后必跑 `test_timed_window_ledger.py`、`test_redis_consumer*.py`、`test_inbox_contract.py` |
 | `task_engine/network/` | HTTP 控制面与消息适配；**不得引入 SQLite 长期状态** | 改 API 必跑 `test_security_api_gate.py` |
 | `task_engine/scripts/drill/` | 9 个演练/基准脚本 + 证据清单脚本 | 由 `tests/test_drill_scripts.py` 冒烟守护 |
+| `task_engine/scripts/freeze_artifact.py` | 运行配置/制品冻结与验真（要求干净工作树、脱敏、确定性 digest） | 只能在干净提交上生成；`--verify` 校验当前检出与配置 |
 | `task_io_logs/drill/` | 演练证据 JSON + `manifest.json` | 证据可重生成，但复核后不得再改动 |
 | `task_engine/docs/financial-production-guidance.md` | 本台账（唯一真相） | 每批完成后回写 §6 验收记录与 §5 状态 |
 
@@ -117,6 +124,8 @@ export TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2"
 | 可控可观性 | 15% | 55% | 指标与控制较多；统一数据面、控制 ACK、追踪和持久审计不足 |
 
 加权基线约 **59/100**（BATCH-2B 后由 58 上调，仅反映“持久意图/outbox/inbox 机制 + 交易侧跨重启去重”闭环；inbox 未接入真实消费链路，不计入消息维度满分）。P0 存在时，无论平均分如何均保持 NO-GO。
+
+> **2026-12-27 BATCH-27 审核注记**：上表为 BATCH-2B 时的历史基线，不代表当前状态；当前准入与剩余缺口以 §0.2/§5 及 `docs/financial-production-audit-2026-12-27.md` 为准。BATCH-27 已修正“三入口 inbox 实为两入口接线”“结果流默认 MAXLEN 裁剪”“RBAC 写路由遗漏”“控制面终止假成功”“交易执行器线程静默死亡”等与历史声明不符的缺口；同时仍需承认以下结构性差距未关闭：生产包类型债与制品冻结、Secret 后端/轮换、HTTP 限速与超时预算、AZ 反亲和/回滚、真 CI 与人工复核、订单流长期保留与业务 RPO 签字。
 
 ## 3. 不可突破的模块边界
 
@@ -241,7 +250,13 @@ inbox 接入真实消费链路（Redis 任务入口）              ← BATCH-2C
 | M-P0-03 | 无统一持久 intent/outbox/inbox；崩溃和 ACK 失败可重复副作用 | **CLOSED-PENDING-REVIEW / BATCH-18** | 三条入口共用 `InboxGuard`：Redis 任务入口（BATCH-2C，真实 Redis）、NNG 任务入口（真实 pynng PULL 重投只执行一次、缺 `request_id` 拒绝、租约占用跳过）、消息订阅链路（RELIABLE 重投只重放且必 ACK）。证据见 §6.14；剩余为 RPO/裁剪策略的业务批准（与 `D-P0-01` 同源） |
 | H-P0-01 | Agent 部分失联路径不停本地任务，TTL 接管可双跑 | **CLOSED / BATCH-3** | 看门狗机制：连续 `max_renew_failures` 次续约失败即停止所有本地任务并清除协调心跳；`_reconcile`/`_ensure_running` 在失联时 fail-closed（验收记录见 §6） |
 | H-P0-02 | 旧 Leader 可越 epoch 写 assignment | **CLOSED / BATCH-3** | `assign_with_epoch`/`unassign_with_epoch` 带 epoch 的 CAS 写入；Leader 检测到 epoch 不匹配时主动退位（验收记录见 §6） |
-| D-P0-01 | SQLite NORMAL 允许最近已接收入队在掉电时丢失 | OPEN | 明确 RPO；金融关键链路同步持久或采用一致复制。**当前**：代码侧已 `synchronous=FULL` + WAL，缺口是 RPO 数值定档与掉电窗口量化（业务签字项，见 §6.0 第 5 项） |
+| D-P0-01 | SQLite NORMAL 允许最近已接收入队在掉电时丢失 | OPEN | 明确 RPO；金融关键链路同步持久或采用一致复制。**BATCH-27 更正**：此前台账称代码侧已 FULL，但 `JobQueueStore` 实际为 `NORMAL`；现已改为 `synchronous=FULL` + WAL 并加回归（§6.23）。仍缺 RPO 数值定档、掉电窗口量化与业务签字（§6.0 第 5 项），故保持 OPEN |
+| D-P0-02 | JobRunner 租约续期短暂失败后本地 `recover_expired` 重新入队同一活跃 job，造成同进程重复执行 | **CLOSED-PENDING-REVIEW / BATCH-27** | `recover_expired(exclude_ids=活跃 job)` 排除本地仍在执行的 job；续期失败/丢失计入 `lease_stats()` 并 ERROR 日志；回归覆盖排除活跃与过期回收（§6.23） |
+| M-P0-04 | 任务入口 Redis 结果/死信 `XADD MAXLEN` 盲裁剪、Redis 6.0 陈旧 PENDING 回收被 debug 吞掉、stop 关连接竞态、可靠适配器能力探针 fail-open、多消费组裁剪只看单组 | **CLOSED-PENDING-REVIEW / BATCH-27** | 结果/死信默认不携带 MAXLEN（显式配置才启用）；`XAUTOCLAIM` 不可用时走 XPENDING+XCLAIM 等价回收，探测非 unknown 错误/无回退能力即启动失败；stop 先停线程再 ACK/关连接；能力探针任何异常 fail-closed；安全裁剪边界对全部消费组取最小；回归与真实 Redis 用例通过（§6.23） |
+| M-P0-05 | NNG 任务入口未在 `run.py` 注入 inbox 台账（M-P0-03“三入口统一”接线缺口），重投可重复副作用 | **CLOSED-PENDING-REVIEW / BATCH-27** | 新增 `--nng-ingest-journal`（默认 `task_io_logs/nng_ingest.db`），`off` 显式告警；台账打不开启动失败；NngConsumerTask `stop()` 先停线程再关 socket/台账；回归覆盖同 request_id 重投只执行一次（§6.23） |
+| S-P0-02 | RBAC 写路由表遗漏 `/api/v1/run`、`/api/v1/services`、jobs retry/priority、discover、messaging override；非 `/api/v1` 扩展 POST 在单 token 模式下可绕过鉴权；审计 detail 超长截断产生非法 JSON | **CLOSED-PENDING-REVIEW / BATCH-27** | RBAC 补齐全部写路由映射并加策略回归；write 请求统一强制鉴权；审计超长 detail 改为合法 JSON 信封，旧非法记录查询降级为显式 `_invalid_json` 哨兵；权限回归通过（§6.23） |
+| L-P0-03 | 服务 terminate/delete 先摘表并立即返回成功，stop 超时后存活线程被隐藏；交易执行器线程异常静默死亡、停机限速等待期间仍可能发单、实盘订单流 `XADD MAXLEN` 盲裁剪 | **CLOSED-PENDING-REVIEW / BATCH-27** | terminate/delete 改为先 stop 并确认退出，仍存活返回 409 且保留跟踪；执行器异常触发刹车且线程存活，停机等待检查退出并取消；订单流默认不携带 MAXLEN；回归通过（§6.23）；订单流长期保留/归档策略仍归 M-P1-04 |
+| F-P0-03 | TimedTask stop 先关台账再停线程导致在途访问已关闭连接；重启后台账不再打开；崩溃遗留 pending/failed 窗口不恢复 | **CLOSED-PENDING-REVIEW / BATCH-27** | stop 先停线程、超时放弃时保留台账；重启重新打开台账并加载 pending/failed 窗口补处理（deadline 过期标 skipped）；回归覆盖恢复与放弃竞态（§6.23）；业务执行钩子缺口归 M-P1-03 |
 | S-P0-01 | 共享 Token 无 RBAC/双人复核，审计不防篡改 | **CLOSED-PENDING-REVIEW / BATCH-5** | 角色白名单 + 双人审批 + 哈希链审计已挂在 API 写路径；真实 HTTP 渗透/回放演练通过（BATCH-7）。审计留存/WORM/异地已拆分为 S-P1-02（在 §5.2），不再阻塞本项 |
 | DR-P0-01 | 异地副本、协调恢复、RTO/RPO 与业务对账未演练 | **CLOSED-PENDING-REVIEW / BATCH-5** | 单机同目录骨架（BATCH-5）+ 在线备份/异地目录/冷启动 RTO/epoch 接管（BATCH-7）+ 真实 Redis 协调恢复（BATCH-10）。待复核：无真实跨机房，RPO 边界仍依赖 WAL 归档 |
 
@@ -255,20 +270,37 @@ inbox 接入真实消费链路（Redis 任务入口）              ← BATCH-2C
 | O-P1-01 | 消息控制面未统一接入所有 project 数据面，聚合可能重复 | **CLOSED-PENDING-REVIEW / BATCH-21（BATCH-24 补强）** | 数据面指标随租约心跳上报（`generation` + 紧凑 `channels`）；聚合键为「实例 + 代际 + topic」，`totals` 只对唯一键求和并给出 `sources`；旧代际 409、缺代际/非法上报 400，重复键或非法上报使 `complete=false`。控制面 `GET /api/v1/messaging[/instances]` 统一展示；真实 project 进程已端到端验证（§6.17）；BATCH-24 复核专项 21 passed 并清零数据面模块 4 个包级类型错误，仍待人工复核（§6.20） |
 | Q-P1-01 | 类型门禁在 mypy 缺失/空输出时可能假绿 | **CLOSED / BATCH-1** | 工具失败非零退出、空报告失败、回归退出码有测试（验收记录见 §6） |
 | Q-P1-02 | CI 性能/类型 report-only，全量测试未形成统一强制门禁 | **CLOSED-PENDING-REVIEW / BATCH-23（BATCH-25/26 补强）** | `quality_gate.py` 统一阻断 Ruff/格式/类型/全量 pytest；CI 两个执行 job 均取消 `continue-on-error`，full 性能启用真实 Redis + strict + forbid-skip，唯一 `gate` 聚合状态在上游失败/取消时也失败。源码 `5b7f578` 已推送 origin/main，但 workflow 仅监听 PR/手动 dispatch，推送后 Actions 仍为 0，required 设置因需认证而未核验；必须取得同一 commit 的真实 CI 与管理员证据后再人工复核（§6.19/§6.21/§6.22） |
-| Q-P1-03 | 全量类型错误 286 个、格式偏差（BATCH-23 实测 28 个文件）；本机运行期配置未冻结导致证据与制品不一致 | **IN PROGRESS / BATCH-24（BATCH-26 文档同步）** | 已完成：28 个格式漂移文件清零并纳入强制门禁；core 69/11 → **0/0** 且 baseline 收紧为 `{}`；数据面模块 4 个包级类型错误清零。未完成：生产包（排除 tests）仍有 **330 errors / 33 files**。源码已有 `5b7f578`，但历史证据仍绑定 `882e9ab`，干净工作树、运行配置冻结与唯一制品绑定尚未形成同一可复核快照，不得声明证据已绑定当前发布版本（§6.20/§6.22） |
-| R-P1-01 | 无锁依赖、SBOM、签名和唯一发布制品；工作树难绑定证据 | OPEN | 可复现构建、干净提交、制品摘要与灰度回滚 |
+| Q-P1-03 | 全量类型错误与格式偏差；生产包类型债、运行配置/制品冻结未完成 | **CLOSED-PENDING-REVIEW / BATCH-29** | 已完成：格式漂移清零并纳入强制门禁（当前 **178 文件**通过）；core **0 errors / 0 files**、baseline `{}`；BATCH-29 将生产包（排除 tests、排除 scaffold/templates，`--follow-imports=silent`）从 208 errors/17 files 收敛到 **0 errors / 0 files / 119 checked**，`scripts/type_gate.py --production` 纳入 `quality_gate.py`（无 baseline 豁免）；新增 `scripts/freeze_artifact.py`（拒绝脏工作树、commit/tree+受控源码+运行配置+依赖清单哈希、脱敏视图、确定性 `artifact_digest`、`--verify`）与 `tests/test_artifact_freeze.py` 5 例。已按授权提交 BATCH-27/28/29 并在干净提交上生成 `task_io_logs/release/artifact.json` 且 `--verify` 通过（清单不入库避免摘要自引用）；按 §6.0.1 待人工复核 |
+| R-P1-01 | 无锁依赖、SBOM、签名和唯一发布制品；工作树难绑定证据 | OPEN | 可复现构建、干净提交、制品摘要与灰度回滚；Q-P1-03 BATCH-29 已提交干净源码并生成/验真“提交+源码+配置+依赖清单哈希”的制品清单，但锁依赖/SBOM/签名、真实 CI 与灰度回滚仍未完成 |
 | H-P1-01 | 无 AZ 反亲和、真实代码摘要和失败滚动自动回滚 | OPEN | 故障域调度、制品验真、滚动超时和回滚演练 |
 | SEC-P1-01 | 配置快照可能回显 Token/Redis URL 等敏感信息 | **PARTIAL / BATCH-22** | 已做**统一脱敏 + 泄露测试**：`GET /api/v1/config`、`/api/v1/panel/state`、`/api/v1/config/tasks/{name}` 与 `ConfigStore.snapshot()` 一律返回脱敏视图（token ⇒ `***`；连接串密码段 ⇒ `***`，保留协议/主机/用户名便于排障），面板「读-改-写」把 `***` 还原成原值。**未完成**：Secret 后端（`engine.json` 仍为 0640 明文）与密钥轮换流程（§6.18） |
-| PERF-P1-01 | HTTP 缺连接/请求预算、超时、限速和金融峰值降级压测 | OPEN | 过载拒绝可预测，峰值与恢复追峰满足 SLO；BATCH-7 实测 20 次失败鉴权无 429 |
+| PERF-P1-01 | HTTP 缺连接/请求预算、超时、限速和金融峰值降级压测 | **PARTIAL / BATCH-28** | 已完成：非法/负数 `Content-Length` 与非 UTF-8 400、写请求统一鉴权；BATCH-28 新增并发预算（默认 64，超限 503 + Retry-After 1）、按 IP 认证失败限速（默认 5 次/60s→锁 60s，429 + Retry-After）、HTTP 读超时（默认 5s）、`budget_stats()`；`security_drill.py` 20 次失败鉴权实测出现 429 且不再记 gap。仍未完成：峰值/恢复追峰 SLO 压测与参数调优（并发上限/限速阈值/长连接预算） |
+| O-P1-02 | `/ready` 未在运行期检查已配置 Redis 连接存活与扩展健康；`audit_reads` 默认对每次 GET 写 FULL fsync 审计 | **CLOSED-PENDING-REVIEW / BATCH-28** | BATCH-28 已做：run.py 对已配置 Redis URL 注入 ping 探针（失败/异常即非绿），`HealthServer` 支持 `extra_checks`，聚合扩展 `healthy/ready` 与 `JobRunner.alive`；`/ready` 当前输出含 `job_runner`；`SecurityGate` 读审计跳过 `/api/v1/panel/` 高频只读轮询，敏感读（服务/审计/配置）仍审计；新增 3 个回归（额外检查失败/抛异常、面板读不审计） |
+| L-P1-03 | ProcessService 在子进程重启退避窗口再次 `start()` 可创建第二个 supervisor；扩展先于服务停止的顺序在途任务可能访问已停组件 | **CLOSED-PENDING-REVIEW / BATCH-28** | BATCH-28 已做：ProcessService `start()` 在监督线程存活时 fail-closed 拒绝重复启动（并清理 supervisor 已死的孤儿 child 后重启）；run.py 停机顺序改为“协调 Leader/Agent → 服务 → worker → health → API → 扩展 → 存储”，避免在途任务访问已停扩展；新增重复 start 回归；停机顺序由生命周期测试与复核覆盖 |
+| M-P1-03 | TimedTask 仅登记/返回窗口触发，无内置业务执行钩子与失败标记；补跑窗口只登记 applied，不能保证真实业务被补执行 | **CLOSED-PENDING-REVIEW / BATCH-28** | BATCH-28 已做：新增 `execute_window(window_id)` 业务钩子，backfill 与有效窗口均在 `complete_window` 前执行；异常调用 `fail_window` 后上抛，业务返回值写入 `business_result`；重启按 pending/failed 恢复重试；新增 backfill+有效/失败恢复/已 applied 不重复执行 3 个回归 |
+| M-P1-04 | 交易实盘订单流默认取消 MAXLEN 后无界增长，缺少消费确认/归档与容量监控策略 | OPEN | 设计订单流保留与归档（消费组 ACK + 安全 XTRIM 或专门归档），配置水位/告警与压测；在此之前监控 Redis 内存并禁止 eviction 静默丢单 |
 | PERF-P1-02 | 消息消费吞吐受单盘 fsync 限制（BATCH-7 实测约 290 msg/s） | **CLOSED-PENDING-REVIEW / BATCH-15** | 分组提交 + 跨消息提交流水线 + 合并 XACK 已落地（同拓扑 176.7 → **607.6 msg/s**，P50 20.89 → 5.01ms，P99 29.17 → 13.23ms，5 轮全部 ≥586，PEL=0）；**≥582 门槛达成**，待 §6.0.1 人工复核后转 `CLOSED` |
 | S-P1-02 | 审计留存、WORM 与异地保留未落地（BATCH-4 遗留前置，BATCH-7 从 S-P0-01 拆分） | **CLOSED / BATCH-17（复核 2026-12-27）** | 按月归档 + 裁撤锚定 + 只读封存/sha256 + 篡改检出（§6.12）；BATCH-17 补：保留策略与 WORM 选型方案、目录精简（整份副本 2.0× → XOR 4+1 的 1.25×，省 37.5%）、能力基线（归档 24 万条/s、校验 13.5 万条/s、单分片恢复 0.5ms），详见 §6.13。复核记录见 §6.0.1（结论限定“方法正确”，`git_dirty=true`） |
 
 ### 5.3 P2：持续质量改进
 
 - Worker ready 后清零重启计数，需改为时间窗口和总预算。
-- 公共函数 docstring 偏低，APIServer/启动入口职责过重，应按既有边界逐步拆分。
+- 公共函数 docstring 偏低，APIServer/启动入口职责过重，应按既有边界逐步拆分（`run.py` 同时占生产包 155/207 类型错误）。
 - 终态 job 数量清理不能替代金融审计保留策略。
 - 本地备份已验证可恢复 pending job，但不能据此关闭异地灾备问题。
+- `RunHistoryStore` 保留 `synchronous=NORMAL`：仅作非受理凭证的运行统计，需在部署文档/业务验收中明确其可丢失窗口，避免与任务受理 RPO 混淆。
+- NNG PULL 崩溃在途丢失仍无生产者 outbox 补丢；需业务侧 outbox 或改用 RELIABLE Redis Stream。
+- 外部任务注册表/控制指令仅进程内存，重启丢失租约与指令历史；若承载关键业务需持久化或明确业务补偿。
+- HTTP 控制面需要请求级 trace/请求 ID、Prometheus 指标补全与峰值/恢复追峰 SLO 压测；面板轮询读审计放大已在 BATCH-28 豁免，长连接/慢读取压力与 4h+ 浸泡仍待纳入发布前例行。
+- `ProcessService` 子进程 `daemon=True` 限制内部再派生子进程；BATCH-28 已禁止监督线程存活时重复 `start()`，跨实例同名进程租约仍需运维/协调层约束。
+- JobQueue 改为 FULL 后需重跑容量基线，评估入队吞吐与是否需要批量 enqueue/group commit 折中。
+
+### 5.4 P3：长期优化与体验
+
+- 公共 API 类型标注/docstring 覆盖率提升；清理死代码与过时示例。
+- CLI/面板错误提示与部署复现脚本统一，提供单命令环境自检；补齐跨平台（非 POSIX）支持评估。
+- 依赖版本治理与升级节奏（锁文件/SBOM 落地后的自动安全更新）；演练与混沌测试常态化（AZ/网络分区/时钟跳变/磁盘满）。
+- 指标与日志结构化治理（统一字段、脱敏审计、容量趋势看板），沉淀容量规划与演练报告模板。
 
 ## 6. 分批实施路线
 
@@ -299,7 +331,7 @@ inbox 接入真实消费链路（Redis 任务入口）              ← BATCH-2C
 | 问题 ID | 复核人 | 复核日期 | 证据（manifest 条目 + sha256 前 12 位） | 结论 |
 |---|---|---|---|---|
 | S-P1-02 | 项目负责人（用户；本会话授权，AI 仅代录、未参与判定） | 2026-12-27 | `audit_retention.json` `3827e0d1810a`；`archive_storage_baseline.json` `20963203586d`（复核当时 `manifest.json` 快照 `8bb192fc45d1`，其后因新增 BATCH-18 证据已重算为 `1d14980f97d5`） | **方法正确**：按月归档、裁撤锚定、逐行哈希链跨文件校验、篡改（含同步改清单）检出、XOR 4+1 单分片恢复均可由上述证据复算。因 `git_dirty=true`，按规则仅复核方法，**不声明“已发布版本达标”**（R-P1-01 未关闭） |
-| PERF-P1-02 / S-P0-01 / DR-P0-01 / M-P0-03 / L-P1-01 / L-P1-02 / C-P1-01 / O-P1-01 / Q-P1-02 | （待填） | | | |
+| PERF-P1-02 / S-P0-01 / DR-P0-01 / M-P0-03 / M-P0-05 / L-P1-01 / L-P1-02 / C-P1-01 / O-P1-01 / Q-P1-02 / D-P0-02 / M-P0-04 / S-P0-02 / L-P0-03 / F-P0-03 / O-P1-02 / L-P1-03 / M-P1-03 / Q-P1-03 | （待填） | | | |
 
 生成/校验命令：
 
@@ -372,7 +404,7 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 | 架构设计 | 新增 `core/delivery/`：`DeliveryJournal`（SQLite 台账）+ `OutboxRelay`（按稳定键重发）。它只提供“稳定键 + 状态机 + 崩溃可恢复”的机制，不定义幂等键语义、不承载业务规则。依赖方向仍是 `business → core` 单向；`network/messaging` 不引入 SQLite 长期状态；`core/job_queue.py` 不被复用为业务幂等台账。回退边界：删除接入点即回到原行为，台账文件可独立保留/丢弃。 |
 | 功能设计 | outbox 状态机：`pending → sent`、`pending → pending`（退避重试）、`pending → dead`（超次数）、`pending → failed`（不可自动重试，运维显式复位）。inbox 状态机：`processing → applied`、`processing → failed`（可重投）、`processing` 租约过期 → 重新 `processing`。重复键返回“已存在”且必须**不覆盖**原状态与正文；`in_flight`（租约未过期）显式拒绝并发应用。自动触发（relay）与人工/业务复位（`reset_for_retry`）严格区分。 |
 | 金融设计 | 不变量：INV-1 同一稳定键至多一条意图记录（并发提交亦然）；INV-2 重发时 `message_id` 逐字节不变；INV-3 `applied` 后重投不再执行副作用且复用已存结果；INV-4 崩溃后“已提交意图”不消失（本地 `synchronous=FULL`）；INV-5 `failed/dead` 与 `last_error` 必须可查询。副作用点有两处并分别处理：发布可重复（靠 `message_id` 收敛），业务应用由 inbox 收敛为至多一次。对账口径：`outbox` 各状态计数 + inbox `applied` 集合 = 下游可宣称已应用的集合。仍不宣称 exactly-once。 |
-| 性能设计 | 每次登记意图一次本地事务；`synchronous=FULL` 明确以写入吞吐换“不掉电丢意图”，这是资金决策台账的取舍，不套用到 `job_queue` 的 NORMAL。relay 默认 `batch=50`、`interval=0.5s`，无忙等；`pending` 读取受 limit 约束，退避上限 30s。不做自动裁剪，避免引入未经 BATCH-0 批准的保留策略，仅提供显式 `prune_sent(before)`。 |
+| 性能设计 | 每次登记意图一次本地事务；`synchronous=FULL` 明确以写入吞吐换“不掉电丢意图”。BATCH-27 起 `job_queue` 同样改用 `synchronous=FULL` + WAL（已接受入队不因掉电丢失），吞吐取舍需用新容量基线评估；仅 `RunHistoryStore` 等非受理凭证观测库保留 NORMAL。relay 默认 `batch=50`、`interval=0.5s`，无忙等；`pending` 读取受 limit 约束，退避上限 30s。不做自动裁剪，避免引入未经 BATCH-0 批准的保留策略，仅提供显式 `prune_sent(before)`。 |
 | 消息设计 | 语义仍为 at-least-once：发布成功→标记 `sent` 之间崩溃会用同一 `message_id` 重发；消费侧必须用 inbox 或下游自身幂等键收敛。不跨通道承诺顺序；能力预检与“未确认不可裁”沿用 BATCH-2A，不修改。死信与重投上限由消费方按 REL-03/REL-04 决定，机制层只记录 `attempts` 与错误。 |
 
 本批边界与不做的事：
@@ -670,7 +702,7 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 | P2-1 | `scripts/drill/` pytest smoke 并纳入 CI | ✅ BATCH-8/16/17/18（`tests/test_drill_scripts.py`，10 个用例；带 Redis 时 10 passed，无 Redis 时 2 skip） |
 | P2-2 | 消除演练对私有成员的依赖 | ⚠️ 部分（时钟改为注入、连接改为捕获；`_should_execute`/`_journal` 仍为受保护访问） |
 | P2-3 | 证据 manifest（sha256 + commit + 工作树脏标记） | ✅ BATCH-8（`evidence_manifest.py`，含篡改检测测试） |
-| P2-4 | 类型门禁收紧（85→69→0） | ✅ BATCH-24（core 实测 0 errors / 35 files，`type_baseline.json={}`；其他生产模块债继续由 Q-P1-03 跟踪） |
+| P2-4 | 类型门禁收紧（85→69→0） | ✅ BATCH-24（core 实测 0 errors / 35 files，`type_baseline.json={}`）；BATCH-29 已将生产包类型门禁收紧到 0 errors（`type_gate.py --production`，详见 §6.25） |
 | P2-5 | `test_config` 失败根因 | ✅ BATCH-9（还原出厂 `config/engine.json`，全量 571 passed / 0 failed） |
 | P2-6 | 台账指标改由脚本生成 | ⚠️ 部分（manifest 自动生成；指标段仍需人工誊写，已用 R-1 案例标注风险） |
 
@@ -723,7 +755,7 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 - RTO：**0.115s**（样本 0.108/0.115/0.127），口径=新进程导入引擎 + 打开四类台账 + 写入并读回；未含 Redis 重连（P1-2 剩余）。
 - 协调恢复：旧 epoch 写入被拒、新 epoch 经 `unassign → assign` 接管为 `{"inst-2"}`；记录到 assignment 是**集合 union 语义**，接管必须先撤旧。
 - `security_drill.py`（真实 HTTP）：无 token/错误 token 401；10 个弱 token 全 401；viewer 写 403、operator 高风险 403（拒绝审计 14 条）；无审批 403 → 审批 202 → **同一 `X-Approval-Id` 网络重放 403** → 跨动作复用 403；自审被拒；审计链完整；审计库/审批库无 token 明文。
-- 缺口如实记录：20 次失败鉴权**无 429**（无限速，`PERF-P1-01`）。
+- 缺口如实记录：20 次失败鉴权**无 429**（无限速，`PERF-P1-01`）。**BATCH-28 更新**：已实现按 IP 认证失败限速，演练现触发 429 且不再记 gap，`test_drill_scripts.py` 断言同步改为 `rate_limit_present is True`。
 - 台账拆分：新增 `S-P1-02`（审计留存/WORM/异地），S-P0-01 不再因 WORM 未做而无法复核。
 
 ### 6.4 BATCH-8：P2 工程治理（2026-12-27）
@@ -1414,6 +1446,100 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 2. `Q-P1-03` 继续 **IN PROGRESS**：其他生产模块 330 errors/33 files 未清理；`manifest.json` 仍记录旧证据提交 `882e9ab`，本批不重跑演练、不重写证据、不宣称已绑定 `5b7f578`。
 3. 本批只改现有文档，不新增概念或文件，不改变生产代码、测试数量、性能阈值和 GO 门禁。GO 仍为 **NO-GO**，人工复核与业务签字不得由文档同步替代。
 
+### 6.23 BATCH-27：全量金融生产审核与 P0 阻塞修复（2026-12-27）
+
+完整审核、八维度发现、文档交叉核对差异与 P0–P3 完整待办清单见 `docs/financial-production-audit-2026-12-27.md`。本批范围限定为审核发现的开发级 P0 缺陷与对应文档纠偏，不改消息协议主契约、不更新类型 baseline、不重写历史演练证据。
+
+#### 一、审核新发现并已修复的 P0
+
+| ID | 缺陷 | 修复与回归 |
+|---|---|---|
+| D-P0-01（纠偏） | `JobQueueStore` 实际 `synchronous=NORMAL`，与台账“代码侧已 FULL”不符；已入队任务掉电可能丢失 | 改为 `synchronous=FULL` + WAL，`durability` 属性读取真实 PRAGMA；`test_job_queue_durability_is_full`；仍 OPEN 等 RPO 定档签字 |
+| D-P0-02 | `JobRunner` 续租短暂失败/丢失时，本地 `recover_expired` 会重排同一活跃 job 导致重复执行 | `recover_expired(exclude_ids=活跃)`、`lease_stats()` 计数与 ERROR 日志；`test_recover_expired_excludes_active_job` |
+| M-P0-04 | 任务入口结果/死信 `XADD MAXLEN` 盲裁剪、Redis 6.0 陈旧 PENDING 回收 debug 吞掉、stop 关连接竞态、适配器能力探针非 unknown 错误 fail-open、多消费组裁剪只看单组 | 结果/死信默认不携带 MAXLEN；XPENDING+XCLAIM 等价回退与能力 fail-closed；stop 先停线程再 ACK/关连接；探针先建组且任何异常为 False；`_safe_trim_boundary` 对全部 group 取最小；新增 6 个回归 |
+| M-P0-05 | `run.py` 没有给 NNG 入口注入 inbox 台账，M-P0-03 所称“三入口统一”实际缺一入口 | 新增 `--nng-ingest-journal`（默认 `task_io_logs/nng_ingest.db`），台账不可用启动失败；`NngConsumerTask.stop()` 顺序修正；重投去重回归 |
+| S-P0-02 | RBAC 写路由遗漏 `/api/v1/run`、`/api/v1/services`、jobs retry/priority、discover、messaging override；非 `/api/v1` 扩展 POST 单 token 绕过；审计超长 detail 截断为非法 JSON | 补齐写路由策略并逐条回归；写请求统一鉴权；审计 detail 改合法信封且旧非法记录查询显式标注；审计超长/权限回归 |
+| L-P0-03 | terminate/delete 摘表后假成功隐藏存活线程；交易执行器线程异常静默死亡、停机限速等待后仍可能发单、订单流 `XADD MAXLEN` 盲裁剪 | stop 后确认 `alive`，仍存活返回 409 并保留注册表；执行器异常触发刹车且线程存活，停机等待检查退出；订单流默认无 MAXLEN；3 个交易/控制面回归 |
+| F-P0-03 | TimedTask stop 先关台账再停线程、重启后不再打开台账、崩溃 pending/failed 窗口不恢复 | stop 先停线程、超时保留台账；start 重新打开并恢复 pending/failed（过期标 skipped）；2 个调度回归 |
+
+新增测试文件 `tests/test_production_p0_audit.py` 共 **26 个用例**（含上表与鉴权/内容长度/审计/调度/交易回归）。
+
+#### 二、本批验证（最终工作树）
+
+- 统一质量门禁（真实 Redis 6.0.16 库 2）：Ruff lint 通过、**175 文件**格式通过、core 类型 **0 errors / 0 files**、audit mypy 8 文件通过、全量 **696 passed / 0 skipped**。
+- 生产包类型：仍为 **207 errors / 17 files / 118 checked**（`mypy task_engine --exclude tests --exclude scaffold/templates --follow-imports=silent`），本批未新增错误、未改 baseline。
+- 文档交叉核对修正：README 删除“结果流 `maxlen=10000`”过期描述并补 `--nng-ingest-journal`；部署清单将队列 `NORMAL` 改为 `FULL` 并保留 RPO 签字要求；设计准则同步结果/死信默认不裁剪、NNG 台账与多组安全边界。
+- 未提交、未推送：工作树含本批 10 个生产文件、1 个新测试、5 份既有文档同步与 1 份新审核报告；既有未跟踪 `--jobs` 保留未动。历史 `manifest.json` 仍绑定 `882e9ab`，本批未新增/篡改演练证据。
+
+#### 三、状态与边界
+
+- 新增 P0 均标 `CLOSED-PENDING-REVIEW`，必须按 §6.0.1 人工复核后才能转 `CLOSED`；`D-P0-01` 因 RPO 定档与业务签字未完成保持 `OPEN`。
+- 本次审核未关闭：生产类型债与制品冻结（Q-P1-03/R-P1-01）、Secret 后端/轮换（SEC-P1-01）、HTTP 限速/超时（PERF-P1-01 转 PARTIAL）、AZ/回滚（H-P1-01）、`/ready` 依赖与扩展健康（O-P1-02）、ProcessService 双启动/停机顺序（L-P1-03）、TimedTask 业务钩子（M-P1-03）、订单流长期保留（M-P1-04）等。
+- 结论仍为 **NO-GO**：没有干净提交/唯一制品/真 CI/人工复核与业务 RPO 签字，不得宣称满足金融生产上线前置。
+
+### 6.24 BATCH-28：P1 生产完善批次（2026-12-27）
+
+范围：在 P0 开发阻塞清零后启动 P1 迭代，落地 HTTP 预算/限速、就绪检查与读审计治理、ProcessService 启动幂等与停机顺序、TimedTask 业务执行钩子；不改变任务/消息核心协议、不更新类型 baseline、不重写历史演练证据。
+
+#### 一、本批完成项
+
+| ID | 内容 | 回归 |
+|---|---|---|
+| PERF-P1-01（代码项） | APIServer：`_BoundedThreadingHTTPServer` 并发预算（默认 64，超限立即 503 + `Retry-After: 1` 不无限建线程）、按 IP 认证失败限速（默认 5 次/60s 锁 60s，429 + Retry-After，成功认证清零）、Handler 读超时 5s、`budget_stats()`；`security_drill.py` 用 `auth_failure_limit=15` 隔离前序场景，20 次失败鉴权实测触发 429 | 新增 429 锁定/恢复、并发预算 503、慢连接读超时回归；更新演练断言 |
+| O-P1-02 | `run.py` 对已配置 Redis URL 注入 ping 探针（连接/权限失败即非绿）；`HealthServer` 新增 `extra_checks`，聚合扩展 `healthy/ready` 与 `JobRunner.alive`；`/ready` 返回 `job_runner`；`SecurityGate` 读审计豁免 `/api/v1/panel/` 轮询，敏感 GET 仍审计 | 新增额外检查 false/抛异常、面板读不审计而服务读审计回归 |
+| L-P1-03 | `ProcessService.start()` 监督线程存活即拒绝重复启动（覆盖子进程崩溃重启退避窗口），supervisor 已死但孤儿 child 存活时先 stop 再启动；`run.py._shutdown` 顺序改为 Leader/Agent → 服务 → worker → health → API → 扩展 → 存储 | 新增监督线程存活重复 start 回归；停机顺序由生命周期测试与复核覆盖 |
+| M-P1-03 | `TimedTask.execute_window(window_id)` 业务扩展点；backfill 与有效窗口在 `complete_window` 前执行；异常落 `fail_window` 后上抛；业务返回值写入 `business_result`；重启按 pending/failed 恢复重试 | 新增 backfill+有效窗口、失败标记与恢复、已 applied 不重复执行回归 |
+
+新增 `tests/test_production_p1_batch28.py` 共 **10 个用例**。
+
+#### 二、验证（最终工作树）
+
+- 统一质量门禁：Ruff lint 通过、**176 文件**格式通过、core 类型 **0 errors / 0 files**、audit mypy 8 文件通过、全量 **706 passed / 0 skipped**（真实 Redis 6.0.16 库 2）。
+- 生产包类型：实测 **208 errors / 17 files / 118 checked**（`run.py` 154），baseline 未改；Q-P1-03 继续跟踪。
+- 常驻引擎已按原命令恢复；`/ready` 新输出：`{"ready": true, "checks": {"process": true, "services": true, "nng": true, "redis": true, "job_runner": true}}`。
+- 工作树仍未提交；既有未跟踪 `--jobs` 保留未动；`manifest.json` 仍绑定旧提交。
+
+#### 三、仍未关闭的 P1 与边界
+
+- `PERF-P1-01` 保持 **PARTIAL**：限速/超时/并发预算已落地，但峰值与恢复追峰的 SLO 数值定档和压测证据待补。
+- `Q-P1-03` / `R-P1-01`：生产类型债、锁依赖/SBOM/签名、配置与唯一制品冻结、干净提交与真实 CI 仍待完成。
+- `H-P1-01`：AZ 反亲和、镜像摘要验真、滚动失败自动回滚仍待基础设施侧落地与演练。
+- `SEC-P1-01`：Secret 后端/轮换与默认生产 RBAC 强制仍待完成。
+- `M-P1-04`：交易订单流取消默认 MAXLEN 后的消费确认/归档/内存监控策略仍待设计实施。
+- BATCH-27 P0 与 BATCH-28 P1 均需按 §6.0.1 人工复核；`D-P0-01` 仍等待业务 RPO 签字；整体结论仍为 **NO-GO**。
+
+### 6.25 BATCH-29：Q-P1-03 生产类型债清零与制品冻结工具（2026-12-27）
+
+范围：把生产包（排除 tests/scaffold/templates）mypy 从 208 errors/17 files 收敛到 0 并纳入统一质量门禁；实现只在干净提交上工作的运行配置/制品冻结与验真脚本。不改变任务/消息/API 正常路径语义，不改 core 类型 baseline。代码实现阶段工作树非干净，随后按用户授权提交并在干净提交上执行冻结/验真（见本节三）。
+
+#### 一、实现
+
+| 项 | 改动 | 回归 |
+|---|---|---|
+| 生产类型债清零 | `run.py` 为 `_EngineState` 声明完整启动参数与运行期资源类型（`WorkerPool`/`HotTaskRegistry`/`ConfigSyncLoop`/`JobQueueStore`/`SecurityGate` 等）并用局部变量/断言收窄 None；`api_server.py`、`health.py`、`redis_consumer.py`、`bridge.py`、`config/store.py`、`cli.py`、任务示例与演练脚本按真实契约补齐类型/边界校验（如外部指令 `outcome` 非字符串显式 400、ImageProc 返回局部结果字典、Redis response/XRANGE 空结果显式处理），不改变正常路径行为 | 全量 715 passed；演练冒烟、真实 Redis 容量基准通过 |
+| 生产类型零错误门禁 | `scripts/type_gate.py --production`（对应 `mypy task_engine --exclude task_engine/tests --exclude task_engine/scaffold/templates --ignore-missing-imports --follow-imports=silent --python-version 3.10`）要求 0 errors，无 baseline 豁免；`scripts/quality_gate.py` 新增 `production type gate`；Makefile `type-gate` 同时跑 core+生产 | `tests/test_type_gate.py` 新增 3 例、`tests/test_quality_gate.py` 新增 1 例并更新调用数断言 |
+| 运行配置/制品冻结 | 新增 `scripts/freeze_artifact.py`：拒绝脏工作树（exit 1 且不写文件）；记录 commit/tree、全部受控源码 sha256、运行配置（`engine.json`+`tasks/*.json`，排除运行期生成 `registry.json`）sha256 与脱敏视图、依赖清单哈希；计算确定性 `artifact_digest`；`--verify` 校验当前检出/配置/清单摘要一致；脱敏视图不落盘 token/密码 | `tests/test_artifact_freeze.py` 5 例：干净生成确定性与脱敏、脏工作树拒绝、CLI 生成+验真、配置变更与 commit 漂移检出、清单摘要篡改检出 |
+
+补充：实现阶段在本机脏工作树实测 `freeze_artifact.py` 返回 exit=1（列出未提交项、未写输出文件）；按用户明确授权提交后，在干净提交上实际生成与验证记录见本节三。
+
+#### 二、验证（最终工作树）
+
+- 统一质量门禁：Ruff lint 通过、**178 文件**格式通过、core 类型 **0 errors / 0 files**、生产包类型 **0 errors / 0 files / 119 checked**、audit mypy 8 文件通过、全量 **715 passed / 0 skipped**（真实 Redis 6.0.16 库 2）。
+- 常驻引擎已按原命令恢复；`/ready` 200 且五项检查（`process`/`services`/`nng`/`redis`/`job_runner`）为 true。
+- BATCH-27/28/29 已按授权提交，提交后工作树干净（既有本地杂项 `--jobs` 保留且经本地 `.git/info/exclude` 排除，不纳入提交/制品）；`manifest.json` 仍绑定旧演练提交；未改 `type_baseline.json`。
+
+#### 三、提交与冻结执行（2026-12-27）
+
+- 按用户明确授权提交 BATCH-27/28/29 全部改动；既有未跟踪 `--jobs` 未修改、未纳入提交，仅通过 `.git/info/exclude` 避免污染工作树状态。
+- 在干净提交上运行 `scripts/freeze_artifact.py` 生成 `task_io_logs/release/artifact.json`，并运行 `--verify` 通过；清单绑定 commit/tree、全部受控源码、运行配置（脱敏）与依赖清单哈希，输出路径被 `.gitignore` 忽略。具体 commit 与 `artifact_digest` 以 `git log -1` 与清单文件为准，不写入源码以避免摘要自引用。
+- 后续任何源码/配置变更都会使 `--verify` 失败，必须重新提交并重新冻结。
+
+#### 四、状态与边界
+
+- `Q-P1-03` 已完成并转 **CLOSED-PENDING-REVIEW**（生产类型债清零、门禁强制、冻结/验真工具与回归就绪，已提交并生成/验证实际制品清单）；按 §6.0.1 待人工复核，复核前不得宣称发布已达标。
+- `R-P1-01` 仍 OPEN：锁依赖/精确版本/SBOM/签名/真实 CI 与灰度回滚未完成；本批只提供“干净提交 + 源码 + 配置 + 依赖清单哈希”的冻结工具。
+- `H-P1-01`、`SEC-P1-01`、`M-P1-04`、`PERF-P1-01` 峰值 SLO、`D-P0-01` RPO 签字与 BATCH-27/28/29 人工复核仍未关闭；整体 **NO-GO**。
+
 ## 7. 调度整改契约
 
 | 项目 | BATCH-1 约定 | BATCH-3A 后 |
@@ -1432,14 +1558,14 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 
 | 项目 | 冻结语义 | 禁止做法 |
 |---|---|---|
-| 发布保留 | `XADD` 不携带 `MAXLEN`；正文只能由后续安全回收删除 | 用近似裁剪“控制内存” |
+| 发布保留 | `XADD` 不携带 `MAXLEN`；正文只能由后续安全回收删除；Redis 任务入口结果/死信流默认也不携带 `MAXLEN`（显式配置才启用上限） | 用近似裁剪“控制内存” |
 | 容量水位 | `maxlen` 表示水位；达到水位且无法安全回收时返回背压错误 | 静默丢最旧消息、无限扩内存 |
-| 安全回收 | 仅删除严格早于“最早未确认 ID”的条目；无未确认时以 `last-delivered-id` 为界；需服务端支持 `XTRIM MINID` | 用 `MAXLEN` 裁剪代替边界计算 |
-| 能力预检 | 探测 `XAUTOCLAIM`；不支持则可靠订阅 fail-closed、健康非绿 | 把“连接成功”当成“可靠语义可用” |
-| 版本要求 | RELIABLE + Redis 需 >= 6.2（PENDING 可接管） | 在 6.0/6.1 上宣称 at-least-once |
-| 错误可见性 | 背压、能力缺失、回收失败都进入 `status()`/`health()` | 只写日志后继续运行 |
+| 安全回收 | 仅删除严格早于“最早未确认 ID”的条目；无未确认时以 `last-delivered-id` 为界；**多消费组必须取全部组安全边界的最小值**；需服务端支持 `XTRIM MINID` | 用 `MAXLEN` 裁剪代替边界计算、只看单组边界 |
+| 能力预检 | 探测 `XAUTOCLAIM` 前确保探测组存在；**任何探测异常都 fail-closed**（仅明确 unknown command 才转 XPENDING+XCLAIM 回退，回退也不可用则启动失败） | 把“连接成功/非 unknown 错误”当成“可靠语义可用” |
+| 版本要求 | RELIABLE 订阅 + Redis 需 >= 6.2（PENDING 可接管）；任务入口在 Redis 6.0 使用 XPENDING+XCLAIM 等价回收，两项能力都没有即 fail-closed | 在 6.0/6.1 上宣称 at-least-once 却静默跳过 PENDING 回收 |
+| 错误可见性 | 背压、能力缺失、回收失败都进入 `status()`/`health()`；`RedisConsumerTask.init_error`/`delivery.reclaim_mode` 暴露初始化失败与回收路径 | 只写日志后继续运行 |
 | 幂等责任 | 仍为 at-least-once；业务必须自带幂等键（BATCH-2B 建台账） | 把传输层当 exactly-once |
-| 消费去重 | 三个入口（Redis / NNG / 订阅）共用 `InboxGuard`：`applied` 只重放、`in_flight` 不执行不确认、失败先释放租约；启用台账后缺幂等键即拒绝 | 各入口自己拼流程、无台账时假装有去重、把重放结果当新执行 |
+| 消费去重 | 三个入口（Redis / NNG / 订阅）共用 `InboxGuard`：`applied` 只重放、`in_flight` 不执行不确认、失败先释放租约；启用台账后缺幂等键即拒绝；`run.py` 默认给 Redis/NNG 分别注入持久台账（`--redis-ingest-journal` / `--nng-ingest-journal`） | 各入口自己拼流程、无台账时假装有去重、把重放结果当新执行 |
 
 ## 9. 每批提交检查表
 
@@ -1484,6 +1610,9 @@ python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill -
 - CI 契约与远端可验证性（BATCH-25/26 后）：本地新增 full strict/jitter/repeat 和最终 success 聚合的精确断言，专项 **45 passed**，相关 lint/格式通过。源码 `5b7f578` 已推送并与 origin/main 一致；workflow 仅监听 PR/手动 dispatch，推送后 Actions 仍 `total_count=0`，branch protection 读取仍需认证，故真实 CI 与 required 设置均无通过证据。Q-P1-02 仍待复核；开发文档已同步这些边界，未新增演练 JSON。
 - 演练脚本回归（BATCH-8/16/17/18 后）：`tests/test_drill_scripts.py` **10 个用例**覆盖 9 个演练/基准脚本 + 清单篡改检测；带真实 Redis 时 10 passed，无 Redis 时 2 skip。
 - 本地备份恢复：新路径可恢复 pending job；异地、协调状态恢复与真实 RTO/RPO **仍未验证**（BATCH-5 只做了单机同目录拷贝骨架）。
-- 静态质量：BATCH-24 后 core 类型门禁为 **0 errors / 35 source files**，`type_baseline.json={}`，Ruff lint 与 174 文件格式检查通过；生产包（排除 tests）另测 **330 errors / 33 files / 143 checked**，继续由 Q-P1-03 跟踪。BATCH-0 的“全量 Mypy 286 错误/32 文件”是旧口径，不能与当前包级数字直接作同范围比较。公共函数 docstring 约 29.8%，参数/返回标注率约 93.1%（后两项为历史快照，本批未重测）。
+- 静态质量：BATCH-29 后 core 类型门禁为 **0 errors / 0 files**（`type_baseline.json={}`）、生产包类型门禁 **0 errors / 0 files / 119 checked**（`type_gate.py --production`，排除 tests/scaffold/templates，无 baseline），Ruff lint 与 **178 文件**格式检查通过。BATCH-0/24 的“286/330 错误、32/33 文件”与 BATCH-28 的“208 errors/17 files”是历史口径，不能与当前数字直接作同范围比较。公共函数 docstring 约 29.8%，参数/返回标注率约 93.1%（后两项为历史快照，本批未重测）。
+- BATCH-27 审核与 P0 修复：全量质量门禁通过（真实 Redis 6.0.16 库 2，**696 passed / 0 skipped**，175 文件格式、core 0/0、audit mypy 8 文件）；修复 job queue `NORMAL→FULL`、JobRunner 活跃 job 本地重回收、Redis 任务入口结果/死信 MAXLEN 盲裁剪与 6.0 PENDING 回退、NNG inbox 接线缺失、RBAC 写路由与扩展鉴权、审计 detail 非法 JSON、服务停机假成功、交易执行器静默死亡/停机发单/订单流裁剪、TimedTask 台账生命周期与 pending 恢复、RedisStream 适配器能力探针 fail-open 与多组安全裁剪边界。新增 `tests/test_production_p0_audit.py` **26 用例**；未新增/重写演练 JSON，`manifest.json` 仍 16 文件并绑定旧提交。完整审核报告与 P0–P3 待办见 `docs/financial-production-audit-2026-12-27.md`。
+- BATCH-28 P1 完善：全量质量门禁通过（真实 Redis 库 2，**706 passed / 0 skipped**，176 文件格式、core 0/0、audit mypy 8 文件）；落地 HTTP 并发预算 503/认证失败限速 429/读超时/`budget_stats`（`security_drill.py` 实测 429 且移除 gap），`/ready` 接入 Redis ping、扩展健康与 `job_runner` 存活检查，面板轮询读审计豁免，ProcessService 监督线程存活拒绝重复 start，`run.py` 停机顺序调整为服务→API→扩展，TimedTask 增加 `execute_window` 业务钩子与失败 `fail_window`/backfill 业务执行/恢复重试。新增 `tests/test_production_p1_batch28.py` **10 用例**；未改类型 baseline、未重写演练 JSON。
+- BATCH-29 Q-P1-03：生产包 mypy 从 208 errors/17 files 收敛到 **0 errors / 0 files / 119 checked**，`type_gate.py --production` 以无 baseline 方式纳入 `quality_gate.py`、Makefile 与文档；新增 `scripts/freeze_artifact.py`（脏工作树拒绝、依赖与配置哈希/脱敏、确定性 `artifact_digest`、`--verify`）及 `tests/test_artifact_freeze.py` 5 例、type/quality gate 4 例，全量 **715 passed / 0 skipped**、**178 文件**格式、core/production 类型均 0、audit mypy 8 文件通过；已授权提交并在干净提交上生成 `task_io_logs/release/artifact.json`、`--verify` 通过，Q-P1-03 转 CLOSED-PENDING-REVIEW 待人工复核。
 
 这些证据用于确定整改优先级，不作为金融生产达标证明。

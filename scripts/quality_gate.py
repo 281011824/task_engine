@@ -88,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         ("ruff lint", [python, "-m", "ruff", "check", "."]),
         ("ruff format", [python, "-m", "ruff", "format", "--check", "."]),
         ("core type gate", [python, "scripts/type_gate.py"]),
+        ("production type gate", [python, "scripts/type_gate.py", "--production"]),
         ("audit mypy", [python, "-m", "mypy"]),
     ]
     failures: list[tuple[str, int]] = []

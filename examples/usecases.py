@@ -387,7 +387,7 @@ def case_6_batch_concurrent_services() -> None:
     classes = discover_services()
     assert len(classes) >= 8, f"预期 ≥ 8 个自动发现类, 得到 {len(classes)}"
 
-    services = []
+    services: list[ThreadService] = []
     with ThreadPoolExecutor(max_workers=10) as ex:
         futures = []
         for _ in range(10):
@@ -486,7 +486,7 @@ def demo_http_submit() -> None:
     tid = body["task_id"]
 
     # 等 done（与 case_2 的轮询复用逻辑：10s 超时）
-    cur = {}
+    cur: dict[str, Any] = {}
     for _ in range(100):
         st2, cur = _http_get("127.0.0.1", port, f"/api/v1/run/{tid}")
         if st2 == 200 and cur.get("status") == "done":

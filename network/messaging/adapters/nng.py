@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from functools import partial
 from typing import Any
 
 from task_engine.core.delivery.inbox_guard import InboxBusy, InboxGuard
@@ -69,7 +70,9 @@ class TransportSubscription:
                     handler(message)
                 else:
                     self._inbox.run(
-                        message.message_id, self._topic, lambda m=message: handler(m)
+                        message.message_id,
+                        self._topic,
+                        partial(handler, message),
                     )
             except InboxBusy:
                 # 另一处理者持租约：不执行。NNG 是实时通路，丢弃可接受但必须计数

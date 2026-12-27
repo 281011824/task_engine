@@ -156,10 +156,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not response:
                 continue
-            for _, entries in response:
-                for msg_id, fields in entries:
-                    cursor = msg_id
-                    request_id = fields.get("request_id", "")
+            parsed_response: Any = response
+            for _, entries in parsed_response:
+                for msg_id, raw_fields in entries:
+                    if not isinstance(raw_fields, dict):
+                        continue
+                    fields: dict[str, Any] = raw_fields
+                    cursor = str(msg_id)
+                    request_id = str(fields.get("request_id", ""))
                     if request_id in pending and request_id not in results:
                         latency_ms = (time.perf_counter() - pending[request_id]) * 1000
                         results[request_id] = {**fields, "_latency_ms": latency_ms}

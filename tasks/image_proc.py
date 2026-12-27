@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from image_proc import ensure_sample_image, run_pipeline
 
@@ -44,7 +45,7 @@ class ImageProcTask(ThreadService):
     # 构造参数按 dataclass 契约校验（未知参数 / 类型错误 → 400）
     params_schema = ImageProcParams
 
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         params = self.params
         if not isinstance(params, ImageProcParams):
@@ -65,7 +66,8 @@ class ImageProcTask(ThreadService):
             threshold=self._threshold,
             min_area=self._min_area,
         )
-        self.last_result = result.to_dict()
+        payload: dict[str, object] = dict(result.to_dict())
+        self.last_result = payload
         self.logger.info(
             "image_proc: %dx%d threshold=%d(%s) regions=%d (%.1fms)",
             result.width,
@@ -75,7 +77,7 @@ class ImageProcTask(ThreadService):
             result.region_count,
             result.elapsed_ms,
         )
-        return self.last_result
+        return payload
 
     def idle_seconds(self) -> float:
         return self._interval

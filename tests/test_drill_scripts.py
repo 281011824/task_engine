@@ -83,8 +83,9 @@ def test_security_drill_smoke(tmp_path: Path) -> None:
     assert checks["cross_action_403"] is True
     assert checks["no_token_in_db"] is True
     assert checks["audit_chain_intact"] is True
-    # 限速未实现必须如实进 gaps，而不是被静默忽略
-    assert any(gap["gap"] == "no-rate-limit" for gap in data["gaps"])
+    # BATCH-28：认证失败限速已实现，20 次失败鉴权必须出现 429 且不再记 gap
+    assert checks["rate_limit_present"] is True
+    assert not any(gap["gap"] == "no-rate-limit" for gap in data["gaps"])
 
 
 def test_capacity_drill_smoke(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 # 让两种 cwd 都能 import 到 task_engine 包
 _PKG_ROOT = Path(__file__).resolve().parent.parent
@@ -81,11 +82,11 @@ class EngineClient:
                 raw = resp.read().decode()
                 return resp.status, json.loads(raw)
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")
+            error_body = exc.read().decode(errors="replace")
             try:
-                return exc.code, json.loads(body)
+                return exc.code, json.loads(error_body)
             except Exception:
-                return exc.code, body
+                return exc.code, error_body
         except (urllib.error.URLError, ConnectionError, OSError):
             return 0, f"连接失败：{url}（引擎可能未启动）"
 
@@ -193,7 +194,7 @@ class EngineClient:
                 + "Task"
             )
             class_path = f"task_engine.tasks.{name}.{cls_name}"
-        payload = {"name": name, "class": class_path}
+        payload: dict[str, Any] = {"name": name, "class": class_path}
         if kwargs:
             payload["kwargs"] = kwargs
         code, data = self._post(self.api_base, "/api/v1/services", payload)
@@ -470,7 +471,12 @@ def cmd_status(client: EngineClient) -> int:
         print(f"❌  引擎连接失败（health={client.health_base}/health）")
         print("    请先启动引擎:  python cli.py run")
         return 1
-    print(f"✅  引擎健康：{data.get('status', 'ok')}  {data.get('dependencies', {})}")
+    if isinstance(data, dict):
+        print(
+            f"✅  引擎健康：{data.get('status', 'ok')}  {data.get('dependencies', {})}"
+        )
+    else:
+        print(f"⚠️  引擎健康响应不可解析：{data}")
     code, data = client._get(client.health_base, "/ready")
     if isinstance(data, dict):
         print(f"{'✅' if data.get('ready') else '⚠️'}  Ready: {data.get('checks', {})}")

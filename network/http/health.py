@@ -14,6 +14,7 @@ import logging
 import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 from task_engine.core.base import ThreadService
 from task_engine.core.external import ExternalTaskRegistry
@@ -44,10 +45,11 @@ class HealthServer:
         port: int = 0,
         deps_probe: dict[str, bool] | None = None,
         nng_ctrl: ThreadService | None = None,
-        redis_client: object | None = None,
+        redis_client: Any | None = None,
         auth_token: str = "",
         external_registry: ExternalTaskRegistry | None = None,
         metrics_provider: Callable[[], str] | None = None,
+        extra_checks: Callable[[], dict[str, bool]] | None = None,
     ) -> None:
         self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
         self._external = (
@@ -58,12 +60,14 @@ class HealthServer:
         self._deps = deps_probe or {}
         self._nng_ctrl = nng_ctrl
         self._redis_client = redis_client
+        self._extra_checks = extra_checks
         self._auth_token = auth_token  # 🔒 只读鉴权 token（空串 = 开发态）
         # 🆕 额外指标提供者（队列 / Worker / 外部任务），返回已格式化的 exposition 片段
         self._metrics_provider = metrics_provider
         self._bind_is_loopback = _is_loopback_host(host)
         self._actual_port = 0
         self._thread: threading.Thread | None = None
+        self._httpd: ThreadingHTTPServer | None = None
 
         # 🔒 非回环 + 空 token：/health /ready 保持公开，但敏感端点 /status /metrics 关闭
         if not auth_token and not self._bind_is_loopback:
@@ -76,6 +80,8 @@ class HealthServer:
         server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
+            timeout = 5.0  # 慢客户端读取超时，避免健康端点线程长期占用
+
             def log_message(self, fmt, *args):  # noqa: A002
                 logger.debug("health: " + fmt % args)
 
@@ -157,7 +163,7 @@ class HealthServer:
             self._httpd = None
             return
         self._actual_port = self._httpd.server_address[1]
-        self._thread: threading.Thread | None = None
+        self._thread = None
 
     # ------------------------------------------------------------------ 指标生成
 
@@ -275,6 +281,17 @@ class HealthServer:
                 checks["redis"] = False
         else:
             checks["redis"] = True  # 未启用 → 跳过
+
+        # 额外依赖检查（扩展健康 / 关键组件运行态）；异常必须显式判未就绪
+        if self._extra_checks is not None:
+            try:
+                extra = self._extra_checks()
+                if isinstance(extra, dict):
+                    for name, ok in extra.items():
+                        checks[str(name)] = bool(ok)
+            except Exception as exc:
+                logger.error("health: extra readiness checks failed: %s", exc)
+                checks["extra_checks"] = False
 
         all_ok = all(checks.values())
         return all_ok, checks

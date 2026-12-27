@@ -61,7 +61,7 @@ def test_quality_gate_aggregates_failed_checks(monkeypatch) -> None:
     monkeypatch.setattr(gate, "_run_pytest", lambda: 0)
 
     assert gate.main([]) == 1
-    assert len(calls) == 4
+    assert len(calls) == 5
 
 
 def test_quality_gate_blocks_format_drift(monkeypatch) -> None:
@@ -78,6 +78,22 @@ def test_quality_gate_blocks_format_drift(monkeypatch) -> None:
 
     assert gate.main([]) == 1
     assert any("format" in command and "--check" in command for command in calls)
+
+
+def test_quality_gate_blocks_production_type_debt(monkeypatch) -> None:
+    gate = _load_gate()
+    monkeypatch.setenv("TASK_ENGINE_TEST_REDIS_URL", "redis://localhost:6379/2")
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str]) -> int:
+        calls.append(command)
+        return int("--production" in command)
+
+    monkeypatch.setattr(gate, "_run", fake_run)
+    monkeypatch.setattr(gate, "_run_pytest", lambda: 0)
+
+    assert gate.main([]) == 1
+    assert any("--production" in command for command in calls)
 
 
 def test_quality_gate_requires_real_redis_before_running(monkeypatch) -> None:

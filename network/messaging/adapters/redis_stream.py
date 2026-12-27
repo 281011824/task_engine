@@ -16,6 +16,7 @@ import logging
 import threading
 import time
 import uuid
+from functools import partial
 from typing import Any
 
 from task_engine.core.delivery.inbox_guard import InboxBusy, InboxGuard
@@ -224,7 +225,7 @@ class RedisStreamSubscription:
                         self._inbox.run(
                             message.message_id,
                             self._topic,
-                            lambda m=message: handler(m),
+                            partial(handler, message),
                         )
                 except InboxBusy:
                     # 另一消费者持租约：不执行也不 ACK，留在 PEL 等 claim 后重投
@@ -373,6 +374,13 @@ class RedisStreamAdapter:
         self._capabilities["trim_minid"] = self._version_at_least(*_TRIM_MINID_VERSION)
         probe_stream = f"{self.stream_prefix}__capability_probe__"
         try:
+            # 先确保探测组存在，避免 NOGROUP 与"命令不支持"混淆；任何异常都 fail-closed
+            try:
+                self.client.xgroup_create(
+                    probe_stream, _RECLAIM_PROBE_GROUP, id="0", mkstream=True
+                )
+            except Exception:
+                pass  # BUSYGROUP（已存在）可继续；其他错误由 xautoclaim 兜底判失败
             self.client.xautoclaim(
                 probe_stream,
                 _RECLAIM_PROBE_GROUP,
@@ -383,10 +391,8 @@ class RedisStreamAdapter:
         except Exception as exc:
             detail = str(exc).strip().splitlines()
             reason = detail[0] if detail else type(exc).__name__
-            supported = "unknown command" not in reason.lower()
-            if not supported:
-                self._capability_detail = reason
-            self._capabilities["xautoclaim"] = supported
+            self._capability_detail = reason
+            self._capabilities["xautoclaim"] = False
         else:
             self._capabilities["xautoclaim"] = True
 
@@ -421,23 +427,59 @@ class RedisStreamAdapter:
     def _stream_depth(self, stream: str) -> int:
         return int(self.client.xlen(stream))
 
+    @staticmethod
+    def _stream_id_key(value: str) -> tuple[int, int] | None:
+        parts = value.split("-", 1)
+        if len(parts) != 2:
+            return None
+        try:
+            return (int(parts[0]), int(parts[1]))
+        except ValueError:
+            return None
+
     def _safe_trim_boundary(self, stream: str) -> str:
-        """返回可安全删除的上界（严格小于该 ID 的条目均可回收）。"""
-        rows = self.client.xpending_range(stream, self.group, min="-", max="+", count=1)
-        if rows:
-            row = rows[0] if isinstance(rows[0], dict) else {}
-            return str(row.get("message_id") or row.get("messageId") or "")
+        """返回可安全删除的上界（严格小于该 ID 的条目均可回收）。
+
+        必须对所有消费组取最小安全边界：只看当前组会删掉其他 group 尚未
+        确认/投递的消息，属于静默消息丢失。
+        """
         try:
             groups = self.client.xinfo_groups(stream)
         except Exception as exc:
             self._last_trim_error = f"读取消费组进度失败：{exc}"
             return ""
-        for group in groups:
-            if not isinstance(group, dict) or group.get("name") != self.group:
-                continue
-            delivered = group.get("last-delivered-id") or group.get("last_delivered_id")
-            return str(delivered or "")
-        return ""
+        group_rows = [g for g in (groups or []) if isinstance(g, dict)]
+        names = [str(g.get("name")) for g in group_rows if g.get("name")]
+        if not names:
+            names = [self.group]
+        last_delivered = {
+            str(g.get("name")): str(
+                g.get("last-delivered-id") or g.get("last_delivered_id") or ""
+            )
+            for g in group_rows
+            if g.get("name")
+        }
+        boundaries: list[str] = []
+        for name in names:
+            try:
+                rows = self.client.xpending_range(
+                    stream, name, min="-", max="+", count=1
+                )
+            except Exception as exc:
+                self._last_trim_error = f"读取消费组 {name} PENDING 失败：{exc}"
+                return ""
+            if rows:
+                row = rows[0] if isinstance(rows[0], dict) else {}
+                candidate = str(row.get("message_id") or row.get("messageId") or "")
+            else:
+                candidate = last_delivered.get(name, "")
+            if not candidate or self._stream_id_key(candidate) is None:
+                self._last_trim_error = f"无法确定消费组 {name} 安全裁剪边界"
+                return ""
+            boundaries.append(candidate)
+        if not boundaries:
+            return ""
+        return min(boundaries, key=lambda value: self._stream_id_key(value) or (0, 0))
 
     def _relieve_pressure(self, stream: str) -> None:
         """只回收已确认区间；无法证明安全时保持原样，由背压阻断发布。"""

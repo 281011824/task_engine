@@ -63,6 +63,15 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _result_dict(consumer: NngConsumerTask) -> dict[str, Any]:
+    result = consumer.last_result
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            f"consumer.last_result is not a dict: {type(result).__name__}"
+        )
+    return result
+
+
 def _lines(path: Path) -> list[str]:
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
@@ -123,10 +132,10 @@ def main() -> int:
             # 场景 1：同一 request_id 两次
             push(pusher, "req-dup")
             consumer.run_once()
-            first = dict(consumer.last_result)
+            first = _result_dict(consumer)
             push(pusher, "req-dup")
             consumer.run_once()
-            second = dict(consumer.last_result)
+            second = _result_dict(consumer)
             after_dup = len(_lines(effects))
 
             # 场景 2：另一条正常消息
@@ -137,7 +146,7 @@ def main() -> int:
             # 场景 3：缺 request_id
             push(pusher, None)
             consumer.run_once()
-            missing = dict(consumer.last_result)
+            missing = _result_dict(consumer)
             after_missing = len(_lines(effects))
 
             # 场景 4：另一消费者持租约
@@ -145,7 +154,7 @@ def main() -> int:
             holder.begin_inbox("nng.tasks:req-busy", "nng.tasks")
             push(pusher, "req-busy")
             consumer.run_once()
-            busy = dict(consumer.last_result)
+            busy = _result_dict(consumer)
             after_busy = len(_lines(effects))
             holder.close()
 

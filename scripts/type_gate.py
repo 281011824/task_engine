@@ -20,8 +20,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "core"
+PRODUCTION_TARGET = "task_engine"
+PRODUCTION_EXCLUDES = ("task_engine/tests", "task_engine/scaffold/templates")
 BASELINE = Path(__file__).resolve().parent / "type_baseline.json"
 _ERROR_LINE = re.compile(r"^(\S+\.py):\d+: error: ")
+
+
+def _mypy_command(target: str) -> list[str]:
+    command = [sys.executable, "-m", "mypy", target]
+    if target == PRODUCTION_TARGET:
+        for exclude in PRODUCTION_EXCLUDES:
+            command.extend(["--exclude", exclude])
+        command.extend(
+            [
+                "--ignore-missing-imports",
+                "--follow-imports=silent",
+                "--python-version",
+                "3.10",
+            ]
+        )
+    return command
 
 
 def _parse_counts(output: str) -> dict[str, int]:
@@ -39,11 +57,12 @@ def _parse_counts(output: str) -> dict[str, int]:
     return counts
 
 
-def run_mypy() -> dict[str, int]:
+def run_mypy(target: str = TARGET) -> dict[str, int]:
     """跑一次 mypy，返回 {文件: 错误数}；mypy 自身异常时以退出码 2 结束。"""
+    cwd = ROOT.parent if target == PRODUCTION_TARGET else ROOT
     proc = subprocess.run(
-        [sys.executable, "-m", "mypy", TARGET],
-        cwd=ROOT,
+        _mypy_command(target),
+        cwd=cwd,
         capture_output=True,
         text=True,
     )
@@ -75,9 +94,30 @@ def load_baseline() -> dict[str, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="mypy 增量门禁（core 目录）")
+    parser = argparse.ArgumentParser(
+        description="mypy 增量门禁（core 目录）或生产包零错误门禁"
+    )
     parser.add_argument("--update", action="store_true", help="用当前结果重写基线")
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help="检查生产包（排除 tests/templates）并要求 0 类型错误",
+    )
     args = parser.parse_args(argv)
+
+    if args.production:
+        counts = run_mypy(PRODUCTION_TARGET)
+        total = sum(counts.values())
+        print(
+            f"mypy {PRODUCTION_TARGET}: {total} errors / {len(counts)} files "
+            "(required 0)"
+        )
+        if total:
+            for file, count in sorted(counts.items()):
+                print(f"  ✗ {file}: {count}")
+            print("生产包存在类型错误；必须修复而不是降低标准")
+            return 1
+        return 0
 
     counts = run_mypy()
     total = sum(counts.values())

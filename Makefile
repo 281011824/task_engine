@@ -5,7 +5,8 @@
 PYTHONPATH:=..
 
 .PHONY: list run demo once monitor test test-all bench compileall clean \
-        audit-gate audit-gate-full audit-gate-strict type-gate quality-gate gate
+        audit-gate audit-gate-full audit-gate-strict type-gate quality-gate gate \
+        freeze-artifact
 
 # ------------------------------------------------------------------ 基础运行
 list:
@@ -59,9 +60,14 @@ audit-gate-strict:
 	PYTHONPATH=$(PYTHONPATH) python3 tests/audit/run_gate.py --profile full \
 		--strict --strict-jitter --with-redis --forbid-skip --repeat 3
 
-# 类型门禁：core 目录只卡新增错误（基线见 scripts/type_baseline.json）
+# 类型门禁：core 只卡新增错误（基线见 scripts/type_baseline.json），生产包要求 0 错误
 type-gate:
 	python3 scripts/type_gate.py
+	python3 scripts/type_gate.py --production
+
+# 运行配置/制品冻结（要求干净工作树）
+freeze-artifact:
+	python3 scripts/freeze_artifact.py
 
 # 本地与 CI 共用：静态检查 + 全量测试（金融 skip 失败）
 quality-gate:

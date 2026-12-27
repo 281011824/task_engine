@@ -12,6 +12,7 @@ import asyncio
 import time
 from collections import Counter
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlparse
 
 from task_engine import TaskParams, ThreadService
@@ -52,7 +53,7 @@ class AsyncIOTask(ThreadService):
     remote_invocable = True
     params_schema = AsyncIOParams
 
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         params = self.params
         if not isinstance(params, AsyncIOParams):

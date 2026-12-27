@@ -22,7 +22,16 @@ import threading
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from task_engine.core.coordination.agent import InstanceAgent
+    from task_engine.core.coordination.leader import LeaderReconciler
+    from task_engine.core.coordination.store import DesiredStateStore
+    from task_engine.core.extensions import ExtensionContext, RouteRegistry
+    from task_engine.core.job_queue import JobQueueStore
+    from task_engine.core.security.gate import SecurityGate
+    from task_engine.core.worker_pool import WorkerPool
 
 # 让 `python run.py` 也能找到 task_engine 包（cwd=task_engine/ 时父目录才是包根）
 _PKG_ROOT = Path(__file__).resolve().parent.parent  # /opt/stock_pro
@@ -276,40 +285,83 @@ class _EngineState:
     """
 
     def __init__(self, **options: Any) -> None:
-        # 启动参数默认值：由 run_engine 以关键字覆盖，声明在此仅为 mypy 可追踪
+        # ---- 启动参数（与 run_engine 同名参数一一对应；默认值与 CLI 一致）
+        self.tasks_package: str | list[str] = "tasks"
+        self.http_host: str = "127.0.0.1"
+        self.http_port: int = 8765
+        self.only: str | None = None
+        self.once: bool = False
+        self.watch_dirs: list[str] | None = None
+        self.scan_interval: float = 2.0
+        self.enable_hot_registry: bool = True
+        self.auto_start_new: bool = False
+        self.api_port: int = 0
+        self.auth_token: str = ""
+        self.rbac_config: str | None = None
+        self.audit_log: str = "task_io_logs/audit.db"
+        self.approvals_db: str = "task_io_logs/approvals.db"
+        self.isolation_all: bool = False
+        self.coordination: bool = False
+        self.redis_url: str | None = None
+        self.instance_id: str | None = None
+        self.zone: str = "default"
+        self.capacity: int = 10
+        self.key_prefix: str = "te"
+        self.daemon: bool = False
+        self.log_file: str = ""
+        self.log_max_bytes: int = 10 * 1024 * 1024
+        self.log_backups: int = 5
+        self.worker_process: bool = False
+        self.worker_options: dict[str, Any] | None = None
+        self.job_db: str = "task_io_logs/jobs.db"
+        self.job_concurrency: int = 8
+        self.job_lease_seconds: float = 300.0
+        self.job_max_attempts: int = 3
         self.job_max_pending: int = 32
         self.job_max_queue: int = 100_000
+        self.extensions: list[Any] | None = None
+        self.extension_args: argparse.Namespace | None = None
+        self.config_store: ConfigStore | None = None
+        self.redis_stream_url: str | None = None
+        self.redis_stream: str | None = None
+        self.redis_group: str | None = None
+        self.redis_result_stream: str | None = None
+        self.redis_ingest_journal: str | None = None
+        self.nng_ingest_journal: str | None = "task_io_logs/nng_ingest.db"
+        self.nng_bind_url: str | None = None
+        self.nng_result_pub_url: str | None = None
+        self.nng_socket_type: str = "pull"
         self.__dict__.update(options)
         # ---- 运行期资源（各阶段填充）
         self.coordination_mode: bool = False
-        self.panel_cfg: dict = {}
-        self.external_cfg: dict = {}
+        self.panel_cfg: dict[str, Any] = {}
+        self.external_cfg: dict[str, Any] = {}
         self.started_at: float = 0.0
         self.packages: list[str] = []
-        self.descriptors: list = []
+        self.descriptors: list[Any] = []
         self.carriers: dict[str, str] = {}
-        self.deps: dict = {}
-        self.services: list = []
-        self.worker = None
-        self.registry = None
-        self.stop_flag: dict = {"v": False}
+        self.deps: dict[str, Any] = {}
+        self.services: list[Any] = []
+        self.worker: WorkerPool | None = None
+        self.registry: HotTaskRegistry | None = None
+        self.stop_flag: dict[str, bool] = {"v": False}
         self.stop_event = threading.Event()
         self.restart_requested = threading.Event()
         self.services_lock = threading.RLock()
-        self.extension_routes = None
-        self.extension_ctx = None
-        self.active_extensions: list = []
-        self.coord_store = None
-        self.coord_agent = None
-        self.coord_leader = None
-        self.external_registry = None
-        self.health = None
-        self.api = None
-        self.security_gate = None
-        self.job_store = None
-        self.config_sync = None
-        self.pid_file = None
-        self.engine_control = None
+        self.extension_routes: RouteRegistry | None = None
+        self.extension_ctx: ExtensionContext | None = None
+        self.active_extensions: list[Any] = []
+        self.coord_store: DesiredStateStore | None = None
+        self.coord_agent: InstanceAgent | None = None
+        self.coord_leader: LeaderReconciler | None = None
+        self.external_registry: ExternalTaskRegistry | None = None
+        self.health: HealthServer | None = None
+        self.api: APIServer | None = None
+        self.security_gate: SecurityGate | None = None
+        self.job_store: JobQueueStore | None = None
+        self.config_sync: ConfigSyncLoop | None = None
+        self.pid_file: Path | None = None
+        self.engine_control: dict[str, Any] | None = None
         self.sd_watchdog_stop: threading.Event | None = None
 
 
@@ -318,19 +370,20 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
     state.coordination_mode = bool(state.coordination)
 
     # 统一配置：engine.json 校验失败就拒绝启动（配置写错不能带病运行）
-    state.config_store = state.config_store or ConfigStore()
+    config_store = state.config_store or ConfigStore()
+    state.config_store = config_store
     try:
-        state.config_store.ensure_dirs()
-        state.config_store.load_engine()
-        state.panel_cfg = state.config_store.panel_settings()
-        state.external_cfg = state.config_store.external_settings()
+        config_store.ensure_dirs()
+        config_store.load_engine()
+        state.panel_cfg = config_store.panel_settings()
+        state.external_cfg = config_store.external_settings()
     except ConfigError as exc:
         log.error("配置校验失败，拒绝启动：%s", exc)
         return 2
     log.info(
         "配置目录：%s（任务配置 %d 个）",
-        state.config_store.root,
-        len(state.config_store.task_names()),
+        config_store.root,
+        len(config_store.task_names()),
     )
     state.started_at = time.time()
     if state.coordination_mode:
@@ -413,8 +466,10 @@ def _detach_if_daemon(state: _EngineState) -> int:
 
 def _make_service(state: _EngineState, d):
     """按描述符构造服务实例（自动注入；支持子进程隔离）。"""
+    config_store = state.config_store
+    assert config_store is not None
     try:
-        task_params = state.config_store.get_task(d.name).params
+        task_params = config_store.get_task(d.name).params
     except ConfigError as exc:
         raise ConfigError(f"{d.name}: {exc}") from exc
     if (
@@ -452,6 +507,7 @@ def _discover_and_build(state: _EngineState) -> int:
     )
 
     # ①.5 已从注册表删除（delete）的任务：不参与启动与配置同步
+    assert state.config_store is not None
     excluded = state.config_store.excluded_tasks()
     want_only = split_only(state.only)
     if want_only & excluded:
@@ -489,6 +545,7 @@ def _discover_and_build(state: _EngineState) -> int:
     # ②.0 任务级配置：先把当前任务集落盘，再按 enabled 过滤
     if not state.coordination_mode:
         try:
+            assert state.config_store is not None
             state.config_store.sync([], descriptors=descriptors, force=True)
             kept = []
             for d in selected:
@@ -525,10 +582,10 @@ def _discover_and_build(state: _EngineState) -> int:
     # ③ 准备依赖（实际项目里换成 DB / Redis / Config 等）
     # 支持两种调用方式：`python run.py` (cwd=task_engine/) 或 `python -m task_engine.run`
     try:
-        from task_engine.tasks.weather_task import _MockWeatherAPI
+        weather_module = importlib.import_module("task_engine.tasks.weather_task")
     except ImportError:
-        from tasks.weather_task import _MockWeatherAPI
-    state.deps["weather_api"] = _MockWeatherAPI()
+        weather_module = importlib.import_module("tasks.weather_task")
+    state.deps["weather_api"] = weather_module._MockWeatherAPI()
 
     # ④ 构造实例（协调模式下不预构造本地任务 —— Agent 按期望状态驱动启停）
     if state.worker_process:
@@ -539,16 +596,17 @@ def _discover_and_build(state: _EngineState) -> int:
             for d in selected
             if d.name != "task_registry"
         ]
-        state.worker = WorkerPool(
+        worker_pool = WorkerPool(
             worker_specs,
             log_level=logging.getLevelName(log.getEffectiveLevel()),
             package_root=str(_PKG_ROOT),
             **(state.worker_options or {}),
         )
-        if not state.worker.start():
+        state.worker = worker_pool
+        if not worker_pool.start():
             log.error("Worker 启动失败，终止引擎")
             return 1
-        state.services = [state.worker.proxy(spec["name"]) for spec in worker_specs]
+        state.services = [worker_pool.proxy(spec["name"]) for spec in worker_specs]
         log.info(
             "Worker mode ON: manager pid=%d, tasks=%d",
             os.getpid(),
@@ -592,7 +650,9 @@ def _attach_remote_consumers(state: _EngineState) -> int:
             return 1
         if not consumer.ready:
             log.error(
-                "Redis transport consumer failed to connect: %s", state.redis_stream_url
+                "Redis transport consumer failed to connect/preflight: %s (%s)",
+                state.redis_stream_url,
+                getattr(consumer, "init_error", "") or "unknown error",
             )
             return 1
         if journal_path is None:
@@ -617,24 +677,35 @@ def _attach_remote_consumers(state: _EngineState) -> int:
             return 1
         from task_engine.tasks.nng_consumer import NngConsumerTask
 
+        nng_journal_path = None
+        if state.nng_ingest_journal and state.nng_ingest_journal != "off":
+            nng_journal_path = state.nng_ingest_journal
         nng_consumer = NngConsumerTask(
             bind_url=state.nng_bind_url,
             socket_type=state.nng_socket_type,
             result_pub_url=state.nng_result_pub_url or None,
+            journal_path=nng_journal_path,
             name="nng_consumer",
         )
         if not nng_consumer.ready:
             nng_consumer.stop()
             log.error(
-                "NNG transport consumer failed to listen on %s", state.nng_bind_url
+                "NNG transport consumer failed to start on %s (check inbox ledger: %s)",
+                state.nng_bind_url,
+                nng_journal_path or "off",
             )
             return 1
+        if nng_journal_path is None:
+            log.warning(
+                "NNG transport ON without inbox ledger — redelivery can repeat side effects"
+            )
         state.services.append(nng_consumer)
         log.info(
-            "Remote transport ON: NNG %s bind=%s result_pub=%s",
+            "Remote transport ON: NNG %s bind=%s result_pub=%s inbox=%s",
             state.nng_socket_type,
             state.nng_bind_url,
             state.nng_result_pub_url or "off (结果不会回传)",
+            nng_journal_path or "off",
         )
     return 0
 
@@ -659,20 +730,22 @@ def _setup_extensions(state: _EngineState) -> int:
             state.stop_event.set()
 
         state.engine_control = {"stop": _panel_stop, "restart": _panel_restart}
-    state.extension_routes = RouteRegistry()
-    state.extension_ctx = ExtensionContext(
+    extension_routes = RouteRegistry()
+    state.extension_routes = extension_routes
+    extension_ctx = ExtensionContext(
         args=state.extension_args
         if state.extension_args is not None
         else argparse.Namespace(),
         event_bus=get_event_bus(),
-        routes=state.extension_routes,
+        routes=extension_routes,
         state_dir="task_io_logs",
         stop_event=state.stop_event,
     )
+    state.extension_ctx = extension_ctx
     for extension in state.extensions or []:
         try:
-            extension.register_routes(state.extension_ctx)
-            extension.start(state.extension_ctx)
+            extension.register_routes(extension_ctx)
+            extension.start(extension_ctx)
             state.active_extensions.append(extension)
             log.info("extension started: %s", extension.status())
         except Exception:
@@ -703,9 +776,10 @@ def _setup_hot_registry(state: _EngineState) -> None:
         return
     pkg = importlib.import_module(state.packages[0])
     pkg_root = Path(pkg.__file__).resolve().parent  # type: ignore[arg-type]
-    roots = [pkg_root] + [Path(p).resolve() for p in (state.watch_dirs or [])]
-    state.registry = HotTaskRegistry(roots, package=state.packages[0])
-    registry = state.registry
+    roots: list[str | Path] = [pkg_root]
+    roots.extend(Path(p).resolve() for p in (state.watch_dirs or []))
+    registry = HotTaskRegistry(roots, package=state.packages[0])
+    state.registry = registry
     initial = registry.refresh()
     log.info(
         "Hot registry ready: roots=%s active=%d (generation=%d)",
@@ -724,6 +798,7 @@ def _setup_hot_registry(state: _EngineState) -> None:
             if any(s.name == rec.name for s in state.services):
                 continue
             try:
+                svc: Any
                 if state.worker is not None:
                     svc = state.worker.create_service(
                         class_path=f"{rec.module}.{rec.class_name}",
@@ -786,7 +861,8 @@ def _setup_coordination(state: _EngineState) -> None:
         return
     inst_id = state.instance_id or f"{socket.gethostname()}-{os.getpid()}"
     state.instance_id = inst_id
-    state.coord_store = make_store(redis_url=state.redis_url, prefix=state.key_prefix)
+    coord_store = make_store(redis_url=state.redis_url, prefix=state.key_prefix)
+    state.coord_store = coord_store
     backend = "redis" if state.redis_url else "memory"
     log.info(
         "Coordination ON: instance_id=%s zone=%s capacity=%d backend=%s prefix=%s",
@@ -801,8 +877,8 @@ def _setup_coordination(state: _EngineState) -> None:
             "coordination: memory store is single-process only; "
             "pass --redis-url for true multi-instance",
         )
-    state.coord_agent = InstanceAgent(
-        store=state.coord_store,
+    coord_agent = InstanceAgent(
+        store=coord_store,
         instance_id=inst_id,
         services=state.services,
         services_lock=state.services_lock,
@@ -810,10 +886,12 @@ def _setup_coordination(state: _EngineState) -> None:
         zone=state.zone,
         capacity=state.capacity,
     )
-    state.coord_leader = LeaderReconciler(store=state.coord_store, instance_id=inst_id)
+    state.coord_agent = coord_agent
+    coord_leader = LeaderReconciler(store=coord_store, instance_id=inst_id)
+    state.coord_leader = coord_leader
     with state.services_lock:
-        state.services.append(state.coord_leader)  # 先 leader（停机时先停协调面）
-        state.services.append(state.coord_agent)
+        state.services.append(coord_leader)  # 先 leader（停机时先停协调面）
+        state.services.append(coord_agent)
 
 
 def _restart_task(state: _EngineState, name: str) -> tuple[bool, str]:
@@ -846,6 +924,7 @@ def _restart_task(state: _EngineState, name: str) -> tuple[bool, str]:
         return False, f"{type(exc).__name__}: {exc}"
     with state.services_lock:
         state.services.append(service)
+    assert state.config_store is not None
     state.config_store.sync(list(state.services), descriptors=state.descriptors)
     log.info("任务已按最新配置重启：%s", name)
     return True, "已按最新配置重启"
@@ -1008,14 +1087,69 @@ def _start_http(state: _EngineState) -> int:
             continue
         registry = state.external_registry
         bind(lambda registry=registry: registry.snapshot()["tasks"])
-    state.health = HealthServer(
+    redis_probe_url = state.redis_stream_url or (
+        getattr(state, "redis_url", None) if state.coordination_mode else None
+    )
+    redis_probe: Any = None
+    if redis_probe_url:
+        try:
+            import redis as _redis
+
+            redis_probe = _redis.Redis.from_url(
+                redis_probe_url,
+                decode_responses=True,
+                socket_connect_timeout=2.0,
+                socket_timeout=2.0,
+            )
+        except Exception as exc:
+            log.error(
+                "health: Redis probe unavailable for %s: %s", redis_probe_url, exc
+            )
+
+            class _DeadRedisProbe:
+                def __init__(self, reason: str) -> None:
+                    self._reason = reason
+
+                def ping(self) -> bool:
+                    raise RuntimeError(self._reason)
+
+            redis_probe = _DeadRedisProbe(str(exc))
+
+    def _extra_ready_checks() -> dict[str, bool]:
+        checks: dict[str, bool] = {}
+        for extension in list(state.active_extensions):
+            name = getattr(extension, "name", type(extension).__name__)
+            status_fn = getattr(extension, "status", None)
+            if not callable(status_fn):
+                continue
+            try:
+                status = status_fn()
+            except Exception as exc:
+                log.warning("health: extension %s status failed: %s", name, exc)
+                checks[f"extension:{name}"] = False
+                continue
+            if isinstance(status, dict):
+                if "healthy" in status:
+                    checks[f"extension:{name}"] = bool(status["healthy"])
+                elif "ready" in status:
+                    checks[f"extension:{name}"] = bool(status["ready"])
+        api = state.api
+        job_runner = getattr(api, "_job_runner", None) if api is not None else None
+        if job_runner is not None:
+            checks["job_runner"] = bool(getattr(job_runner, "alive", False))
+        return checks
+
+    health = HealthServer(
         state.services,
         host=state.http_host,
         port=state.http_port,
         external_registry=state.external_registry,
         metrics_provider=lambda: _engine_metrics(state),
+        redis_client=redis_probe,
+        extra_checks=_extra_ready_checks,
     )
-    state.health.start()
+    state.health = health
+    health.start()
 
     # ⑦ 可选控制 API（动态注册 / 任务类型 / 服务管理 / 一次性执行）
     if not state.api_port:
@@ -1034,6 +1168,8 @@ def _start_http(state: _EngineState) -> int:
     # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计（未配置主体时显式告警，不静默降级）
     state.security_gate = _build_security_gate(state)
 
+    config_store = state.config_store
+    assert config_store is not None
     api_kwargs = {
         "services": state.services,
         "host": state.http_host,
@@ -1049,7 +1185,7 @@ def _start_http(state: _EngineState) -> int:
         "max_pending_runs": state.job_max_pending,
         "extension_routes": state.extension_routes,
         "external_registry": state.external_registry,
-        "config_store": state.config_store,
+        "config_store": config_store,
         "panel_settings": state.panel_cfg,
         "engine_info": {
             "pid": os.getpid(),
@@ -1066,7 +1202,7 @@ def _start_http(state: _EngineState) -> int:
                 if state.worker_process
                 else "single"
             ),
-            "config_root": str(state.config_store.root),
+            "config_root": str(config_store.root),
         },
         "engine_control": state.engine_control,
         "service_control": {"restart": lambda name: _restart_task(state, name)},
@@ -1077,11 +1213,12 @@ def _start_http(state: _EngineState) -> int:
             instance_id=state.instance_id,
             agent=state.coord_agent,
         )
-    state.api = APIServer(**api_kwargs)
-    state.api.start()
-    if state.api._httpd is None:
+    api = APIServer(**api_kwargs)
+    state.api = api
+    api.start()
+    if api._httpd is None:
         log.error("APIServer failed to start on %s:%d", state.http_host, state.api_port)
-        state.health.stop()
+        health.stop()
         return 1
     return 0
 
@@ -1091,10 +1228,12 @@ def _start_services(state: _EngineState) -> None:
     for svc in state.services:
         svc.start()
 
+    health = state.health
+    assert health is not None
     log.info(
         "All services running. Health: http://%s:%d/status",
         state.http_host,
-        state.health._actual_port,
+        health._actual_port,
     )
     if state.api is not None:
         log.info("Control API: http://%s:%d/api/v1", state.http_host, state.api_port)
@@ -1109,27 +1248,29 @@ def _start_services(state: _EngineState) -> None:
         with state.services_lock:
             return list(state.services)
 
-    state.config_store.sync(
-        _services_snapshot(), descriptors=state.descriptors, force=True
-    )
+    config_store = state.config_store
+    assert config_store is not None
+    config_store.sync(_services_snapshot(), descriptors=state.descriptors, force=True)
     config_sync_interval = max(1.0, min(state.scan_interval, 5.0))
-    state.config_sync = ConfigSyncLoop(
-        state.config_store,
+    config_sync = ConfigSyncLoop(
+        config_store,
         _services_snapshot,
         descriptors_provider=lambda: state.descriptors,
         interval=config_sync_interval,
     )
-    state.config_sync.start()
+    state.config_sync = config_sync
+    config_sync.start()
     log.info(
         "配置同步已启动：%s（每 %.1fs）",
-        state.config_store.tasks_dir,
+        config_store.tasks_dir,
         config_sync_interval,
     )
 
     # 写 PID 文件（与 cli.py 约定一致：同一个临时目录）
-    state.pid_file = Path(tempfile.gettempdir()) / f"task_engine_{state.http_port}.pid"
-    state.pid_file.write_text(str(os.getpid()))
-    log.debug("PID file written: %s", state.pid_file)
+    pid_file = Path(tempfile.gettempdir()) / f"task_engine_{state.http_port}.pid"
+    pid_file.write_text(str(os.getpid()))
+    state.pid_file = pid_file
+    log.debug("PID file written: %s", pid_file)
 
 
 def _wait_for_stop(state: _EngineState) -> None:
@@ -1161,7 +1302,8 @@ def _shutdown(state: _EngineState) -> int:
     """⑩⑪⑫ 优雅停机 → 最终状态 → 面板重启请求。返回进程退出码。"""
     # 先清理 PID 文件（避免孤儿文件）
     try:
-        state.pid_file.unlink(missing_ok=True)
+        if state.pid_file is not None:
+            state.pid_file.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -1169,15 +1311,8 @@ def _shutdown(state: _EngineState) -> int:
     _notify_systemd("STOPPING=1")
     if state.sd_watchdog_stop is not None:
         state.sd_watchdog_stop.set()
-    # 业务扩展最先停（可能产生外部副作用），并唤醒其 SSE 循环
+    # 唤醒扩展 SSE 循环（此时扩展仍存活，供在途服务/任务收尾使用）
     state.stop_event.set()
-    for extension in reversed(state.active_extensions):
-        try:
-            extension.stop()
-        except Exception:
-            log.exception(
-                "stop extension %s failed", getattr(extension, "name", extension)
-            )
     # 协调模式：先停 Leader（停止分配写入），再停 Agent（回收本地任务 + 释放锁）
     if state.coord_leader is not None:
         try:
@@ -1189,6 +1324,8 @@ def _shutdown(state: _EngineState) -> int:
             state.coord_agent.stop()
         except Exception:
             log.exception("stop agent failed")
+    # 先停服务与任务执行器，再关控制面，最后停业务扩展：
+    # 原顺序先停扩展会让在途任务/请求访问已停止的消息总线或交易 runtime。
     for svc in list(state.services):
         if svc in (state.coord_leader, state.coord_agent):
             continue  # 已显式停止
@@ -1201,9 +1338,18 @@ def _shutdown(state: _EngineState) -> int:
             state.worker.stop()
         except Exception:
             log.exception("stop worker failed")
-    state.health.stop()
+    health = state.health
+    assert health is not None
+    health.stop()
     if state.api is not None:
         state.api.stop()
+    for extension in reversed(state.active_extensions):
+        try:
+            extension.stop()
+        except Exception:
+            log.exception(
+                "stop extension %s failed", getattr(extension, "name", extension)
+            )
     if state.security_gate is not None:
         try:
             state.security_gate.close()
@@ -1226,7 +1372,7 @@ def _shutdown(state: _EngineState) -> int:
             log.exception("close coord store failed")
 
     # ⑪ 打印最终状态
-    final_status = state.health.status()
+    final_status = health.status()
     log.info(
         "Final status:\n%s", json.dumps(final_status, indent=2, ensure_ascii=False)
     )
@@ -1281,7 +1427,7 @@ def run_engine(
     job_max_queue: int = 100_000,
     # 🆕 业务扩展（核心不感知任何具体业务）
     extensions: list | None = None,
-    extension_args: object | None = None,
+    extension_args: argparse.Namespace | None = None,
     # 🆕 统一配置目录（None = task_engine/config/）
     config_store: ConfigStore | None = None,
     # 🆕 远程 Transport Consumer（与协调模式的 --redis-url 互相独立）
@@ -1290,6 +1436,7 @@ def run_engine(
     redis_group: str | None = None,
     redis_result_stream: str | None = None,
     redis_ingest_journal: str | None = None,
+    nng_ingest_journal: str | None = "task_io_logs/nng_ingest.db",
     nng_bind_url: str | None = None,
     nng_result_pub_url: str | None = None,
     nng_socket_type: str = "pull",
@@ -1345,6 +1492,7 @@ def run_engine(
         redis_group=redis_group,
         redis_result_stream=redis_result_stream,
         redis_ingest_journal=redis_ingest_journal,
+        nng_ingest_journal=nng_ingest_journal,
         nng_bind_url=nng_bind_url,
         nng_result_pub_url=nng_result_pub_url,
         nng_socket_type=nng_socket_type,
@@ -1641,6 +1789,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--nng-ingest-journal",
+        default="task_io_logs/nng_ingest.db",
+        help=(
+            "NNG 任务入口的持久 inbox 台账路径"
+            "（默认 task_io_logs/nng_ingest.db；传 off 关闭去重，将重复执行副作用）"
+        ),
+    )
+    parser.add_argument(
         "--nng-bind",
         default=None,
         help="启用 NNG 任务入口，如 tcp://*:16400（PULL/SUB bind）",
@@ -1780,6 +1936,7 @@ def main(argv: list[str] | None = None) -> int:
         redis_group=args.redis_group,
         redis_result_stream=args.redis_result_stream,
         redis_ingest_journal=args.redis_ingest_journal,
+        nng_ingest_journal=args.nng_ingest_journal,
         nng_bind_url=args.nng_bind,
         nng_result_pub_url=args.nng_result_pub,
         nng_socket_type=args.nng_socket_type,

@@ -192,8 +192,8 @@ ticker → 权威归档或可靠 Stream（写序号/事件 ID）
 
 ## 7. 当前实现差距与变更管理
 
-- `RedisConsumerTask` 已在结果 `XADD`、死信 `XADD` 或 `XACK` 失败时保留 PENDING 并显式报错，不再误 ACK；`network/messaging` 可靠订阅同样执行“handler 业务提交点 → XACK”，并以故障注入测试守护。
-- `RedisConsumerTask` 配置了 inbox 台账（`journal_path` / `--redis-ingest-journal`）时，确认顺序为“执行 → 结果快照落台账 → 写结果流 → XACK”；重投命中 `applied` 只重放结果不重复执行，台账不可用时不 ACK。崩溃在“副作用已发生、尚未登记已应用”之间仍可能再执行一次，属于 at-least-once 的诚实边界，任务须自带幂等键。
+- `RedisConsumerTask` 已在结果 `XADD`、死信 `XADD` 或 `XACK` 失败时保留 PENDING 并显式报错，不再误 ACK；结果流与死信流默认不携带 `MAXLEN`（避免未消费结果被盲裁剪，显式上限才由配置开启）；陈旧 PENDING 在 Redis 6.0 走 XPENDING+XCLAIM 等价回收，能力探测失败即启动失败；`network/messaging` 可靠订阅同样执行“handler 业务提交点 → XACK”，并以故障注入测试守护。
+- `RedisConsumerTask` / `NngConsumerTask` 配置了 inbox 台账（`journal_path` / `--redis-ingest-journal`、`--nng-ingest-journal`，两者默认均启用）时，确认顺序为“执行 → 结果快照落台账 → 写结果流/回传 → XACK”；重投命中 `applied` 只重放结果不重复执行，台账不可用时不 ACK。崩溃在“副作用已发生、尚未登记已应用”之间仍可能再执行一次，属于 at-least-once 的诚实边界，任务须自带幂等键。
 - 统一 `MessageBus` 已提供声明式 AUTO / 手动路由、NNG 实时适配、Redis Stream 可靠适配、路由解释、健康与审计；`/messaging` 和 `/api/v1/messaging*` 提供控制观测。可靠消息仍按 at-least-once 处理，业务必须用稳定 `message_id` 做幂等。
 - 现有 NNG 行情 demo 是“最新快照”链路，不要求每帧保存，不违反本准则；若需求变为完整行情留存，必须增加权威归档和缺口恢复，不得只调大 NNG 缓冲。
 - 任何例外都必须写入设计 Spec，说明为什么不能采用默认载体、可能丢失或重复的范围、恢复方案和验收测试。未经评审不得通过配置开关、兼容 shim 或静默 fallback 绕过本准则。

@@ -31,11 +31,18 @@ class OrderExecutor:
         on_fatal: Callable[[str], None] | None = None,
         max_queue: int = 1000,
         max_per_second: float = 50.0,
+        stream_maxlen: int | None = None,
     ) -> None:
         if max_queue < 1:
             raise ValueError("max_queue must be >= 1")
         if max_per_second <= 0:
             raise ValueError("max_per_second must be > 0")
+        if stream_maxlen is not None and (
+            isinstance(stream_maxlen, bool)
+            or not isinstance(stream_maxlen, int)
+            or stream_maxlen < 1
+        ):
+            raise ValueError("stream_maxlen must be a positive int or None")
         self._journal = journal
         self._redis_url = redis_url
         self._stream = stream
@@ -43,6 +50,8 @@ class OrderExecutor:
         self._publish = publish
         self._on_fatal = on_fatal
         self._max_per_second = max_per_second
+        # 默认不对实盘订单流做 MAXLEN 盲裁剪：未被券商侧确认的订单不允许静默丢弃。
+        self._stream_maxlen = stream_maxlen
         self._queue: queue.Queue[OrderIntent | None] = queue.Queue(maxsize=max_queue)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -127,7 +136,12 @@ class OrderExecutor:
             # 队列满时不能阻塞停机：消费线程的 get 已有 0.2s 超时且会看到 _stop。
             log.warning("order queue full at stop; sentinel skipped")
         if self._thread is not None:
-            self._thread.join(2.0)
+            self._thread.join(5.0)
+            if self._thread.is_alive():
+                log.error(
+                    "order executor thread still alive after stop timeout; "
+                    "需人工确认无在途下单后再退出"
+                )
         cancelled = 0
         while True:
             try:
@@ -136,17 +150,25 @@ class OrderExecutor:
                 break
             if intent is None:
                 continue
-            event = intent.to_dict(dry_run=self.dry_run)
-            event["status"] = "canceled"
-            self._publish(intent.account, event)
-            self._journal.mark_failed(
-                intent.intent_id, "canceled at stop", retryable=False
-            )
+            self._cancel_intent(intent, "canceled at stop")
             cancelled += 1
         if cancelled:
             log.warning(
                 "order executor stopped with %d queued intents canceled", cancelled
             )
+
+    def _cancel_intent(self, intent: OrderIntent, reason: str) -> None:
+        """取消一个尚未发送的意图：尽力通知 + 标记台账，异常只记录不中断批次。"""
+        event = intent.to_dict(dry_run=self.dry_run)
+        event["status"] = "canceled"
+        try:
+            self._publish(intent.account, event)
+        except Exception:
+            log.exception("order cancel publish failed: %s", intent.intent_id)
+        try:
+            self._journal.mark_failed(intent.intent_id, reason, retryable=False)
+        except Exception:
+            log.exception("order cancel journal failed: %s", intent.intent_id)
 
     @property
     def queue_depth(self) -> int:
@@ -164,10 +186,22 @@ class OrderExecutor:
             if intent is None:
                 break
             wait = next_allowed - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
+            if wait > 0 and self._stop.wait(wait):
+                # 停机期间禁止继续发单：已出队意图按取消处理，不实际下发
+                self._cancel_intent(intent, "canceled at stop")
+                break
+            if self._stop.is_set():
+                self._cancel_intent(intent, "canceled at stop")
+                break
             next_allowed = time.monotonic() + interval
-            self._dispatch(intent)
+            try:
+                self._dispatch(intent)
+            except Exception as err:
+                # 原实现未捕获异常：_publish/_mark_sent 异常会让发送线程静默死亡，
+                # 之后队列堆积且无刹车信号（fail-open）。这里记录、刹车并保持线程存活。
+                log.exception("order executor loop error")
+                self.failed += 1
+                self._fatal(f"order executor loop error: {type(err).__name__}")
 
     def _dispatch(self, intent: OrderIntent) -> None:
         event = intent.to_dict(dry_run=self.dry_run)
@@ -209,7 +243,10 @@ class OrderExecutor:
     def _xadd(self, event: dict[str, Any]) -> None:
         client = self._redis()
         body = json.dumps(event, ensure_ascii=False)
-        client.xadd(self._stream, {"payload": body}, maxlen=100_000, approximate=True)
+        kwargs: dict[str, Any] = {}
+        if self._stream_maxlen is not None:
+            kwargs["maxlen"] = self._stream_maxlen
+        client.xadd(self._stream, {"payload": body}, **kwargs)
 
     def _redis(self):
         with self._lock:
@@ -217,7 +254,10 @@ class OrderExecutor:
                 import redis  # 可选依赖：仅实盘下单时加载
 
                 self._client = redis.Redis.from_url(
-                    self._redis_url, decode_responses=True, socket_timeout=2.0
+                    self._redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=2.0,
+                    socket_timeout=2.0,
                 )
             return self._client
 

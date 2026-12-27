@@ -116,6 +116,7 @@ class TimedTask(ThreadService):
             self._tz = zoneinfo.ZoneInfo(self._timezone_name)
         self._deadline_seconds = params.deadline_seconds
         self._misfire_policy = params.misfire_policy
+        self._ledger_path = params.ledger_path
         self._ledger: WindowLedger | None = None
         if params.ledger_path is not None:
             try:
@@ -139,6 +140,7 @@ class TimedTask(ThreadService):
         self._pending_fire_id: str | None = None
         self._pending_missed = 0
         self._pending_backfill: list[str] = []
+        self._recovery_windows: list[str] = []
         self._last_fire_id: str | None = None
         self._missed_windows = 0
         self._skipped_windows = 0
@@ -240,6 +242,48 @@ class TimedTask(ThreadService):
     def _should_execute(self) -> bool:
         """到期才允许执行循环调用业务；未到期时不改变触发状态。"""
         now = self._now()
+        if self._recovery_windows:
+            recovered = self._recovery_windows
+            self._recovery_windows = []
+            valid_ids: list[str] = []
+            for window_id in recovered:
+                try:
+                    window_dt = datetime.fromisoformat(window_id)
+                except ValueError:
+                    self.logger.error(
+                        "timed_task: invalid pending window id %r, skipped", window_id
+                    )
+                    continue
+                if self._deadline_seconds is not None:
+                    try:
+                        age = (now - window_dt).total_seconds()
+                    except TypeError:
+                        # 时区表示不一致时不误跳，按有效窗口补处理
+                        age = 0.0
+                    if age > self._deadline_seconds:
+                        if self._ledger is not None:
+                            self._ledger.skip_window(
+                                self._task_key,
+                                window_id,
+                                f"deadline expired on recovery: age={age:.1f}s",
+                            )
+                        self._skipped_windows += 1
+                        continue
+                valid_ids.append(window_id)
+            if valid_ids:
+                effective_id = valid_ids[-1]
+                self._pending_fire_id = effective_id
+                self._pending_backfill = valid_ids[:-1]
+                self._pending_missed = 0
+                try:
+                    effective_dt = datetime.fromisoformat(effective_id)
+                except ValueError:
+                    effective_dt = now
+                if self._next_fire_at is None or effective_dt >= self._next_fire_at:
+                    self._next_fire_at = effective_dt + timedelta(
+                        seconds=self._window_seconds()
+                    )
+                return True
         if self._next_fire_at is None:
             self._reset_schedule(now)
         if self._next_fire_at is None or now < self._next_fire_at:
@@ -325,6 +369,15 @@ class TimedTask(ThreadService):
         return True
 
     # ------------------------------------------------------------ 执行
+    def execute_window(self, window_id: str) -> Any:
+        """业务扩展点：子类/脚手架覆写真实窗口业务，默认空操作保持触发语义。
+
+        - 返回非 None 会写入结果 ``business_result``；
+        - 抛异常时窗口会调用 ``fail_window`` 标记 failed 并继续向上抛出，
+          由 ThreadService 记录错误与退避；重启后可按 pending/failed 恢复重试。
+        """
+        return None
+
     def run_once(self) -> dict[str, Any]:
         """执行一次业务；直接调用 execute_once 仍保留手动调试/强制触发语义。"""
         fired_at = self._now()
@@ -388,7 +441,7 @@ class TimedTask(ThreadService):
                 self.last_result = result
                 return dict(result)
 
-        # 执行 backfill（如果有）
+        # 执行 backfill（如果有）：业务钩子与窗口登记成对执行，失败记 failed
         backfill_results: list[dict[str, Any]] = []
         if backfill and self._ledger is not None:
             for bf_id in backfill:
@@ -400,6 +453,15 @@ class TimedTask(ThreadService):
                         "trigger_count": self._trigger_count,
                         "backfill": True,
                     }
+                    try:
+                        business_result = self.execute_window(bf_id)
+                    except Exception as exc:
+                        self._ledger.fail_window(
+                            self._task_key, bf_id, f"{type(exc).__name__}: {exc}"
+                        )
+                        raise
+                    if business_result is not None:
+                        bf_result["business_result"] = business_result
                     self._ledger.complete_window(self._task_key, bf_id, bf_result)
                     backfill_results.append(bf_result)
                 else:
@@ -409,6 +471,18 @@ class TimedTask(ThreadService):
 
         self._last_fire_id = fire_id
         self._trigger_count += 1
+
+        # 真实业务执行：在 complete_window 之前；失败落 failed 并上抛
+        if self._ledger is not None and not is_manual:
+            try:
+                business_result = self.execute_window(fire_id)
+            except Exception as exc:
+                self._ledger.fail_window(
+                    self._task_key, fire_id, f"{type(exc).__name__}: {exc}"
+                )
+                raise
+        else:
+            business_result = self.execute_window(fire_id)
 
         result = {
             "mode": "interval" if self._interval is not None else "cron",
@@ -425,6 +499,8 @@ class TimedTask(ThreadService):
                 else None
             ),
         }
+        if business_result is not None:
+            result["business_result"] = business_result
         if backfill_results:
             result["backfill_executed"] = len(backfill_results)
             result["backfill_fire_ids"] = [r["fire_id"] for r in backfill_results]
@@ -477,9 +553,49 @@ class TimedTask(ThreadService):
         snap["schedule"] = schedule_snap
         return snap
 
+    def _load_recovery_windows(self) -> None:
+        """启动时读取上次崩溃/失败遗留的 pending/failed 窗口（不丢失补处理）。"""
+        self._recovery_windows = []
+        if self._ledger is None:
+            return
+        try:
+            pending = self._ledger.pending_windows(self._task_key)
+        except sqlite3.Error as exc:
+            raise RuntimeError(
+                f"timed_task: cannot read pending windows from ledger: {exc}"
+            ) from exc
+        self._recovery_windows = [str(row["window_start"]) for row in pending]
+        if self._recovery_windows:
+            self.logger.warning(
+                "timed_task: recovering %d pending/failed window(s) for %s: %s",
+                len(self._recovery_windows),
+                self._task_key,
+                self._recovery_windows,
+            )
+
+    def start(self) -> bool:
+        # 停止后重启需重新打开台账，否则会静默退化成“手动触发不登记台账”
+        if self._ledger_path is not None and self._ledger is None:
+            try:
+                self._ledger = WindowLedger(self._ledger_path)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                raise RuntimeError(
+                    f"timed_task: cannot reopen window ledger at {self._ledger_path}: {exc}"
+                ) from exc
+        self._load_recovery_windows()
+        ok = super().start()
+        if not ok:
+            self._recovery_windows = []
+        return ok
+
     def stop(self) -> None:
-        """关闭窗口台账。"""
+        """先停线程再关闭窗口台账；线程被放弃时保留台账避免并发访问已关闭连接。"""
+        super().stop()
+        if self.alive:
+            self.logger.error(
+                "timed_task: thread still alive after stop timeout; keep window ledger open"
+            )
+            return
         if self._ledger is not None:
             self._ledger.close()
             self._ledger = None
-        super().stop()

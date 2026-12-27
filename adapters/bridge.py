@@ -247,7 +247,7 @@ def construct_stock_service(
     }
 
     # 3. 反射匹配 Service 子类 __init__ 参数
-    sig = inspect.signature(service_class.__init__)
+    sig = inspect.signature(service_class.__init__)  # type: ignore[misc]
     bound_kwargs: dict[str, Any] = {}
     accepts_kwargs = any(
         p.kind in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
@@ -464,7 +464,7 @@ def _patch_with_task_engine_features(
             instance.last_result = result
             return result
 
-        _wrapped_run_once._patched_pause = True  # 标记，避免重复 patch
+        setattr(_wrapped_run_once, "_patched_pause", True)  # noqa: B010
         instance.run_once = _wrapped_run_once
 
 
@@ -496,14 +496,22 @@ def discover_stock_services(
         )
         return []
 
-    pkg_path = Path(pkg.__file__).parent
+    pkg_file = getattr(pkg, "__file__", None)
+    if not pkg_file:
+        logging.getLogger("task_engine.adapters").warning(
+            "discover_stock_services: package %s has no __file__, skip", package
+        )
+        return []
+    pkg_path = Path(pkg_file).parent
     results: list[_ServiceDescriptor] = []
     seen_names: set[str] = set()
 
     # 尝试找 stock_services ThreadService 基类（存在说明在 stock_services 包里）
-    _StockBase: type | None = None
+    _StockBase: type | None
     try:
-        from stock_services.services.base import ThreadService as _StockBase
+        from stock_services.services.base import ThreadService as _ImportedStockBase
+
+        _StockBase = _ImportedStockBase
     except ImportError:
         _StockBase = None
 

@@ -120,6 +120,8 @@ def action_for(method: str, path: str) -> str | None:
             if rest.endswith(("/pause", "/resume", "/terminate", "/stop")):
                 return "external:control"
             return None
+        if path == "/api/v1/services":
+            return "task:create"
         if path.startswith("/api/v1/services/"):
             if path.endswith("/restart"):
                 return "service:restart"
@@ -130,10 +132,18 @@ def action_for(method: str, path: str) -> str | None:
             if path.endswith("/terminate"):
                 return "service:terminate"
             return "service:restart"
+        if path in ("/api/v1/run", "/api/v1/runs"):
+            return "task:run"
         if path.startswith("/api/v1/runs"):
+            return "task:run"
+        if path.startswith("/api/v1/jobs/"):
             return "task:run"
         if path.startswith("/api/v1/tasks"):
             return "task:create"
+        if path == "/api/v1/discover":
+            return "config:write"
+        if path.startswith("/api/v1/messaging"):
+            return "setting:write"
         return None
     if method == "DELETE":
         if path.startswith("/api/v1/external/tasks/"):

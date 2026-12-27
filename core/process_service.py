@@ -275,11 +275,29 @@ class ProcessService:
     # ------------------------------------------------------------ 生命周期
     def start(self) -> bool:
         with self._lock:
-            if (
-                self._supervisor is not None
-                and self._supervisor.is_alive()
-                and self.alive
-            ):
+            supervisor_alive = bool(
+                self._supervisor is not None and self._supervisor.is_alive()
+            )
+            orphan = self._proc
+            orphan_alive = bool(orphan is not None and orphan.is_alive())
+        # 监督线程存活即视为已在管理该服务（即使子进程正处于崩溃重启退避窗口），
+        # 必须拒绝第二次 start，否则会创建两个 supervisor 与两个同名子进程。
+        if supervisor_alive:
+            logger.warning(
+                "%s supervisor already active (child alive=%s); refusing duplicate start",
+                self.name,
+                orphan_alive,
+            )
+            return False
+        if orphan_alive:
+            logger.warning(
+                "%s found orphan child (pid=%s) while supervisor is dead; stopping before restart",
+                self.name,
+                getattr(orphan, "pid", None),
+            )
+            self.stop()
+        with self._lock:
+            if self._supervisor is not None and self._supervisor.is_alive():
                 logger.warning("%s already running", self.name)
                 return False
             self._stop_evt.clear()

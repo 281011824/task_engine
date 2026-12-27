@@ -53,7 +53,9 @@ import importlib
 import itertools
 import json
 import logging
+import math
 import threading
+import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
@@ -151,6 +153,127 @@ class _CreateRequest:
     isolation: bool
 
 
+class _AuthFailureLimiter:
+    """按客户端 IP 统计认证失败并进入锁定期，防止在线暴力尝试 token/审批。
+
+    窗口内失败达到阈值后锁定期内一律返回 429；成功认证会清空失败计数，
+    不会殃及正常轮询请求。
+    """
+
+    def __init__(
+        self, *, limit: int, window_seconds: float, lockout_seconds: float
+    ) -> None:
+        self._limit = limit
+        self._window = window_seconds
+        self._lockout = lockout_seconds
+        self._failures: dict[str, list[float]] = {}
+        self._blocked: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def _expire_locked(self, now: float) -> None:
+        cutoff = now - self._window
+        stale = [
+            ip
+            for ip, marks in self._failures.items()
+            if not marks or marks[-1] < cutoff
+        ]
+        for ip in stale:
+            self._failures.pop(ip, None)
+        for ip, until in list(self._blocked.items()):
+            if until <= now:
+                self._blocked.pop(ip, None)
+
+    def retry_after(self, client_ip: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            self._expire_locked(now)
+            until = self._blocked.get(client_ip)
+            if until is None:
+                return 0
+            return max(1, math.ceil(until - now))
+
+    def record_failure(self, client_ip: str) -> int:
+        """记录一次认证失败；若因此进入锁定期返回剩余秒数，否则 0。"""
+        now = time.monotonic()
+        with self._lock:
+            self._expire_locked(now)
+            marks = [
+                stamp
+                for stamp in self._failures.get(client_ip, [])
+                if stamp >= now - self._window
+            ]
+            marks.append(now)
+            if len(marks) >= self._limit:
+                until = now + self._lockout
+                self._blocked[client_ip] = until
+                self._failures.pop(client_ip, None)
+                return max(1, math.ceil(self._lockout))
+            self._failures[client_ip] = marks
+            return 0
+
+    def record_success(self, client_ip: str) -> None:
+        with self._lock:
+            self._failures.pop(client_ip, None)
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """带并发预算的 ThreadingHTTPServer：预算耗尽时立即 503，不无限建线程。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        request_handler: type[BaseHTTPRequestHandler],
+        *,
+        max_concurrent_requests: int,
+    ) -> None:
+        super().__init__(server_address, request_handler)
+        self._slots = threading.BoundedSemaphore(max_concurrent_requests)
+        self._rejected = 0
+        self._reject_lock = threading.Lock()
+
+    @property
+    def rejected_requests(self) -> int:
+        with self._reject_lock:
+            return self._rejected
+
+    def _reject(self, request: Any) -> None:
+        with self._reject_lock:
+            self._rejected += 1
+        body = b'{"error":"server busy","reason":"concurrency budget exhausted","retry_after":1}'
+        head = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json; charset=utf-8\r\n"
+            b"Retry-After: 1\r\n"
+            b"Connection: close\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        )
+        try:
+            request.sendall(head + body)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self._reject(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class APIServer:
     """REST API — 运行时动态管理服务 + 一次性任务执行。
 
@@ -186,8 +309,47 @@ class APIServer:
         engine_control: dict[str, Any] | None = None,
         service_control: dict[str, Any] | None = None,
         security: Any = None,
+        max_concurrent_requests: int = 64,
+        read_timeout_seconds: float = 5.0,
+        auth_failure_limit: int = 5,
+        auth_failure_window_seconds: float = 60.0,
+        auth_lockout_seconds: float = 60.0,
     ) -> None:
         self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
+        if (
+            isinstance(max_concurrent_requests, bool)
+            or not isinstance(max_concurrent_requests, int)
+            or max_concurrent_requests < 1
+        ):
+            raise ValueError(
+                f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+            )
+        if (
+            isinstance(auth_failure_limit, bool)
+            or not isinstance(auth_failure_limit, int)
+            or auth_failure_limit < 1
+        ):
+            raise ValueError(
+                f"auth_failure_limit must be a positive int, got {auth_failure_limit!r}"
+            )
+        for name, value in (
+            ("read_timeout_seconds", read_timeout_seconds),
+            ("auth_failure_window_seconds", auth_failure_window_seconds),
+            ("auth_lockout_seconds", auth_lockout_seconds),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be > 0, got {value!r}")
+        self._max_concurrent_requests = max_concurrent_requests
+        self._read_timeout_seconds = float(read_timeout_seconds)
+        self._auth_limiter = _AuthFailureLimiter(
+            limit=auth_failure_limit,
+            window_seconds=float(auth_failure_window_seconds),
+            lockout_seconds=float(auth_lockout_seconds),
+        )
         # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），写错直接拒绝启动
         if isinstance(max_pending_runs, bool) or not isinstance(max_pending_runs, int):
             raise ValueError(
@@ -235,6 +397,7 @@ class APIServer:
         self._port = port
         self._actual_port = 0
         self._thread: threading.Thread | None = None
+        self._httpd: _BoundedThreadingHTTPServer | None = None
         self._preload_modules = preload_modules or ["task_engine.tasks"]
         self._task_manager = task_manager  # 可选 — 运行时任务状态管理
         self._auth_token = auth_token  # 🔒 鉴权 token：空串 = 禁用（开发态兼容）
@@ -282,6 +445,9 @@ class APIServer:
         server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
+            # 读请求行/请求体最长等待；超时由 BaseHTTPRequestHandler 关闭连接
+            timeout = server_ref._read_timeout_seconds
+
             def log_message(self, fmt, *args):  # noqa: A002
                 logger.debug("api: " + fmt % args)
 
@@ -311,18 +477,39 @@ class APIServer:
                 auth = self.headers.get("Authorization", "")
                 return auth[7:] if auth.startswith("Bearer ") else ""
 
+            def _client_ip(self) -> str:
+                return str(self.client_address[0]) if self.client_address else "-"
+
             def _guard(self, path: str, method: str) -> bool:
                 """鉴权 + RBAC + 审批 + 审计的单一入口；返回是否放行。
 
                 - 未配置 ``security``：保持旧的单 token 行为（兼容）；
                 - 已配置：主体由 token 映射解析，未知 token 一律 401；
-                  角色不足或审批无效一律 403 并写审计。
+                  角色不足或审批无效一律 403 并写审计；
+                - 认证失败按 IP 限速：达到阈值后锁定期内返回 429 + Retry-After。
                 """
+                client_ip = self._client_ip()
+                retry_after = server_ref._auth_limiter.retry_after(client_ip)
+                if retry_after > 0:
+                    self._send_json(
+                        429,
+                        {
+                            "error": "too many failed authentication attempts",
+                            "retry_after": retry_after,
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    return False
                 gate = server_ref._security
                 if gate is None:
-                    if path.startswith("/api/v1/") and not self._is_authenticated():
+                    # 写请求一律鉴权，不因扩展路由不在 /api/v1 前缀下而裸奔
+                    if (
+                        method != "GET" or path.startswith("/api/v1/")
+                    ) and not self._is_authenticated():
+                        server_ref._auth_limiter.record_failure(client_ip)
                         self._send_auth_required()
                         return False
+                    server_ref._auth_limiter.record_success(client_ip)
                     return True
                 decision = gate.evaluate(
                     method=method,
@@ -332,10 +519,13 @@ class APIServer:
                     target=path,
                 )
                 if decision.allowed:
+                    server_ref._auth_limiter.record_success(client_ip)
                     return True
                 if decision.status == 401:
+                    server_ref._auth_limiter.record_failure(client_ip)
                     self._send_auth_required()
                 else:
+                    server_ref._auth_limiter.record_success(client_ip)
                     self._send_json(
                         403,
                         {
@@ -349,10 +539,17 @@ class APIServer:
             def _send_auth_required(self) -> None:
                 self._send_json(401, {"error": "authentication required"})
 
-            def _send_json(self, status: int, payload: Any) -> None:
+            def _send_json(
+                self,
+                status: int,
+                payload: Any,
+                headers: dict[str, str] | None = None,
+            ) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -365,24 +562,44 @@ class APIServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _content_length(self) -> int | None:
+                """解析 Content-Length；缺失视为 0，非法/负数返回 None（拒绝请求）。"""
+                raw = (self.headers.get("Content-Length") or "0").strip() or "0"
+                try:
+                    length = int(raw)
+                except ValueError:
+                    return None
+                if length < 0:
+                    return None
+                return length
+
             def _read_json(self) -> tuple[bool, Any]:
                 """读取 + 解析 JSON body。返回 (ok, payload_or_error_dict)。"""
-                length = int(self.headers.get("Content-Length", 0))
+                length = self._content_length()
+                if length is None:
+                    self.close_connection = True
+                    return False, {"error": "invalid Content-Length"}
                 if length == 0:
                     return False, {"error": "empty body"}
                 if length > _MAX_PAYLOAD:
+                    self.close_connection = True
                     return False, {
                         "error": f"payload too large ({length}>{_MAX_PAYLOAD})"
                     }
                 raw = self.rfile.read(length)
                 try:
                     return True, json.loads(raw.decode("utf-8"))
-                except json.JSONDecodeError as exc:
-                    return False, {"error": f"invalid json: {exc.msg}"}
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+                    return False, {"error": f"invalid json: {msg}"}
 
             def _read_json_optional(self) -> tuple[bool, Any]:
                 """允许空 body 的路由：空 body 视为 {}。"""
-                if int(self.headers.get("Content-Length", 0)) == 0:
+                length = self._content_length()
+                if length is None:
+                    self.close_connection = True
+                    return False, {"error": "invalid Content-Length"}
+                if length == 0:
                     return True, {}
                 return self._read_json()
 
@@ -446,18 +663,18 @@ class APIServer:
                         else:
                             self._send_json(200, view)
                         return
-                    svc = server_ref._find_service(name)
-                    if svc is None:
+                    found = server_ref._find_service(name)
+                    if found is None:
                         self._send_json(
                             404, {"error": "service not found", "name": name}
                         )
                     else:
-                        snap = svc.snapshot()
+                        snap = found.snapshot()
                         self._send_json(
                             200,
                             {
-                                "name": svc.name,
-                                "alive": svc.alive,
+                                "name": found.name,
+                                "alive": found.alive,
                                 "snapshot": snap,
                                 "last_result": snap.get(
                                     "last_result"
@@ -653,7 +870,7 @@ class APIServer:
                 path = self.path.split("?", 1)[0]
 
                 # 🔒 State-changing endpoint — auth + RBAC + approval + audit
-                if path.startswith("/api/v1/") and not self._guard(path, "POST"):
+                if not self._guard(path, "POST"):
                     return
 
                 # 业务扩展路由（自行读取 body）；未命中再走内置路由
@@ -815,12 +1032,25 @@ class APIServer:
                             self._send_json(
                                 404, {"error": "service not found", "name": name}
                             )
-                        else:
-                            # 先移出列表再 stop：避免退场瞬间仍参与 /ready 判定而闪 503
-                            with server_ref._list_lock:  # AF-01 fix
+                            return
+                        # 先停止并确认线程真正退出，再摘表：stop 超时后旧线程仍在跑，
+                        # 不能返回 terminated 让运维误以为交易/任务已停，也不能隐藏它。
+                        svc.stop()
+                        if svc.alive:
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "service still running after stop timeout",
+                                    "name": name,
+                                    "alive": True,
+                                    "status": "stop_timeout",
+                                },
+                            )
+                            return
+                        with server_ref._list_lock:  # AF-01 fix
+                            if svc in server_ref._services:
                                 server_ref._services.remove(svc)
-                            svc.stop()
-                            self._send_json(200, {"status": "terminated", "name": name})
+                        self._send_json(200, {"status": "terminated", "name": name})
                         return
 
                 # POST /api/v1/discover → 立即扫描任务目录（无需 body）
@@ -967,7 +1197,7 @@ class APIServer:
                 path = self.path.split("?", 1)[0]
 
                 # 🔒 State-changing endpoint — auth + RBAC + approval + audit
-                if path.startswith("/api/v1/") and not self._guard(path, "DELETE"):
+                if not self._guard(path, "DELETE"):
                     return
 
                 if path.startswith("/api/v1/external/tasks/"):
@@ -984,15 +1214,19 @@ class APIServer:
                 else:
                     self._send_json(404, {"error": "not found"})
 
-        # 创建 HTTP Server
+        # 创建 HTTP Server（带并发预算与读超时）
         try:
-            self._httpd = ThreadingHTTPServer((host, port), _Handler)
+            self._httpd = _BoundedThreadingHTTPServer(
+                (host, port),
+                _Handler,
+                max_concurrent_requests=self._max_concurrent_requests,
+            )
         except OSError as exc:
             logger.warning("APIServer bind %s:%s failed: %s", host, port, exc)
             self._httpd = None
             return
         self._actual_port = self._httpd.server_address[1]
-        self._thread: threading.Thread | None = None
+        self._thread = None
 
     # ==================================================================
     # 外部接口
@@ -1001,6 +1235,18 @@ class APIServer:
     @property
     def address(self) -> str:
         return f"{self._host}:{self._actual_port}"
+
+    def budget_stats(self) -> dict[str, int]:
+        """控制面预算与过载拒绝统计（运维观测/压测证据用）。"""
+        rejected = 0
+        httpd = self._httpd
+        if isinstance(httpd, _BoundedThreadingHTTPServer):
+            rejected = httpd.rejected_requests
+        return {
+            "max_concurrent_requests": self._max_concurrent_requests,
+            "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
+            "rejected_requests": rejected,
+        }
 
     @property
     def _coordination(self) -> bool:
@@ -1488,11 +1734,15 @@ class APIServer:
         if error is not None and not isinstance(error, str):
             handler._send_json(400, {"error": "error must be a string"})
             return
+        outcome = payload.get("outcome")
+        if not isinstance(outcome, str):
+            handler._send_json(400, {"error": "outcome must be a string"})
+            return
         try:
             record = self._external.ack_command(
                 task_id,
                 command_id,
-                outcome=payload.get("outcome"),
+                outcome=outcome,
                 result=payload.get("result"),
                 error=error,
             )
@@ -2034,10 +2284,23 @@ class APIServer:
         if svc is None:
             handler._send_json(404, {"error": "service not found", "name": name})
             return
-        # 先移出列表再 stop：避免退场瞬间仍参与 /ready 判定而闪 503
-        with self._list_lock:  # AF-01 fix
-            self._services.remove(svc)
+        # 先 stop 并确认线程退出，再摘表：stop 超时（abandoned）时保留在注册表中，
+        # 让 /ready 与面板继续暴露未退出实例，并返回 409 而不是假成功。
         svc.stop()
+        if svc.alive:
+            handler._send_json(
+                409,
+                {
+                    "error": "service still running after stop timeout",
+                    "name": name,
+                    "alive": True,
+                    "status": "stop_timeout",
+                },
+            )
+            return
+        with self._list_lock:  # AF-01 fix
+            if svc in self._services:
+                self._services.remove(svc)
         self._sync_config()
         handler._send_json(
             200,
@@ -2338,9 +2601,10 @@ class APIServer:
                         },
                     )
                     return
-                if kwargs and getattr(cls, "params_schema", None) is not None:
+                schema = cls.params_schema
+                if kwargs and schema is not None:
                     try:
-                        build_params(cls.params_schema, kwargs)
+                        build_params(schema, kwargs)
                     except (TypeError, ValueError) as exc:
                         handler._send_json(
                             400,
@@ -2420,7 +2684,8 @@ class APIServer:
                 target = lambda: self._worker.run_service_once(service_name)  # noqa: E731
                 label = f"service:{service_name}"
             else:
-                cls = self._load_task_class(class_path)
+                class_path_str = class_path or ""
+                cls = self._load_task_class(class_path_str)
                 if cls is None:
                     handler._send_json(
                         400,
@@ -2430,8 +2695,8 @@ class APIServer:
                         },
                     )
                     return
-                target = lambda: self._worker.run_class_once(class_path, kwargs)  # noqa: E731
-                label = f"class:{class_path.split('.')[-1]}"
+                target = lambda: self._worker.run_class_once(class_path_str, kwargs)  # noqa: E731
+                label = f"class:{class_path_str.split('.')[-1]}"
         elif service_name:
             svc = self._find_service(service_name)
             if svc is None:
@@ -2442,7 +2707,8 @@ class APIServer:
             target = svc.execute_once
             label = f"service:{service_name}"
         else:
-            cls = self._load_task_class(class_path)
+            class_path_str = class_path or ""
+            cls = self._load_task_class(class_path_str)
             if cls is None:
                 handler._send_json(
                     400, {"error": "unknown task class", "class": class_path}
@@ -2455,7 +2721,7 @@ class APIServer:
                 handler._send_json(400, {"error": "bad kwargs", "detail": str(exc)})
                 return
             target = temp.execute_once
-            label = f"class:{class_path.split('.')[-1]}"
+            label = f"class:{class_path_str.split('.')[-1]}"
 
         # M-4：有界队列——待处理任务达到上限直接拒绝，避免 Future 无限堆积
         if not self._run_slots.acquire(blocking=False):

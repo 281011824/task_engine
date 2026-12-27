@@ -155,7 +155,9 @@ class JobQueueStore:
         self._db.row_factory = sqlite3.Row
         with self._lock, self._db:
             self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=NORMAL")
+            # 金融生产前置：已接受入队的任务不允许因掉电丢失最近提交（D-P0-01）。
+            # 与交易意图/窗口/审计台账统一使用 FULL；吞吐取舍交给调用方批处理。
+            self._db.execute("PRAGMA synchronous=FULL")
             self._db.execute("PRAGMA busy_timeout=5000")
             self._db.executescript(_SCHEMA)
             columns = {
@@ -241,6 +243,15 @@ class JobQueueStore:
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def durability(self) -> str:
+        """持久性口径（供面板/运维核对，直接读取连接 PRAGMA）。"""
+        with self._lock:
+            sync = int(self._db.execute("PRAGMA synchronous").fetchone()[0])
+            journal = str(self._db.execute("PRAGMA journal_mode").fetchone()[0])
+        sync_name = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}.get(sync, str(sync))
+        return f"sqlite-{journal}-synchronous={sync_name}"
 
     @property
     def closed(self) -> bool:
@@ -492,18 +503,30 @@ class JobQueueStore:
                 raise
         return status
 
-    def recover_expired(self) -> list[str]:
-        """回收租约过期的 running 任务；返回被回收的 job id。"""
+    def recover_expired(self, *, exclude_ids: set[str] | None = None) -> list[str]:
+        """回收租约过期的 running 任务；返回被回收的 job id。
+
+        ``exclude_ids`` 用于排除本进程仍在执行的任务：租约续期短暂失败时，
+        执行线程尚未退出，不能把同一 job 重新放回 pending 再被本地 claim，
+        否则会产生同进程内的重复执行。
+        """
         now = time.time()
         recovered: list[str] = []
+        excluded = sorted(exclude_ids or ())
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                rows = self._db.execute(
+                sql = (
                     "SELECT id, attempts, max_attempts FROM jobs "
-                    "WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?",
-                    (now,),
-                ).fetchall()
+                    "WHERE status = 'running' AND lease_until IS NOT NULL "
+                    "AND lease_until < ?"
+                )
+                params: list[Any] = [now]
+                if excluded:
+                    placeholders = ",".join("?" for _ in excluded)
+                    sql += f" AND id NOT IN ({placeholders})"
+                    params.extend(excluded)
+                rows = self._db.execute(sql, params).fetchall()
                 for row in rows:
                     recovered.append(row["id"])
                     if int(row["attempts"]) >= int(row["max_attempts"]):
@@ -762,6 +785,8 @@ class JobRunner:
         self._thread: threading.Thread | None = None
         self._active: dict[str, str] = {}  # job_id -> token
         self._renewed_at: dict[str, float] = {}  # job_id -> monotonic 续租时间
+        self._lease_renew_failures = 0
+        self._lease_lost = 0
         self._active_lock = threading.Lock()
 
     def start(self) -> None:
@@ -791,6 +816,20 @@ class JobRunner:
         """当前仍在执行的 job id（停机排障 / 测试断言用）。"""
         with self._active_lock:
             return tuple(sorted(self._active))
+
+    @property
+    def alive(self) -> bool:
+        """调度线程是否存活（/ready 观测用）。"""
+        return self._thread is not None and self._thread.is_alive()
+
+    def lease_stats(self) -> dict[str, int]:
+        """租约续期失败/丢失计数，供运维确认是否存在重复执行风险。"""
+        with self._active_lock:
+            return {
+                "renew_failures": self._lease_renew_failures,
+                "lease_lost": self._lease_lost,
+                "active": len(self._active),
+            }
 
     def stop(self, drain_timeout: float | None = None) -> StopReport:
         """停止领取 → 排空在跑任务 → 超时则显式升级，返回可判定的停机结果。
@@ -855,11 +894,13 @@ class JobRunner:
         单写者上互排队（实测 e2e 只有纯入队的 1/7）。
         """
         with self._active_lock:
-            has_active = bool(self._active)
+            active_ids = set(self._active)
         now = time.monotonic()
-        if not has_active and now - self._last_recover < self._recover_interval:
+        if not active_ids and now - self._last_recover < self._recover_interval:
             return
-        self._store.recover_expired()
+        # 本地仍在执行的 job 不参与本地过期回收：续租短暂失败时旧线程尚未退出，
+        # 若把同一 job 放回 pending 再被本进程 claim，会造成重复执行副作用。
+        self._store.recover_expired(exclude_ids=active_ids)
         self._last_recover = now
 
     def _renew_active(self) -> None:
@@ -876,13 +917,21 @@ class JobRunner:
             try:
                 ok = self._store.renew(job_id, token, self._lease)
             except Exception:
+                with self._active_lock:
+                    self._lease_renew_failures += 1
                 logger.exception("job lease renew failed: %s", job_id)
                 continue
             if ok:
                 with self._active_lock:
                     self._renewed_at[job_id] = now
             else:
-                logger.warning("job %s lease lost before renewal", job_id)
+                with self._active_lock:
+                    self._lease_lost += 1
+                logger.error(
+                    "job %s lease lost before renewal；执行结果将按 stale lease 丢弃"
+                    "（不会由本进程重复回收）",
+                    job_id,
+                )
 
     def _pump(self) -> None:
         while not self._stop_event.is_set():
