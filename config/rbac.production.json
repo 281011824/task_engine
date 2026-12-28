@@ -1,0 +1,28 @@
+{
+  "tokens": {
+    "file:/etc/task-engine/secrets/rbac-ops-old": {
+      "subject": "ops-admin",
+      "roles": [
+        "admin"
+      ]
+    },
+    "file:/etc/task-engine/secrets/rbac-ops-new": {
+      "subject": "ops-admin",
+      "roles": [
+        "admin"
+      ]
+    },
+    "env:TASK_ENGINE_RBAC_VIEWER_TOKEN": {
+      "subject": "viewer",
+      "roles": [
+        "viewer"
+      ]
+    },
+    "env:TASK_ENGINE_RBAC_AUDITOR_TOKEN": {
+      "subject": "auditor",
+      "roles": [
+        "approver"
+      ]
+    }
+  }
+}

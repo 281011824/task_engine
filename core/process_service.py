@@ -26,12 +26,22 @@ from multiprocessing.context import SpawnProcess
 from pathlib import Path
 from typing import Any
 
+from .process_leases import (
+    ProcessLease,
+    ProcessLeaseError,
+    acquire_process_lease,
+    lease_path_for,
+    resolve_lease_dir,
+)
 from .registry import ServiceDescriptor, build_service_kwargs
 
 logger = logging.getLogger(__name__)
 
 _CTX = mp.get_context("spawn")
 _ERROR_BUDGET_EXIT_CODE = 78
+_TERMINATE_JOIN_TIMEOUT = 2.0
+_KILL_JOIN_TIMEOUT = 1.0
+_SUPERVISOR_JOIN_MARGIN = 5.0
 
 
 @dataclass(frozen=True)
@@ -278,6 +288,7 @@ class ProcessService:
         start_timeout: float = 5.0,
         heartbeat_timeout: float | None = None,
         log_level: int = logging.INFO,
+        lease_dir: str | Path | None = None,
     ) -> None:
         if not name:
             raise ValueError("ProcessService requires a non-empty name")
@@ -303,6 +314,8 @@ class ProcessService:
             else max(30.0, self._idle_default * 3)
         )
         self._log_level = int(log_level)
+        self._lease_dir = resolve_lease_dir(lease_dir)
+        self._lease: ProcessLease | None = None
 
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
@@ -384,18 +397,31 @@ class ProcessService:
             if self._supervisor is not None and self._supervisor.is_alive():
                 logger.warning("%s already running", self.name)
                 return False
+            if self._lease is None:
+                try:
+                    self._lease = acquire_process_lease(self.name, self._lease_dir)
+                except (ProcessLeaseError, OSError) as exc:
+                    self._last_error = f"进程租约 (lease) 获取失败: {exc}"
+                    logger.error("%s 无法启动：%s", self.name, self._last_error)
+                    return False
             self._stop_evt.clear()
             self._ready_evt.clear()
             self._restarts = 0
             self._halted = False
             self._halt_reason = None
             self._last_error = None
-            self._supervisor = threading.Thread(
+            supervisor = threading.Thread(
                 target=self._supervise,
                 name=f"procsvc-{self.name}",
                 daemon=True,
             )
-            self._supervisor.start()
+            self._supervisor = supervisor
+            try:
+                supervisor.start()
+            except Exception:
+                self._supervisor = None
+                self._release_lease()
+                raise
 
         if not self._ready_evt.wait(self._start_timeout):
             logger.error(
@@ -411,25 +437,57 @@ class ProcessService:
     def stop(self) -> None:
         self._stop_evt.set()
         with self._lock:
-            conn, proc, supervisor = self._conn, self._proc, self._supervisor
-        if conn is not None:
-            try:
-                conn.send({"cmd": "stop"})
-            except Exception:
-                pass
-        if proc is not None:
-            proc.join(self._stop_timeout)
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(2.0)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(1.0)
-        if supervisor is not None and supervisor is not threading.current_thread():
-            supervisor.join(2.0)
+            supervisor = self._supervisor
+        if (
+            supervisor is not None
+            and supervisor is not threading.current_thread()
+            and supervisor.is_alive()
+        ):
+            join_timeout = (
+                self._stop_timeout
+                + _TERMINATE_JOIN_TIMEOUT
+                + _KILL_JOIN_TIMEOUT
+                + _SUPERVISOR_JOIN_MARGIN
+            )
+            supervisor.join(join_timeout)
+            if supervisor.is_alive():
+                with self._lock:
+                    proc = self._proc
+                    child_pid = proc.pid if proc is not None else None
+                logger.error(
+                    "%s supervisor 在 %.1fs 内未退出（child pid=%s），"
+                    "无法确认子进程已回收",
+                    self.name,
+                    join_timeout,
+                    child_pid,
+                )
+                raise RuntimeError(
+                    f"{self.name} supervisor did not exit within {join_timeout:.1f}s"
+                )
         with self._lock:
-            self._proc = None
-            self._conn = None
+            supervisor = self._supervisor
+            orphan_proc = self._proc
+            orphan_conn = self._conn
+        if orphan_proc is not None:
+            logger.warning(
+                "%s found unreaped child (pid=%s) after supervisor exit; reclaiming",
+                self.name,
+                getattr(orphan_proc, "pid", None),
+            )
+            self._cleanup_child(orphan_proc, orphan_conn, graceful=True)
+        elif orphan_conn is not None:
+            try:
+                orphan_conn.close()
+            except OSError as exc:
+                logger.warning("%s close orphan pipe failed: %s", self.name, exc)
+            with self._lock:
+                self._conn = None
+        with self._lock:
+            if self._supervisor is supervisor and (
+                supervisor is None or not supervisor.is_alive()
+            ):
+                self._supervisor = None
+        self._release_lease()
         logger.info(
             "%s stopped (runs=%d errors=%d restarts=%d)",
             self.name,
@@ -437,6 +495,14 @@ class ProcessService:
             self._errors,
             self._restarts,
         )
+
+    def _release_lease(self) -> None:
+        with self._lock:
+            lease = self._lease
+            if lease is None:
+                return
+            self._lease = None
+        lease.release()
 
     def pause(self) -> bool:
         return self._send({"cmd": "pause"}, paused=True)
@@ -460,15 +526,24 @@ class ProcessService:
     # ------------------------------------------------------------ 状态
     @property
     def alive(self) -> bool:
-        proc = self._proc
-        return bool(proc is not None and proc.is_alive())
+        with self._lock:
+            proc = self._proc
+            return bool(proc is not None and proc.is_alive())
 
     @property
     def pid(self) -> int | None:
-        proc = self._proc
-        return proc.pid if proc is not None else None
+        with self._lock:
+            proc = self._proc
+            return proc.pid if proc is not None else None
 
     def snapshot(self) -> dict:
+        with self._lock:
+            lease = self._lease
+        lease_path = (
+            lease.lock_path
+            if lease is not None
+            else str(lease_path_for(self.name, self._lease_dir))
+        )
         return {
             "name": self.name,
             "alive": self.alive,
@@ -485,6 +560,8 @@ class ProcessService:
             "exitcode": self._exitcode,
             "started_at": self._started_at,
             "last_heartbeat": self._last_heartbeat,
+            "lease_path": lease_path,
+            "lease_held": bool(lease is not None and lease.held),
         }
 
     # ------------------------------------------------------------ 监督循环
@@ -508,13 +585,31 @@ class ProcessService:
                 self._error_policy,
             ),
             name=f"task-{self.name}",
-            daemon=True,
+            # F-05: 非 daemon 允许隔离任务内部再派生子进程；父死子退由
+            # _watch_parent 看门狗保证，避免遗留孤儿。
+            daemon=False,
         )
         proc.start()
         child_conn.close()
         return proc, parent_conn
 
     def _supervise(self) -> None:
+        try:
+            self._supervise_loop()
+        finally:
+            with self._lock:
+                proc = self._proc
+                child_pid = proc.pid if proc is not None else None
+            if proc is not None:
+                logger.error(
+                    "%s supervisor 退出时子进程 pid=%s 仍未回收，保留进程租约",
+                    self.name,
+                    child_pid,
+                )
+            else:
+                self._release_lease()
+
+    def _supervise_loop(self) -> None:
         while not self._stop_evt.is_set():
             try:
                 proc, conn = self._spawn_once()
@@ -531,55 +626,48 @@ class ProcessService:
 
             ready = False
             last_hb = time.time()
-            while not self._stop_evt.is_set():
-                try:
-                    if conn.poll(0.2):
-                        msg = conn.recv()
-                        last_hb = time.time()
-                        if msg.get("type") == "ready":
-                            ready = True
-                            self._started_at = time.time()
-                            self._ready_evt.set()
-                        self._apply(msg)
-                    elif not proc.is_alive():
-                        break
-                    elif time.time() - last_hb > self._heartbeat_timeout:
-                        self._last_error = (
-                            f"heartbeat timeout after {self._heartbeat_timeout:.0f}s"
-                        )
-                        proc.terminate()
-                        proc.join(2.0)
-                        break
-                except (EOFError, OSError):
-                    break
-
-            with self._lock:
-                self._exitcode = proc.exitcode
-                self._proc = None
-                self._conn = None
             try:
-                conn.close()
-            except Exception:
-                pass
+                while not self._stop_evt.is_set():
+                    try:
+                        if conn.poll(0.2):
+                            msg = conn.recv()
+                            last_hb = time.time()
+                            if msg.get("type") == "ready":
+                                ready = True
+                                self._started_at = time.time()
+                                self._ready_evt.set()
+                            self._apply(msg)
+                        elif not proc.is_alive():
+                            break
+                        elif time.time() - last_hb > self._heartbeat_timeout:
+                            self._last_error = (
+                                f"heartbeat timeout after "
+                                f"{self._heartbeat_timeout:.0f}s"
+                            )
+                            break
+                    except (EOFError, OSError):
+                        break
+            finally:
+                exitcode = self._cleanup_child(
+                    proc, conn, graceful=self._stop_evt.is_set()
+                )
 
             if self._stop_evt.is_set():
                 break
-            if self._halted or proc.exitcode == _ERROR_BUDGET_EXIT_CODE:
+            if self._halted or exitcode == _ERROR_BUDGET_EXIT_CODE:
                 self._halted = True
                 if not self._halt_reason:
                     self._halt_reason = (
                         self._last_error or "task error budget exhausted"
                     )
                 if not self._last_error:
-                    self._last_error = (
-                        f"task error budget exhausted (code={proc.exitcode})"
-                    )
+                    self._last_error = f"task error budget exhausted (code={exitcode})"
                 logger.error("%s halted: %s", self.name, self._last_error)
                 return
             if not ready and self._last_error is None:
-                self._last_error = f"child exited before ready (code={proc.exitcode})"
+                self._last_error = f"child exited before ready (code={exitcode})"
             elif ready:
-                self._last_error = f"child exited unexpectedly (code={proc.exitcode})"
+                self._last_error = f"child exited unexpectedly (code={exitcode})"
 
             if self._restarts >= self._max_restarts:
                 self._last_error = f"restart limit reached: {self._last_error}"
@@ -591,12 +679,54 @@ class ProcessService:
             logger.warning(
                 "%s child exited (code=%s), restart %d/%d in %.0fs",
                 self.name,
-                proc.exitcode,
+                exitcode,
                 self._restarts,
                 self._max_restarts,
                 delay,
             )
             self._stop_evt.wait(delay)
+
+    def _cleanup_child(
+        self,
+        proc: SpawnProcess,
+        conn: Connection | None,
+        *,
+        graceful: bool,
+    ) -> int | None:
+        """回收子进程句柄：terminate→join→kill→join，读取 exitcode 后 close。"""
+        if graceful and conn is not None:
+            try:
+                conn.send({"cmd": "stop"})
+            except (BrokenPipeError, EOFError, OSError) as exc:
+                logger.debug("%s send stop during cleanup failed: %s", self.name, exc)
+        exitcode = self._reap_process(proc, graceful=graceful)
+        with self._lock:
+            self._exitcode = exitcode
+            self._proc = None
+            self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError as exc:
+                logger.warning("%s close child pipe failed: %s", self.name, exc)
+        proc.close()
+        return exitcode
+
+    def _reap_process(self, proc: SpawnProcess, *, graceful: bool) -> int | None:
+        if graceful and proc.is_alive():
+            proc.join(self._stop_timeout)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(_TERMINATE_JOIN_TIMEOUT)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(_KILL_JOIN_TIMEOUT)
+        if proc.is_alive():
+            raise RuntimeError(
+                f"{self.name} child pid={proc.pid} still alive after kill"
+            )
+        proc.join()
+        return proc.exitcode
 
     def _apply(self, msg: dict) -> None:
         mtype = msg.get("type")
