@@ -244,7 +244,7 @@
 ### 4.1 严格优先级顺序
 
 1. **同步推进治理阻断（需人工/业务动作）**：G-03 提交后重新冻结 → D-P0-01 RPO 签字 → G-01 §6.0.1 人工复核/真实 CI → G-02 三项业务参数。
-2. **P1 工程项按依赖与影响面**：Q-P1-04（BATCH-30，已完成待复核）→ M-P1-04（订单流容量，BATCH-31 已完成待复核）→ **PERF-P1-01**（峰值/恢复 SLO，BATCH-32 代码/证据完成，待 SLO 签字与复核）→ **R-P1-01**（**BATCH-33 下一代码批，2026-12-28 范围锁定见 §4.5**：锁依赖/SBOM/签名/唯一制品/真实 CI 流水线配置）→ **H-P1-01**（BATCH-34：AZ/镜像摘要/回滚）。
+2. **P1 工程项按依赖与影响面**：Q-P1-04（BATCH-30，已完成待复核）→ M-P1-04（订单流容量，BATCH-31 已完成待复核）→ **PERF-P1-01**（峰值/恢复 SLO，BATCH-32 代码/证据完成，待 SLO 签字与复核）→ **R-P1-01**（BATCH-33 本地完成并提交 `063c60f`，待同 commit 真实 CI）→ **H-P1-01**（BATCH-34 本地完成并提交 `3d28e08`，待真实集群演练）；下一步代码批 **BATCH-35**（P2：E-02/E-03、A-06、C-03，详见 §4.7）。
 3. **P2 先易后难**：E-02/E-03、A-06、R-06、C-03、Q-P2-01、C-04/F-05、P-03/P-04、F-04/P-05、F-06、M-06/M-08、O-01、S-07/S-08。
 4. **P3 长期治理**：Q-P3-01、M-01/M-02/M-03/M-04/M-05。
 
@@ -257,7 +257,7 @@
 | BATCH-32 | 2026-12-27（本次提前执行，原窗口 12-30~01-02；代码/证据已完成） | PERF-P1-01 健康端点预算/并发过载指标/峰值与恢复追峰演练；并行为 G-01/G-02 签字 | 性能负责人 + 业务 | 736 passed；**14/14 SLO 检查通过**；HTTP 证据 JSON + manifest 17 文件校验通过；质量门禁全绿；待 SLO 签字与人工复核 |
 | BATCH-33 | 2027-01-03 ~ 01-05（**2026-12-28 本地实施完成，见 §4.5/§3.9**） | **R-P1-01 供应链与制品治理**：hash pin 锁依赖（`requirements.lock`）、CycloneDX 风格 SBOM、制品签名/验签（`scripts/sign_artifact.py`）、唯一制品标识（`artifact_id`）、真实 CI 流水线配置与签名制品上传、密钥保管/轮换文档、测试与全量门禁 | 平台/发布负责人（协办：安全/QA） | 本地 33-A~33-D 全部通过（锁安装/SBOM/签名正反例/唯一 ID/CI 配置/文档/743 passed/干净 commit 冻结签名）；同 commit 真实 CI 成功并上传签名制品由平台/安全负责人执行后回写；未取得真实 CI 证据前保持 `CLOSED-PENDING-REVIEW` |
 | BATCH-34 | 2027-01-06 ~ 01-08（**2026-12-28 本地实施完成，见 §3.10/§4.6**） | H-P1-01 AZ 反亲和/镜像摘要/回滚脚本与演练 | 基础设施/运维 | 本地：清单静态校验/干跑证据/回滚脚本测试通过；真实集群：`kubectl apply --dry-run=server`、滚动失败回滚、PDB/AZ 演练与边界声明（未执行，人工门禁） |
-| BATCH-35 | 2027-01-09 ~ 01-12 | E-02/E-03、A-06、R-06、C-03 | 平台/核心研发 | 新增限制/测试/签核完成；全量门禁 |
+| BATCH-35 | 2027-01-09 ~ 01-12（**下一步代码批，详细步骤见 §4.7.3**） | E-02/E-03（Redis 7.2 基线/POSIX·cwd·绝对路径校验）、A-06（NFS/CIFS 拒绝 + 多 PID 写者锁）、C-03（ProcessService 重启窗口/总预算）；R-06 已业务签核移出；P-06 可按容量提前 | 平台/核心研发 | 新增限制/失败路径测试与文档；全量门禁零 skip；更新 §6.0.1/台账；本地提交后重冻结（未取得真实证据前状态仅 CLOSED-PENDING-REVIEW） |
 | BATCH-36 | 2027-01-13 ~ 01-15 | Q-P2-01 生产模板+轮换演练、C-04/F-05 | 安全/平台/核心 | 模板改用 secret 引用；轮换演练证据；租约测试 |
 | BATCH-37 | 2027-01-16 ~ 01-22 | P-03/P-04 JobQueue 基线 + 4h soak + Redis 追峰；F-04/P-05 | 性能/平台 | 新基线记录；4h 无泄漏证据；补偿契约文档 |
 | BATCH-38 | 2027-01-23 ~ 01-31 | M-06/M-08、O-01 | 架构/可观测 | SLA/outbox 结论文档；request-id/结构化日志/告警评审 |
@@ -320,6 +320,137 @@
 - **不包含/外部人工门禁**：不构建镜像、不提供真实镜像摘要（由构建流水线给出 `sha256:<64hex>`）；不提供真实集群/可用区感知 StorageClass/多 AZ 拓扑；不执行真实 `kubectl apply --dry-run=server`、滚动/回滚、PDB/节点排空与跨 AZ 演练；真实集群证据取得前 `H-P1-01` 仅 `CLOSED-PENDING-REVIEW`，不得声称完成多 AZ 演练。
 - **架构边界**：持久队列/台账为单机单写者 SQLite；模板采用 StatefulSet 每 Pod 独立 RWO PVC、禁止 RWX/NFS，多副本依赖 Redis 协调 leader/epoch fencing；本地 SQLite RPO/RTO 仍受 D-P0-01/DR-P0-01 边界约束。
 - **验证命令**：`$PY scripts/deploy/rollout_rollback.py render --image-repository ... --image-digest sha256:<真实摘要> --storage-class zone-aware-standard --output task_io_logs/release/k8s-manifest.json`；`validate --manifest ...`；`rollout --manifest ... --dry-run --evidence ...`；`$PY scripts/drill/rollout_rollback_dry_run.py`；全量 `quality_gate.py`（764 passed）。
+
+### 4.7 下一步详细实施方案（2026-12-28 确认版）
+
+> 本方案按 2026-12-28 用户确认执行：先并行完成人工/平台真实证据门禁，再启动 BATCH-35 代码批；真实 CI、真实集群、掉电注入与现场核查不在自动化能力内，**不得伪造**。执行计划是排期与步骤真源，状态真源仍为 guidance §5/§6。
+
+#### 4.7.1 当前基线（入口条件）
+
+- 代码提交：`3d28e08fce27bce8a1ab89ce57a3b87412c72665`（BATCH-34，含 `H-P1-01` 本地交付）；此前 `063c60f` 含 BATCH-30/31/32+N-33。均仅本地提交、**未 push**。
+- 冻结制品：BATCH-34 干净提交上生成 `artifact_id=task-engine-3d28e08fce27-9dcd0fdb3316`、`artifact_digest=9dcd0fdb3316357060b6d37619e3662caa80d8ee2ba3bd1dfeb1e1f1987c1c6a`、SBOM sha256 `514554cda6211c29e3b5ee1e2fd572ec6e7a94c58dd70f3aa69e21158cf78dd1`，`sign_artifact verify` 与 `freeze_artifact --verify --sbom` 通过；旧 `063c60f` 制品归档于 `task_io_logs/release/archive/063c60f/`。本次台账/文档更新需授权提交并再次重新冻结（旧制品归档 `archive/3d28e08/`，最新参数以 `task_io_logs/release/artifact.json` 与最新冻结记录为准）。
+- 门禁基线：全量 **764 passed / 0 skipped**、**194 文件**格式、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件；`go_readiness.py --json` 为 `ready=true`（仅材料齐备）；常驻引擎运行中（`/ready` 200 五项 true）。
+- 状态：`R-P1-01` 与 `H-P1-01` 均为 `CLOSED-PENDING-REVIEW`；整体仍 **NO-GO**。
+
+#### 4.7.2 轨道 A：立即人工/平台门禁（P0/P1，与轨道 B 并行，不能由 AI 代造）
+
+**A1. 真实 CI + 签名制品 → 回写 R-P1-01 / G-01 / G-03**（责任人：平台/发布负责人，协办安全）
+
+1. **准备签名密钥**：在受控环境生成/取出生产 release 签名密钥（RSA ≥2048 或组织批准的等效算法）；登记密钥台账（双人保管、90 天轮换、访问审批）；禁止写入仓库/工单/聊天；仅在受控终端执行 `base64 -w0 release_signing_key.pem` 生成待注入值（避免 shell history 可使用交互式 `read -s`）。记录公钥指纹。
+2. **配置仓库 Secret**：GitHub 仓库 Settings → Secrets and variables → Actions 新建 `RELEASE_SIGNING_KEY`（base64 PEM 私钥）；如使用 Environment 保护，限制允许部署分支与维护者；记录操作人、时间、环境。
+3. **授权推送并触发同 commit 真实 CI**：取得明确 push 授权后，将包含本次台账/文档更新的最终 HEAD 推送到受控分支/PR（或 merge 后受控分支）；通过 PR 或 `workflow_dispatch` 触发 `audit-gate`。要求 `quality`、`gate_perf`、`supply_chain`、`gate`（Required quality gate）在同一 commit 上全部 success；保存 run URL、commit SHA、日志与时间。失败不得绕过/删检查，按日志修复后重跑。
+4. **下载并独立验签**：`gh run download <run-id> -n release-artifact -D /tmp/release-artifact`；确认 `artifact.json` 的 `git_commit`/`artifact_id`/`artifact_digest` 与目标提交一致；在干净检出的同一提交上执行：
+   ```bash
+   cd /opt/plugins/task_engine && export ENGINE=/opt/plugins/task_engine PY=/opt/plugins/env/bin/python
+   export PYTHONPATH=/opt/plugins
+   $PY scripts/sign_artifact.py verify      --artifact /tmp/release-artifact/artifact.json      --sbom /tmp/release-artifact/sbom.cdx.json      --signature /tmp/release-artifact/artifact.json.sig      --public-key /tmp/release-artifact/release_public_key.pem
+   $PY scripts/freeze_artifact.py --verify /tmp/release-artifact/artifact.json      --sbom /tmp/release-artifact/sbom.cdx.json
+   ```
+   若 CI artifact 的 manifest 绑定 CI checkout 路径/提交，按同一 commit 校准后再验；验签/验真失败即阻断发布。
+5. **回写台账**：在 guidance §6.0.1 增补 `R-P1-01` 复核行（复核人/日期/run URL 与证据 sha256 前 12 位/结论），§5.2 `R-P1-01` 由 `CLOSED-PENDING-REVIEW` 转 `CLOSED`；在 §3.0/§3.1 记录 `G-01`/`G-03` 真实 CI 与签名制品证据（必要时更新 `docs/go-approval.json` 的 `evidence_commit`/notes 并保留代录说明）。
+6. **验收口径**：同 commit 真实 CI 全绿 + 下载制品独立验签/验真通过 + 台账留证；未完成前 `R-P1-01` 保持 `CLOSED-PENDING-REVIEW`。
+
+**A2. 真实集群多 AZ / 滚动失败回滚 / PDB 演练 → 回写 H-P1-01**（责任人：基础设施/运维负责人，协办发布）
+
+1. **集群前置**：准备 ≥2（建议 3）可用区/故障域节点、可用区感知块存储 StorageClass（RWO/ReadWriteOncePod）、集群 `kubectl` 权限；确认集群版本支持 StatefulSet `maxUnavailable`；记录集群版本/节点/可用区/StorageClass 拓扑。
+2. **外部 Secret**：创建 `task-engine-secrets`（`auth-token` 多行 token ring、`redis-url`）与必要镜像拉取凭据；不得写入清单或仓库；记录创建人/时间/权限；可用 `kubectl create secret generic ...` 后删除本地明文临时文件。
+3. **渲染真实清单并服务端干跑**：
+   ```bash
+   export ENGINE=/opt/plugins/task_engine PY=/opt/plugins/env/bin/python PYTHONPATH=/opt/plugins
+   $PY scripts/deploy/rollout_rollback.py render      --image-repository <真实镜像仓库> --image-digest "$IMAGE_DIGEST"      --storage-class <可用区感知StorageClass> --namespace task-engine      --replicas 3 --zone <region-zone-a>      --output task_io_logs/release/k8s-manifest.json
+   $PY scripts/deploy/rollout_rollback.py validate --manifest task_io_logs/release/k8s-manifest.json
+   kubectl apply --dry-run=server -f task_io_logs/release/k8s-manifest.json
+   ```
+   记录 `IMAGE_DIGEST` 来源（镜像构建/签名流水线）、dry-run 输出与集群版本；`IMAGE_DIGEST` 必须为真实 `sha256:<64hex>`。
+4. **旧版本基线部署**：用上一稳定摘要部署并 `kubectl rollout status statefulset/task-engine -n task-engine --timeout=300s`；确认 Pod 分布在 ≥2 可用区/节点、PVC 独立 RWO 绑定可用区 StorageClass、`/ready` 200；记录 Pod/节点拓扑。
+5. **新版本滚动**：使用新摘要重新 render/validate 后执行 `rollout_rollback.py rollout --manifest ... --expected-digest "$NEW_DIGEST" --rollout-timeout 300 --rollback-timeout 180 --evidence task_io_logs/release/rollout_evidence.json`；核对滚动期间 `maxUnavailable=1`（旧副本保持 ready）、readiness `/ready` 通过后才替换、Pod 镜像摘要等于期望；记录时间线。
+6. **失败滚动自动回滚演练**：人为使新版本 readiness 失败或注入摘要不符（如临时错误镜像/健康配置），执行脚本验证自动 `rollout undo` + `rollout status --timeout=180s` 成功 + 退出码 `2` + 旧版本 `/ready` 恢复；若回滚失败应退出码 `3` 并启动人工应急；保存脱敏证据 JSON。
+7. **PDB/节点排空演练**：选择非关键时段 `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`，验证 PDB `maxUnavailable=1` 生效、不会同时驱逐多副本、业务连续；`kubectl uncordon <node>` 恢复并记录。
+8. **边界复核与回写**：确认每 Pod 独立 RWO SQLite、禁止 NFS/RWX、多副本通过 Redis 协调 leader/epoch；将集群信息/dry-run/rollout 证据/Pod 分布/drain 输出归档，在 §6.0.1 增加 `H-P1-01` 复核行并把 §5.2 `H-P1-01` 转 `CLOSED`；未取得真实集群证据前保持 `CLOSED-PENDING-REVIEW`，不得声称已验证多 AZ。
+
+**A3. 业务/安全/合规人工项（D-P0-01 / G-02 / S-07 / S-08 / 密钥制度）**（责任人：业务/合规/安全/运维）
+
+1. **D-P0-01 掉电注入**：选维护窗口并备份；写入已确认业务交易/任务；执行受控断电/掉电注入后重启；核对已提交事务不丢失（单机 SQLite WAL FULL RPO=0）、备份/异地 RPO≤5s、RTO≤60s；记录操作人/时间线/窗口/结论并签字；不达标则暂停上线并整改。
+2. **G-02 WORM 与销毁审批**：创建对象存储合规锁/不可变副本桶（保留 24 个月），配置审计归档写入并验证不可改写/不可提前删除；准备并演练销毁审批（业务+合规双人书面审批、审计链写入）；留存配置/截图/审批样例。
+3. **S-07/S-08 现场核查**：现场/外部扫描确认 NNG 端口仅可信内网/VPN/防火墙可达；验证密钥 90 天轮换、双人保管、访问控制制度与记录；文档留证；继续如实声明“无内建加密/鉴权”，不虚构已内建。
+4. **回写**：在台账 §6.0.1/§5.1/§5.3 记录证据与结论，保留代录注记及现场核查责任人；未完成部分标记待办。
+
+#### 4.7.3 轨道 B：BATCH-35 代码批（下一代码批，详细实施步骤）
+
+**范围**：`E-02/E-03`（Redis 7.2 基线 + POSIX/cwd/绝对路径启动校验）、`A-06`（SQLite 单写者 + NFS/CIFS 拒绝/危险开关 + 多 PID 写者锁）、`C-03`（ProcessService 重启窗口内最多 N 次 + 总预算，超限停止告警）。`R-06` 已业务签核移出；如容量允许可把 `P-06`（慢连接总请求 deadline/连接速率限制）并入本批。
+
+**B0 准备（0.5 人日）**
+
+1. 确认或完成本次台账/文档更新的提交与重新冻结：`git status --short` 必须干净；记录当前 HEAD 与 `task_io_logs/release/artifact.json` 的 `artifact_id`/digest。
+2. 阅读相关代码与测试：`config/store.py`、`run.py`（启动入口与配置校验）、`core/job_queue.py`、`core/history.py`、`core/process_service.py`、`core/audit.py` 及对应测试；确认现有默认行为与兼容边界。
+3. 按 TDD：先写失败测试再实现；每项独立提交/验证（最终合并提交须获用户授权，不 push）；`improving-python-code-quality` 约束：类型零新增、fail-loud、确定性、无 skip、不改无关逻辑。
+
+**B1 E-02/E-03：Redis 基线与 POSIX/cwd/绝对路径校验（约 1–2 人日，平台/发布）**
+
+1. 文档：`docs/deployment_checklist.md` 声明生产基线 Redis 7.2（保留 6.0 回退路径与能力探针限制，不能仅靠版本字符串放行）；声明仅支持 POSIX（Linux）部署、cwd 与关键持久化路径需绝对路径；README/docs README 同步。
+2. 实现：
+   - 新增启动环境校验模块（建议 `task_engine/core/environment_checks.py`）并在 `run.py` 启动早期调用：`os.name != "posix"` fail-closed 明确报错；cwd 不存在/不可读写明确报错；检查 `job_db`/`history_db`/`log_file`/`config_dir` 等持久化路径：开发模式解析为绝对路径并记录；生产模式（非回环或显式严格开关）相对路径拒绝并给出修复建议；错误信息包含实际路径/原因/建议。
+   - Redis 版本/能力校验错误信息统一包含当前版本、基线 7.2 与 6.0 回退边界；保持现有 fail-closed 行为与真实 Redis 集成测试（无 Redis 时按既有策略，不新增 skip）。
+3. 测试：新增 `tests/test_environment_checks.py`：非 POSIX monkeypatch 报错、cwd 缺失/不可写、相对路径在生产拒绝与开发解析、绝对路径通过、错误文案明确；相关已有测试回归。
+4. 验收：文档声明与实现一致；新测试通过；全量门禁零 skip。
+
+**B2 A-06：SQLite 单写者与 NFS/CIFS 拒绝（约 1 人日，平台/发布）**
+
+1. 实现 `task_engine/core/storage_guard.py`（纯 stdlib，Linux）：
+   - `detect_mount_fs_type(path)`：读取 `/proc/self/mountinfo` 最长挂载点前缀匹配返回 fs type；无法解析/非 Linux 返回 `unknown` 并记录 WARNING（保守但明确，不静默）；拒绝 `nfs`/`nfs4`/`cifs`/`smb3`/`smbfs`；仅当显式危险开关 `TASK_ENGINE_ALLOW_NETWORK_FS=1` 时放行并写 ERROR/WARNING 审计日志。
+   - `SingleWriterLock`：基于 `fcntl.flock(LOCK_EX|LOCK_NB)` 对 `<db>.lock` 获取进程生命周期锁；第二个进程/第二个写者获取失败时抛明确异常（含 db 与锁路径）；支持上下文管理/close 释放；不吞异常。
+2. 接入：JobQueue/AuditStore/RunHistoryStore 初始化路径执行 NFS 检测与写者锁，保证测试临时目录（本地 tmpfs/ext4）通过；处理同进程多实例/关闭顺序，确保既有测试不回归。
+3. 文档：部署清单禁止 NFS/CIFS/RWX（K8s 清单 §8 已禁 RWX），说明危险开关用途与审批要求、锁文件位置与故障排查。
+4. 测试：新增 `tests/test_storage_guard.py`：mountinfo 解析（nfs/nfs4/cifs/overlay/ext4/最长前缀/unknown）、拒绝与危险开关放行、真实 `fcntl` 双描述符/子进程锁冲突与释放后允许、现有队列/审计/历史初始化回归。
+5. 验收：多写者启动被拒绝、网络 FS 启动拒绝/显式开关生效；文档一致；状态 CLOSED-PENDING-REVIEW。
+
+**B3 C-03：ProcessService 重启窗口与总预算（约 2–3 人日，核心研发）**
+
+1. 实现：在 `core/process_service.py` 退避重启逻辑上增加可配置策略（建议默认：时间窗口 60s、窗口内最多 5 次、生命周期总预算 20 次，可注入时钟/策略便于测试）：记录每次重启时间戳；窗口内超限或总预算耗尽时停止自动重启，进入明确 `failed`/`stopped` 终态并记录 ERROR 日志/停止原因；暴露重启统计（次数、最近时间、停止原因）与指标/状态；手动重新 `start()` 语义明确（重置预算需文档化）。
+2. 保持已有 `start()` 幂等（监督线程存活拒绝重复启动）、停机顺序与回归行为不变；不静默吞异常。
+3. 测试：新增/扩展 `tests/test_process_service.py`：窗口内 N 次后停止不再重启、窗口滑动恢复但总预算耗尽后停止、停止原因/日志/状态可观测、正常启动/停止/异常重启路径回归；使用 fake clock/fake 子进程避免真实等待。
+4. 验收：崩溃循环无限重启被阻断且告警可见；状态 CLOSED-PENDING-REVIEW。
+
+**B4 验证、文档与冻结闭环（0.5 人日）**
+
+1. 逐项更新台账：guidance §5.3 与新增 §6.32（BATCH-35 实施记录）、plan §3.0/§3.4/§4.2 状态、audit §15、README/docs README；只在测试通过后写数字。
+2. 停引擎 → 全量门禁（真实 Redis 库 2）→ 恢复引擎并验证 `/ready`：
+   ```bash
+   cd /opt/plugins/task_engine && /opt/plugins/env/bin/python cli.py stop
+   PW=$(sed -n 's/^-a //p' ~/.rediscli)
+   cd /opt/plugins && PYTHONPATH=/opt/plugins TASK_ENGINE_TEST_REDIS_URL="redis://:$PW@127.0.0.1:6379/2" AUDIT_REDIS_URL="redis://:$PW@127.0.0.1:6379/2" ./env/bin/python task_engine/scripts/quality_gate.py
+   cd /opt/plugins/task_engine && /opt/plugins/env/bin/python cli.py run --http-port 8765 --api-port 8766 --daemon
+   curl -s -o /dev/null -w "%{http_code}
+" http://127.0.0.1:8765/ready
+   ```
+   要求 0 skipped、Ruff lint/format 通过、core/生产 mypy 0/0、audit mypy 8 文件、`/ready` 200 五项 true。
+3. 请求用户授权本地提交+重新冻结（不 push）；在干净提交上按 §4.3 执行 SBOM 生成/`--check`、`freeze_artifact --sbom`、临时 0600 私钥签名、`sign_artifact verify`、`freeze_artifact --verify --sbom`；归档旧制品、写新冻结记录、删除私钥。
+4. 更新状态为 `CLOSED-PENDING-REVIEW`；`go_readiness.py --json` 保持材料齐备；整体仍 NO-GO 直至人工真实证据齐备。
+
+#### 4.7.4 轨道 C：BATCH-36~39 后续路线（按 §4.2，容量允许可提前 P-06）
+
+- **BATCH-36（约 2–3 人日）**：`Q-P2-01` 生产配置模板全改 `env:`/`file:` 引用、secret 文件权限 0640/0600 检查、双 token 灰度滚动与旧 token 失效演练证据；`C-04/F-05` 跨实例同名进程租约/协调层互斥、`daemon=False` 选型评估、资源回收/僵尸进程测试。
+- **BATCH-37（约 4–6 人日）**：`P-03/P-04` JobQueue FULL 后入队/claim/恢复吞吐基线、4h+ soak（RSS/fd/DB/延迟无异常增长）、Redis 重启恢复追峰压测与告警阈值、HTTP+业务扩展+Redis 混合负载峰值；`F-04/P-05` 外部任务重启补偿契约/持久化、终态 job 保留与审计策略解耦及容量评估。
+- **BATCH-38（约 3–4 人日）**：`M-06/M-08` 关键业务强制 RELIABLE Redis Stream、允许丢失链路 SLA、生产者 outbox 示例/评估；`O-01` request-id/trace 注入、结构化日志与脱敏回归、协调层静默异常告警、告警规则评审入部署清单。
+- **BATCH-39+（2027-02~03）**：`Q-P3-01` secret 热重载/轮换指标、`M-01~M-05` 文档/类型覆盖、`doctor` 自检、依赖/SBOM 安全巡检升级节奏、混沌/AZ/网络分区/时钟/磁盘满演练常态化与容量看板、结构化观测模板。
+- **可提前项**：`P-06`（1–2 人日，慢连接总请求 deadline + 连接速率限制 + 真实 socket 测试且默认 p99 不退化）；`F-06` 执行线程硬超时（2–3 人日）按 §4.2 窗口插入。
+
+#### 4.7.5 节奏、检查点与阻塞处理
+
+- 每周五检查点（§4.2）：核对人工门禁 A1/A2/A3 证据是否入账、BATCH-35 进度、逾期原因与风险升级；P0/P1 未闭环前不得宣布 GO。
+- 每批入口/出口：入口工作树干净/记录基线 commit+artifact；出口全量门禁、文档台账同步、干净提交冻结验真、状态诚实（无证据不得 CLOSED/不得声称多 AZ 或真实 CI）。
+- 阻塞处理：真实 CI 缺凭据/secret → R-P1-01 保持待复核并记录阻塞人/日期；集群不可用 → H-P1-01 保持待复核；业务项未做 → 保留 OPEN/待办；代码批失败优先修复问题和回归，**禁止调松阈值、删测试、跳过门禁或伪造证据**。
+- 快速核验命令：
+  ```bash
+  cd /opt/plugins && PYTHONPATH=/opt/plugins ./env/bin/python task_engine/scripts/drill/go_readiness.py --json
+  cd /opt/plugins/task_engine && /opt/plugins/env/bin/python scripts/deploy/rollout_rollback.py validate --manifest task_io_logs/release/k8s-manifest.json
+  PYTHONPATH=/opt/plugins /opt/plugins/env/bin/python scripts/deploy/rollout_rollback.py rollout --manifest task_io_logs/release/k8s-manifest.json --dry-run
+  PYTHONPATH=/opt/plugins /opt/plugins/env/bin/python scripts/sign_artifact.py verify --artifact task_io_logs/release/artifact.json --sbom task_io_logs/release/sbom.cdx.json --signature task_io_logs/release/artifact.json.sig --public-key task_io_logs/release/release_public_key.pem
+  PYTHONPATH=/opt/plugins /opt/plugins/env/bin/python scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json --sbom task_io_logs/release/sbom.cdx.json
+  git status --short && git log --oneline -3
+  ```
+  （验证冻结制品需在对应 commit 干净工作树；若工作树有未提交改动，`--verify` 会按设计失败，应先提交/重冻结。）
+
 
 ## 5. 验证命令与完成定义（DoD）
 

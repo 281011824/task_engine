@@ -516,3 +516,8 @@
 - task_engine 持久队列/台账为单机单写者 SQLite；K8s 模板用 StatefulSet 每 Pod 独立 RWO PVC、禁 RWX/NFS，多副本依赖 Redis 协调 leader/epoch fencing，本地 SQLite RPO/RTO 仍受 D-P0-01/DR-P0-01 边界约束。
 - 本机无 `kubectl`/真实集群：**未执行** `kubectl apply --dry-run=server`、真实滚动失败回滚、PDB/节点排空、跨 AZ 调度与 StorageClass 拓扑验证；未伪造集群/多 AZ 演练；`H-P1-01` 保持 `CLOSED-PENDING-REVIEW`，须发布/运维负责人在真实集群演练并留证后复核转 `CLOSED`。
 - BATCH-34 改动已获用户 2026-12-28 授权本地提交（不 push），并在干净提交上重新生成 SBOM/制品/签名且验签/验真通过；产物、commit/digest/artifact_id 记录于忽略目录 `task_io_logs/release/`（以清单与 `BATCH34_FREEZE_RECORD.json` 为准）。
+
+### 14.4 提交/重新冻结记录与下一步详细方案（2026-12-28）
+
+- **提交**：`3d28e08fce27bce8a1ab89ce57a3b87412c72665`（未 push）；**冻结制品**：`artifact_id=task-engine-3d28e08fce27-9dcd0fdb3316`、`artifact_digest=9dcd0fdb3316357060b6d37619e3662caa80d8ee2ba3bd1dfeb1e1f1987c1c6a`、SBOM sha256 `514554cda6211c29e3b5ee1e2fd572ec6e7a94c58dd70f3aa69e21158cf78dd1`；`sign_artifact verify`、`freeze_artifact --verify --sbom` 均通过；旧 `063c60f` 制品归档于 `task_io_logs/release/archive/063c60f/`，记录见 `task_io_logs/release/BATCH34_FREEZE_RECORD.json`。本次台账/文档更新提交后按同一流程再次重新冻结（旧制品归档 `archive/3d28e08/`），最新参数以 `task_io_logs/release/artifact.json` 与最新冻结记录为准。
+- **下一步详细实施方案**：已写入 `docs/production-execution-plan-2026-12-27.md` §4.7（2026-12-28 确认版）：轨道 A 为立即人工/平台门禁（真实 CI 同 commit + 签名制品下载验签 → `R-P1-01/G-01/G-03`；真实集群 dry-run/滚动失败自动回滚/PDB/多 AZ 校验 → `H-P1-01`；D-P0-01 掉电注入、G-02 WORM/销毁审批、S-07/S-08 现场核查与密钥制度留证）；轨道 B 为 BATCH-35 代码批（E-02/E-03 Redis 7.2 基线/POSIX·cwd·绝对路径启动校验、A-06 NFS/CIFS 拒绝与多 PID 写者锁、C-03 ProcessService 重启窗口/总预算；R-06 已签核移出；P-06 可提前），含逐项实现步骤、命令、测试/验收与提交冻结闭环；轨道 C 为 BATCH-36~39 路线与检查点/阻塞处理。真实 CI、真实集群、掉电注入与现场核查仍为人工待办，未伪造，整体仍 **NO-GO**。
