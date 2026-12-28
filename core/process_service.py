@@ -19,6 +19,8 @@ import os
 import sys
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
@@ -29,6 +31,64 @@ from .registry import ServiceDescriptor, build_service_kwargs
 logger = logging.getLogger(__name__)
 
 _CTX = mp.get_context("spawn")
+_ERROR_BUDGET_EXIT_CODE = 78
+
+
+@dataclass(frozen=True)
+class ErrorBudgetPolicy:
+    """子进程任务连续异常的窗口/总预算配置。"""
+
+    window_seconds: float = 60.0
+    max_errors_per_window: int = 5
+    total_budget: int = 20
+
+    def __post_init__(self) -> None:
+        if self.window_seconds <= 0:
+            raise ValueError("error_window_seconds must be > 0")
+        if self.max_errors_per_window < 1:
+            raise ValueError("max_errors_per_window must be >= 1")
+        if self.total_budget < 1:
+            raise ValueError("max_total_errors must be >= 1")
+
+
+class ErrorBudget:
+    """滑动时间窗口 + 生命周期总预算的异常计数（可注入时钟便于测试）。"""
+
+    def __init__(self, policy: ErrorBudgetPolicy) -> None:
+        self._policy = policy
+        self._timestamps: deque[float] = deque()
+        self._total = 0
+
+    @property
+    def total(self) -> int:
+        return self._total
+
+    @property
+    def window_count(self) -> int:
+        return len(self._timestamps)
+
+    def record_error(self, now: float | None = None) -> tuple[bool, str]:
+        """登记一次任务异常；返回 ``(exhausted, reason)``。"""
+        stamp = time.time() if now is None else float(now)
+        cutoff = stamp - self._policy.window_seconds
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+        self._timestamps.append(stamp)
+        self._total += 1
+        window_count = len(self._timestamps)
+        if window_count > self._policy.max_errors_per_window:
+            return (
+                True,
+                f"时间窗口 {self._policy.window_seconds:g}s 内任务异常 "
+                f"{window_count} 次，超过上限 {self._policy.max_errors_per_window}",
+            )
+        if self._total > self._policy.total_budget:
+            return (
+                True,
+                f"生命周期任务异常总数 {self._total} 超过总预算 "
+                f"{self._policy.total_budget}",
+            )
+        return False, ""
 
 
 # ======================================================================
@@ -104,7 +164,11 @@ def _watch_parent(expected_ppid: int) -> None:
 
 
 def _child_main(
-    conn: Connection, spec: dict[str, Any], idle_default: float, log_level: int
+    conn: Connection,
+    spec: dict[str, Any],
+    idle_default: float,
+    log_level: int,
+    error_policy: ErrorBudgetPolicy,
 ) -> None:
     threading.Thread(
         target=_watch_parent,
@@ -136,6 +200,7 @@ def _child_main(
         return
 
     consecutive_errors = 0
+    error_budget = ErrorBudget(error_policy)
     while True:
         if _drain_commands(conn, state) == "stop":
             break
@@ -154,6 +219,7 @@ def _child_main(
                     )
             except Exception as exc:
                 consecutive_errors += 1
+                exhausted, reason = error_budget.record_error()
                 conn.send(
                     {
                         "type": "error",
@@ -162,6 +228,14 @@ def _child_main(
                         "ts": time.time(),
                     }
                 )
+                if exhausted:
+                    message = f"task error budget exhausted: {reason}"
+                    logger.error(message)
+                    try:
+                        conn.send({"type": "fatal_error", "error": message})
+                    except Exception:
+                        pass
+                    raise SystemExit(_ERROR_BUDGET_EXIT_CODE) from None
                 backoff = min(30.0, 2 ** min(consecutive_errors, 5))
                 if _sleep_responsive(conn, state, backoff):
                     break
@@ -198,6 +272,9 @@ class ProcessService:
         idle_seconds: float = 1.0,
         stop_timeout: float = 10.0,
         max_restarts: int = 5,
+        error_window_seconds: float = 60.0,
+        max_errors_per_window: int = 5,
+        max_total_errors: int = 20,
         start_timeout: float = 5.0,
         heartbeat_timeout: float | None = None,
         log_level: int = logging.INFO,
@@ -214,6 +291,11 @@ class ProcessService:
         self._idle_default = max(0.05, float(idle_seconds))
         self._stop_timeout = float(stop_timeout)
         self._max_restarts = max(0, int(max_restarts))
+        self._error_policy = ErrorBudgetPolicy(
+            window_seconds=float(error_window_seconds),
+            max_errors_per_window=int(max_errors_per_window),
+            total_budget=int(max_total_errors),
+        )
         self._start_timeout = float(start_timeout)
         self._heartbeat_timeout = float(
             heartbeat_timeout
@@ -233,6 +315,8 @@ class ProcessService:
         self._runs = 0
         self._errors = 0
         self._restarts = 0
+        self._halted = False
+        self._halt_reason: str | None = None
         self._last_result: Any = None
         self._last_error: str | None = None
         self._last_heartbeat = 0.0
@@ -303,6 +387,8 @@ class ProcessService:
             self._stop_evt.clear()
             self._ready_evt.clear()
             self._restarts = 0
+            self._halted = False
+            self._halt_reason = None
             self._last_error = None
             self._supervisor = threading.Thread(
                 target=self._supervise,
@@ -394,6 +480,8 @@ class ProcessService:
             "mode": "process",
             "pid": self.pid,
             "restarts": self._restarts,
+            "halted": self._halted,
+            "halt_reason": self._halt_reason,
             "exitcode": self._exitcode,
             "started_at": self._started_at,
             "last_heartbeat": self._last_heartbeat,
@@ -412,7 +500,13 @@ class ProcessService:
         parent_conn, child_conn = _CTX.Pipe(duplex=True)
         proc = _CTX.Process(
             target=_child_main,
-            args=(child_conn, self._spec(), self._idle_default, self._log_level),
+            args=(
+                child_conn,
+                self._spec(),
+                self._idle_default,
+                self._log_level,
+                self._error_policy,
+            ),
             name=f"task-{self.name}",
             daemon=True,
         )
@@ -470,6 +564,18 @@ class ProcessService:
 
             if self._stop_evt.is_set():
                 break
+            if self._halted or proc.exitcode == _ERROR_BUDGET_EXIT_CODE:
+                self._halted = True
+                if not self._halt_reason:
+                    self._halt_reason = (
+                        self._last_error or "task error budget exhausted"
+                    )
+                if not self._last_error:
+                    self._last_error = (
+                        f"task error budget exhausted (code={proc.exitcode})"
+                    )
+                logger.error("%s halted: %s", self.name, self._last_error)
+                return
             if not ready and self._last_error is None:
                 self._last_error = f"child exited before ready (code={proc.exitcode})"
             elif ready:
@@ -509,4 +615,10 @@ class ProcessService:
             self._paused = bool(msg.get("paused", self._paused))
         elif mtype == "fatal":
             self._last_error = msg.get("error")
+        elif mtype == "fatal_error":
+            self._halted = True
+            reason = str(msg.get("error") or "task error budget exhausted")
+            self._halt_reason = reason
+            self._last_error = reason
+            logger.error("%s %s", self.name, reason)
         # ready 不清空 last_error：保留最近一次崩溃/异常原因，便于排障

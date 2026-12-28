@@ -15,6 +15,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from task_engine.core.storage_guard import open_guarded_sqlite
+
 _ENV_VAR = "TASK_ENGINE_HISTORY_DB"
 _OFF_VALUES = {"", "0", "off", "none", "false"}
 _MAX_RESULT_CHARS = 20_000
@@ -65,7 +67,7 @@ class RunHistoryStore:
         self._keep = keep_per_service
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        self._conn, self._storage_guard = open_guarded_sqlite(self._path, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -189,6 +191,7 @@ class RunHistoryStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+            self._storage_guard.close()
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:

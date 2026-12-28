@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from task_engine.core.storage_guard import open_guarded_sqlite
+
 log = logging.getLogger(__name__)
 
 WINDOW_STATES: Final[tuple[str, ...]] = ("pending", "applied", "skipped", "failed")
@@ -80,7 +82,7 @@ class WindowLedger:
         self._path = str(Path(path).expanduser().resolve())
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        self._conn, self._storage_guard = open_guarded_sqlite(self._path, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -333,6 +335,7 @@ class WindowLedger:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+            self._storage_guard.close()
 
     @property
     def path(self) -> str:

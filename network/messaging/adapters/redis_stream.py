@@ -20,6 +20,10 @@ from functools import partial
 from typing import Any
 
 from task_engine.core.delivery.inbox_guard import InboxBusy, InboxGuard
+from task_engine.core.redis_compat import (
+    classify_redis_version,
+    redis_version_note,
+)
 from task_engine.network.messaging.api import (
     Message,
     MessageHandler,
@@ -371,6 +375,11 @@ class RedisStreamAdapter:
     def _detect_capabilities(self) -> None:
         """探测服务端真实能力；探不到即视为不可用，不默认成功。"""
         self._server_version = self._read_server_version()
+        if classify_redis_version(self._server_version) == "legacy_fallback":
+            log.warning(
+                "RedisStreamAdapter: %s；可靠语义仅在能力探针通过时按回退路径运行",
+                redis_version_note(self._server_version),
+            )
         self._capabilities["trim_minid"] = self._version_at_least(*_TRIM_MINID_VERSION)
         probe_stream = f"{self.stream_prefix}__capability_probe__"
         try:
@@ -420,7 +429,8 @@ class RedisStreamAdapter:
         raise RouteUnavailable(
             f"{topic}: 服务端 {self._server_version or 'unknown'} 缺少 XAUTOCLAIM，"
             "PENDING 无法被接管，RELIABLE 语义不可保证；"
-            "请使用 Redis >= 6.2，或改用其他通道。本通路不做降级。"
+            "请使用 Redis >= 6.2，或改用其他通道。本通路不做降级；"
+            f"{redis_version_note(self._server_version)}。"
         )
 
     # ------------------------------------------------------------ 容量与保留

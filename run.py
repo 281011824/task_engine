@@ -50,6 +50,10 @@ from task_engine.core.coordination import (  # noqa: E402
     LeaderReconciler,
     make_store,
 )
+from task_engine.core.environment_checks import (  # noqa: E402
+    StartupEnvironmentError,
+    validate_startup_environment,
+)
 from task_engine.core.execution import (  # noqa: E402
     PROCESS,
     ExecutionError,
@@ -378,6 +382,28 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
     # 统一配置：engine.json 校验失败就拒绝启动（配置写错不能带病运行）
     config_store = state.config_store or ConfigStore()
     state.config_store = config_store
+    # E-02/E-03：POSIX、cwd 与关键持久化路径校验（生产禁止相对路径）
+    try:
+        environment = validate_startup_environment(
+            http_host=state.http_host,
+            paths={
+                "config_dir": str(config_store.root),
+                "jobs.db": state.job_db,
+                "audit.db": state.audit_log,
+                "approvals.db": state.approvals_db,
+                "log_file": state.log_file,
+                "nng_ingest_journal": state.nng_ingest_journal or "",
+                "history_db": os.environ.get("TASK_ENGINE_HISTORY_DB", ""),
+            },
+        )
+    except StartupEnvironmentError as exc:
+        log.error("启动环境校验失败，拒绝启动：%s", exc)
+        return 2
+    log.info(
+        "启动环境校验通过：cwd=%s，路径=%s",
+        environment["cwd"],
+        environment["paths"],
+    )
     try:
         config_store.ensure_dirs()
         # 加载会解析 env:/file: 等 secret 引用；缺失/权限过宽/不支持的 scheme 直接失败

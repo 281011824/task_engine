@@ -19,6 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Final
 
+from task_engine.core.storage_guard import open_guarded_sqlite
+
 APPROVAL_STATES: Final[tuple[str, ...]] = ("pending", "approved", "consumed", "expired")
 DEFAULT_TTL_SECONDS: Final = 900.0
 
@@ -56,7 +58,7 @@ class ApprovalStore:
         self._path = str(Path(path).expanduser().resolve())
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        self._conn, self._storage_guard = open_guarded_sqlite(self._path, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -244,6 +246,7 @@ class ApprovalStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+            self._storage_guard.close()
 
     @property
     def path(self) -> str:

@@ -275,8 +275,10 @@ def test_prepare_rejects_insecure_production_bindings(
     def make_state(**overrides: object) -> _EngineState:
         base: dict[str, object] = {
             "config_store": store,
+            "job_db": str(tmp_path / "jobs.db"),
             "audit_log": str(tmp_path / "audit.db"),
             "approvals_db": str(tmp_path / "approvals.db"),
+            "nng_ingest_journal": "off",
         }
         base.update(overrides)
         return _EngineState(**base)

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from task_engine.core.storage_guard import open_guarded_sqlite
 from task_engine.core.task_levels import (
     level_for_priority,
     normalize_level,
@@ -151,7 +152,7 @@ class JobQueueStore:
         self._enq_since_check = 0
         self._lock = threading.RLock()
         self._closed = False  # L-P1-02：关闭后所有读写显式抛 JobQueueClosed
-        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        self._conn, self._storage_guard = open_guarded_sqlite(self._path, timeout=5.0)
         self._db.row_factory = sqlite3.Row
         with self._lock, self._db:
             self._db.execute("PRAGMA journal_mode=WAL")
@@ -663,6 +664,7 @@ class JobQueueStore:
                 return
             self._closed = True
             self._conn.close()
+            self._storage_guard.close()
 
     @staticmethod
     def _to_api(row: sqlite3.Row) -> dict[str, Any]:

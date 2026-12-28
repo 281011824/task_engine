@@ -41,6 +41,7 @@ from typing import Any
 
 from task_engine import ThreadService
 from task_engine.core.delivery import CommitTicket, DeliveryJournal, InboxOutcome
+from task_engine.core.redis_compat import redis_version_note
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,7 @@ class RedisConsumerTask(ThreadService):
         # 无论有没有依赖，先把所有字段初始化 — 保证 stop() 不会炸
         self._redis: Any = None
         self._init_error = ""
+        self._server_version = ""
         self._reclaim_mode = "unknown"
         self._redis_url = redis_url
         self._stream = stream or self.DEFAULT_STREAM
@@ -212,14 +214,16 @@ class RedisConsumerTask(ThreadService):
                 pass  # group 已存在
             # 能力预检 fail-closed：Redis 6.0 没有 XAUTOCLAIM，必须显式切到
             # XPENDING+XCLAIM 等价回收路径；两者都不可用则启动失败。
+            self._server_version = self._read_server_version()
             self._init_reclaim_mode()
             self.logger.info(
-                "redis_consumer: connected %s, stream=%s, group=%s, consumer=%s, reclaim=%s",
+                "redis_consumer: connected %s, stream=%s, group=%s, consumer=%s, reclaim=%s, version=%s",
                 redis_url,
                 self._stream,
                 self._group,
                 self._consumer_name,
                 self._reclaim_mode,
+                redis_version_note(self._server_version),
             )
         except Exception as exc:
             self._init_error = str(exc)
@@ -228,6 +232,20 @@ class RedisConsumerTask(ThreadService):
             if self._journal is not None and self._owns_journal:
                 self._journal.close()
                 self._journal = None
+
+    def _read_server_version(self) -> str:
+        """读取服务端版本用于基线说明；探测失败不伪造版本号。"""
+        client = self._redis
+        if client is None:
+            return ""
+        try:
+            info = client.info("server")
+        except Exception as exc:
+            self.logger.warning("redis_consumer: read redis version failed: %s", exc)
+            return ""
+        if not isinstance(info, dict):
+            return ""
+        return str(info.get("redis_version", "")).strip()
 
     def _init_reclaim_mode(self) -> None:
         """探测陈旧 PENDING 回收能力；任何未知错误都 fail-closed。"""
@@ -245,7 +263,8 @@ class RedisConsumerTask(ThreadService):
         except Exception as exc:
             if "unknown command" not in str(exc).lower():
                 raise RuntimeError(
-                    f"XAUTOCLAIM capability probe failed: {exc}"
+                    f"XAUTOCLAIM capability probe failed: {exc}；"
+                    f"{redis_version_note(self._server_version)}"
                 ) from exc
             # Redis >= 5.0 具备 XPENDING_RANGE + XCLAIM，可作为 Redis 6.0 的等价回收路径
             try:
@@ -253,12 +272,13 @@ class RedisConsumerTask(ThreadService):
             except Exception as fallback_exc:
                 raise RuntimeError(
                     "neither XAUTOCLAIM nor XPENDING/XCLAIM is available: "
-                    f"{fallback_exc}"
+                    f"{fallback_exc}；{redis_version_note(self._server_version)}"
                 ) from fallback_exc
             self._reclaim_mode = "xclaim"
             self.logger.warning(
                 "redis_consumer: XAUTOCLAIM unavailable (Redis < 6.2); "
-                "falling back to XPENDING+XCLAIM stale-PENDING reclaim"
+                "falling back to XPENDING+XCLAIM stale-PENDING reclaim; %s",
+                redis_version_note(self._server_version),
             )
         else:
             self._reclaim_mode = "autoclaim"

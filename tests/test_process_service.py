@@ -12,11 +12,17 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR.parent.parent) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR.parent.parent))
 
-from task_engine.core.process_service import ProcessService  # noqa: E402
+from task_engine.core.process_service import (  # noqa: E402
+    ErrorBudget,
+    ErrorBudgetPolicy,
+    ProcessService,
+)
 
 _HEADER = "from task_engine import ThreadService\n"
 
@@ -174,5 +180,104 @@ class SlowTask(ThreadService):
         # stop() 收尾会摘掉子进程句柄（exitcode 由监督线程在子进程先死时才回填，
         # 强制终止这条路径上它是 None，不作为契约断言）
         assert svc.pid is None
+    finally:
+        svc.stop()
+
+
+def test_error_budget_window_and_total_budget() -> None:
+    with pytest.raises(ValueError, match="error_window_seconds"):
+        ErrorBudgetPolicy(window_seconds=0)
+    with pytest.raises(ValueError, match="max_errors_per_window"):
+        ErrorBudgetPolicy(max_errors_per_window=0)
+    with pytest.raises(ValueError, match="max_total_errors"):
+        ErrorBudgetPolicy(total_budget=0)
+
+    windowed = ErrorBudget(
+        ErrorBudgetPolicy(window_seconds=60.0, max_errors_per_window=2, total_budget=10)
+    )
+    assert windowed.record_error(now=100.0) == (False, "")
+    assert windowed.record_error(now=110.0) == (False, "")
+    exhausted, reason = windowed.record_error(now=120.0)
+    assert exhausted is True
+    assert "窗口" in reason and "上限 2" in reason
+    assert windowed.total == 3 and windowed.window_count == 3
+
+    # 超出窗口的历史异常被滑出，但生命周期总预算仍持续累计
+    sliding = ErrorBudget(
+        ErrorBudgetPolicy(window_seconds=60.0, max_errors_per_window=1, total_budget=2)
+    )
+    assert sliding.record_error(now=0.0) == (False, "")
+    assert sliding.record_error(now=61.0) == (False, "")
+    exhausted, reason = sliding.record_error(now=122.0)
+    assert exhausted is True
+    assert "总预算 2" in reason
+    assert sliding.total == 3
+
+
+def test_crash_loop_halts_after_error_budget_and_does_not_restart(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    file_path = _write_task(
+        tmp_path,
+        "always_boom.py",
+        """
+class AlwaysBoom(ThreadService):
+    name = "always_boom_proc"
+
+    def run_once(self):
+        raise RuntimeError("always failing task")
+
+    def idle_seconds(self):
+        return 0.05
+""",
+    )
+    svc = ProcessService(
+        name="always-boom",
+        file_path=file_path,
+        class_name="AlwaysBoom",
+        idle_seconds=0.05,
+        max_restarts=10,
+        error_window_seconds=10.0,
+        max_errors_per_window=1,
+        max_total_errors=5,
+        start_timeout=20.0,
+        heartbeat_timeout=20.0,
+        log_level=logging.WARNING,
+    )
+    try:
+        with caplog.at_level(logging.ERROR, logger="task_engine.core.process_service"):
+            assert svc.start() is True
+            # 第 1 次异常退避 2s；窗口内第 2 次异常触发停止（不再重启子进程）
+            assert _wait(lambda: svc.snapshot()["halted"], timeout=15.0), svc.snapshot()
+            assert _wait(lambda: not svc.alive, timeout=5.0), svc.snapshot()
+            snapshot = svc.snapshot()
+            assert snapshot["halted"] is True
+            assert snapshot["restarts"] == 0
+            assert "error budget exhausted" in (snapshot["last_error"] or "")
+            assert snapshot["halt_reason"]
+            assert snapshot["errors"] >= 2
+        assert any("halted" in record.message for record in caplog.records)
+    finally:
+        svc.stop()
+
+
+def test_manual_start_resets_halted_flag(tmp_path: Path) -> None:
+    # 仅验证启动前清空 halted 状态，不引入真实崩溃等待
+    svc = ProcessService(
+        name="reset-halted",
+        class_path="task_engine.tasks.timed_task.TimedTask",
+        kwargs={"schedule": "hourly", "minute_offset": 2},
+        idle_seconds=0.1,
+        start_timeout=20.0,
+        heartbeat_timeout=20.0,
+        log_level=logging.WARNING,
+    )
+    svc._halted = True
+    svc._halt_reason = "previous budget exhausted"
+    try:
+        assert svc.start() is True
+        snapshot = svc.snapshot()
+        assert snapshot["halted"] is False
+        assert snapshot["halt_reason"] is None
     finally:
         svc.stop()

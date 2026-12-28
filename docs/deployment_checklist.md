@@ -1,6 +1,6 @@
 # task_engine 生产上线检查清单（单机）
 
-> 适用：`/opt/plugins/task_engine`，Python 3.10+，单机单写者部署。
+> 适用：`/opt/plugins/task_engine`，Python 3.10+，POSIX（Linux）单机单写者部署；生产基线 Redis 7.2（6.0 回退路径需能力探针）。
 > 入口：`python -m task_engine.run`（前台进程，由 systemd 托管）。
 > 本文所有命令都可直接复制执行；`$ENGINE` 指仓库目录。
 
@@ -45,6 +45,7 @@ cd $ENGINE
 | 2.5 | 存活 | `systemctl is-active task-engine` | `active` |
 | 2.6 | 崩溃自愈 | `sudo kill -9 $(systemctl show -p MainPID --value task-engine)` → 等 10s | MainPID 变化且 `active` |
 | 2.7 | 挂死自愈 | 事务里 `sleep 120`（模拟主循环卡死）→ 等 90s | systemd 因看门狗超时重启 |
+| 2.8 | 启动环境（POSIX/cwd/绝对路径） | 启动日志 grep `启动环境校验通过`；检查 `--job-db`/`--audit-log`/`--approvals-db`/`--log-file`/`--history-db`/`--nng-ingest-journal` | 非 POSIX 平台启动阶段拒绝并报 POSIX 错误；cwd 存在且可读可进入；生产（非回环监听）持久化路径全部为绝对路径（相对路径启动返回 2 并给修复建议）；回环开发模式相对路径按 cwd 显式解析并记录 |
 
 > 不要用 `--daemon` 当守护器：daemon 模式只做 fork 脱离终端，崩溃后无人拉起。
 
@@ -90,8 +91,9 @@ cd $ENGINE
 | 5.5 | 日志轮转 | `grep log_max_bytes config/engine.json` | 非 0；`/var/log/task-engine` 不无限增长 |
 | 5.6 | 磁盘水位 | `df -h /var/lib/task-engine` | 使用率 < 80% |
 | 5.7 | 掉电语义已告知 | 见下方「掉电与重启语义」 | 负责人确认接受 RPO 定档（D-P0-01） |
+| 5.8 | SQLite 本地存储守卫（A-06） | `findmnt -T /var/lib/task-engine -o FSTYPE`；启动日志 grep `SQLite`/`锁`；同目录检查 `<db>.lock`；尝试起第二实例 | 文件系统不是 `nfs/nfs4/cifs/smb3/smbfs`（本地块存储/独立 RWO PVC）；启动后 `<db>.lock` 存在且单写者持有；第二进程打开同一 SQLite 立即失败并提示「单写者锁」；只有经审批的危险开关 `TASK_ENGINE_ALLOW_NETWORK_FS=1` 才放行且日志报 ERROR |
 
-> 队列只允许**单写者**（单机单进程）。不要把 SQLite 放到 NFS/共享盘。
+> 队列只允许**单写者**（单机单进程）。不要把 SQLite 放到 NFS/共享盘：启动守卫默认拒绝 NFS/CIFS/SMB 上的 SQLite（`core/storage_guard.py`），并用 `fcntl.flock` + `<db>.lock` 阻止第二进程写者（同进程多实例按引用计数共享；跨进程立即 fail-loud）。`TASK_ENGINE_ALLOW_NETWORK_FS=1` 仅作为需要审批留证的危险开关，不推荐使用。
 
 **掉电与重启语义（必须知情，不能默认）**
 
@@ -107,9 +109,12 @@ cd $ENGINE
   被重新执行一次。重启前先 `curl -s "127.0.0.1:8766/api/v1/jobs?status=running"`
   记录在途数；在途 > 0 且业务不便重跑时，先等队列排空或暂停后再重启。
   重复执行的安全性完全依赖业务幂等键（如 `intent_id`）。
-- **自愈有上限**：进程隔离服务连续崩溃达到 `max_restarts`（默认 5，指数退避约 1 分钟耗尽）
-  后停止自愈，`/ready` 转 0、`TaskServiceDead` 告警触发；需人工
-  `POST /api/v1/services/<name>/restart` 或先排查崩溃原因。
+- **自愈有上限**：进程隔离服务子进程退出重启受 `max_restarts`（默认 5，指数退避约 1 分钟耗尽）限制；
+  子进程内部任务连续异常另受时间窗口/总预算限制（默认 60s 窗口最多 5 次、生命周期总预算 20 次，
+  可通过 `ProcessService(... error_window_seconds/max_errors_per_window/max_total_errors)` 配置）：
+  超限后记录 ERROR 告警日志、子进程以退出码 78 停止、父进程标记 `halted=true`/`halt_reason` 并不再自动重启；
+  `/ready` 转 0、`TaskServiceDead` 告警触发；需人工 `POST /api/v1/services/<name>/restart`
+  （重新调用 `start()` 会重置预算）或先排查崩溃原因。
 - **浸泡建议**：上线首周做一次 4 小时浸泡，观察 RSS / fd / `jobs.db` 是否单调增长
   （24 分钟压测已验证线程/异步/隔离/背压/崩溃自愈，未覆盖长时间资源漂移）。
 
@@ -136,6 +141,7 @@ cd $ENGINE
 | 6.15 | 审计保留/WORM/销毁审批（G-02） | 签批参数与对象存储合规锁/不可变副本截图；销毁审批单 | 保留 **24 个月**；WORM 介质为对象存储合规锁/不可变副本（不使用可被单方改写介质）；销毁须**业务+合规双人书面审批**并写入审计链；三项与代码/配置一致 |
 | 6.16 | 密钥保管与轮换制度（S-08） | 密钥台账/权限审计；90 天轮换与吊销记录 | 发布签名/API/Redis 密钥双人保管、最小授权、90 天轮换、泄露即吊销重签并留证；私钥/令牌仅经文件（0600）或 `secrets` 注入，不入库/日志/制品 |
 | 6.17 | NNG 数据面网络边界现场核查（S-07） | 网络拓扑/防火墙/VPN 策略现场核查记录 | 部署声明仅可信内网/VPN/防火墙边界内运行，核查记录签字；**不宣称已内建加密/鉴权**，越界暴露即禁止上线 |
+| 6.18 | Redis 版本基线与能力探针（E-02/E-03） | `redis-cli INFO server \| grep redis_version`；启动/连接日志 grep `Redis .*生产基线 7.2` 或 `6.0 回退路径` | 生产基线 **Redis 7.2**；6.0.x 仅作回退路径且必须通过实际能力探针（任务入口 `XAUTOCLAIM` 或 `XPENDING+XCLAIM`；RELIABLE 订阅需 `XAUTOCLAIM`，不可用即 fail-closed）；日志/错误信息统一标注当前版本、7.2 基线与 6.0 回退边界，不凭版本号绕过探针 |
 
 ### 6.1 发布制品、SBOM 与签名密钥管理（R-P1-01 / BATCH-33）
 
