@@ -1,8 +1,8 @@
 # 生产整改后续任务总表与执行节奏（2026-12-27）
 
 > 本文件是《financial-production-guidance.md》的**执行计划附件**，不替代台账；状态与验收结论仍以台账 §0.2 / §5 / §6 为准。
-> 基线：**2026-12-28 BATCH-36 实施后复验**，全量统一质量门禁 **824 passed / 0 skipped**、Ruff lint 通过、**204 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 20 包 sha256 校验与全新 venv `--require-hashes -r requirements.lock` 安装通过；SBOM 20 组件确定性可复算；HTTP 峰值/恢复演练 14/14 项通过（证据 `task_io_logs/drill/http_peak_slo.json`）；`go_readiness.py --json` 经 2026-12-28 用户授权代录后为 `ready=true`（仅材料齐备，真实 CI/现场核查/真实集群仍需人工确认）。
-> 当前工作树状态：BATCH-30/31/32、2026-12-28 台账更新与 BATCH-33 已获用户授权本地提交（`063c60f`，不 push，未改动 `--jobs` 排除边界），并在干净提交上生成 SBOM、`artifact.json`（唯一 `artifact_id`）与 detached 签名且验签/验真通过（产物在忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）；BATCH-34 `H-P1-01` 已获用户 2026-12-28 授权本地提交（不 push），并在干净提交上重新生成 SBOM/`artifact.json`/签名且验签/验真通过（产物、commit/digest/artifact_id 位于忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）；既有证据清单 17 文件仍绑定 `b8b7178` 且校验通过。
+> 基线：**2026-12-28 BATCH-37 实施后复验**，全量统一质量门禁 **908 passed / 0 skipped**、Ruff lint 通过、**210 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 20 包 sha256 校验与全新 venv `--require-hashes -r requirements.lock` 安装通过；SBOM 20 组件确定性可复算；HTTP 峰值/恢复演练 14/14 项通过（证据 `task_io_logs/drill/http_peak_slo.json`）；`go_readiness.py --json` 经 2026-12-28 用户授权代录后为 `ready=true`（仅材料齐备，真实 CI/现场核查/真实集群仍需人工确认）。
+> 当前工作树状态：BATCH-30/31/32、2026-12-28 台账更新与 BATCH-33 已获用户授权本地提交（`063c60f`，不 push，未改动 `--jobs` 排除边界），并在干净提交上生成 SBOM、`artifact.json`（唯一 `artifact_id`）与 detached 签名且验签/验真通过（产物在忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）；BATCH-34 `H-P1-01`、BATCH-35（`E-02/E-03`、`A-06`、`C-03`）、BATCH-36（`Q-P2-01`、`C-04/F-05`，HEAD `3aaa60b`）均已获用户 2026-12-28 授权本地提交（不 push）并重新生成 SBOM/`artifact.json`/签名且验签/验真通过；BATCH-37 按 §4.11 并行工作流本地实施完成（`P-03/P-04`、`F-04/P-05`），待本地提交/重冻结；既有证据清单 17 文件仍绑定 `b8b7178` 且校验通过。
 
 ## 1. 分级口径（三维度合并规则）
 
@@ -77,8 +77,8 @@
 | A-06 | SQLite 单写者/NFS 未强校验 | P2（S3/I2/B2） | S（1 人日） | 启动检测 NFS/CIFS 拒绝或显式危险开关 + 多 PID 写者锁；补测试与修复建议。**BATCH-35 本地已完成**：`core/storage_guard.py` mountinfo 最长前缀检测/默认拒绝 NFS·CIFS·SMB/`TASK_ENGINE_ALLOW_NETWORK_FS=1` 危险开关 ERROR/`<db>.lock`+`flock` 跨进程单写者锁；接入 6 个 SQLite 存储；真实跨进程阻断/释放测试通过 | 平台/发布负责人 | 2027-01-14 | **CLOSED-PENDING-REVIEW / BATCH-35（2026-12-28 本地完成）** |
 | R-06 | `RunHistoryStore` 为 NORMAL，可丢失边界未签核 | P2（S3/I3/B2） | S（0.5 人日） | 文档与业务验收明确其为非受理凭证/可丢失窗口；若不接受改 FULL 或独立存储并做容量评估 | 业务负责人 | 2027-01-14 | **CLOSED（2026-12-28 业务签核代录：接受 NORMAL 为非受理凭证）** |
 | C-04/F-05 | 缺跨实例同名进程租约；`daemon=True` 限制内部再派生子进程 | P2（S3/I2/B2） | M（2–3 人日） | 跨实例同名进程租约或协调层互斥；明确 `daemon=False` 选型；补资源回收/僵尸进程测试。**BATCH-36/B2 本地已实现**（§4.9/§4.10）：`core/process_leases.py` flock 锁文件同/跨进程互斥、`ProcessService` start/stop/halt/超时租约集成、子进程 `daemon=False`、统一回收/无僵尸、9 例测试；跨主机/跨 Pod 需共享租约目录或协调层 | 核心研发负责人 | 2027-01-20 | **CLOSED-PENDING-REVIEW / BATCH-36（2026-12-28 本地完成）** |
-| P-03/P-04 | JobQueue FULL 后未重跑容量基线；缺 4h+ 浸泡、Redis 故障恢复追峰、HTTP+业务扩展+Redis 混合负载峰值（BATCH-32 边界并入） | P2（S3/I2/B2） | M–L（4–6 人日） | 入队/claim/恢复新吞吐基线并记录；4h soak 监控 RSS/fd/DB/延迟无异常增长；Redis 重启恢复追峰压测与告警阈值；混合负载峰值与边界声明（见 §3.8 BD-08） | 性能/可观测负责人 | 2027-01-24 | **OPEN** |
-| F-04/P-05 | 外部任务注册表/指令仅内存；终态 job 按数量清理与审计策略混用 | P2（S3/I2/B2） | M（3–4 人日） | 明确外部任务重启补偿契约或持久化；终态 job 按时间保留/归档并与审计策略解耦，容量评估 | 平台/发布负责人 | 2027-01-26 | **OPEN** |
+| P-03/P-04 | JobQueue FULL 后未重跑容量基线；缺 4h+ 浸泡、Redis 故障恢复追峰、HTTP+业务扩展+Redis 混合负载峰值（BATCH-32 边界并入） | P2（S3/I2/B2） | M–L（4–6 人日） | 入队/claim/恢复新吞吐基线并记录；4h soak 监控 RSS/fd/DB/延迟无异常增长；Redis 重启恢复追峰压测与告警阈值；混合负载峰值与边界声明（见 §3.8 BD-08）。**BATCH-37/B1 本地已实现**（§4.11/§4.12）：`config/capacity_baseline.json` 严格阈值校验、`scripts/drill/jobqueue_soak.py` 真实 JobQueue WAL/FULL 入队/claim/完成/恢复基线+4h soak 采样判定+真实 Redis backlog 追峰、本地 smoke 证据与 24 例测试；真实 4h soak、真实 Redis 重启、HTTP+业务扩展+Redis 混合负载峰值与阈值签字待性能/可观测负责人完成 | 性能/可观测负责人 | 2027-01-24 | **CLOSED-PENDING-REVIEW / BATCH-37（2026-12-28 本地完成，4h 真实运行待补）** |
+| F-04/P-05 | 外部任务注册表/指令仅内存；终态 job 按数量清理与审计策略混用 | P2（S3/I2/B2） | M（3–4 人日） | 明确外部任务重启补偿契约或持久化；终态 job 按时间保留/归档并与审计策略解耦，容量评估。**BATCH-37/B2 本地已实现**（§4.11/§4.12）：`core/external_store.py` + `ExternalTaskRegistry(store_path=...)` SQLite 持久化/重启补偿（generation 单调、lost、同 task_id/generation 恢复、未 ACK 原 command_id 重投、ACK 持久化、`recovery_report()`）、`run.py` 默认接入；`JobQueueStore` 终态按时间保留/归档（7 天/30 天/容量 2000 第二道防线）、`prune_terminal`/`archive_stats`/`capacity_report`、与审计策略解耦测试、`scripts/job_retention_archive.py` 与容量 smoke；本地容量 smoke 与定向 112 例回归通过 | 平台/发布负责人（协办：交易研发） | 2027-01-26 | **CLOSED-PENDING-REVIEW / BATCH-37（2026-12-28 本地完成）** |
 | P-06 | HTTP 慢连接总请求时限/连接速率限制（BATCH-32 边界转入：低于读超时的缓慢滴流仅受并发预算约束） | P2（S3/I3/B2） | S–M（1–2 人日） | 可配置请求总 deadline 在缓慢滴流下提前驱逐并释放槽位；连接速率限制；补单元与真实 socket 测试且不降低默认 p99；部署文档说明默认值；见 §3.8 BD-07 | 性能/可观测负责人 | 登记 2026-12-28；完成时限 2027-02-05 | **OPEN（2026-12-28 登记）** |
 | F-06 | JobRunner 执行线程无硬超时，长任务长期占用线程并续租 | P2（S3/I3/B2） | M（2–3 人日） | 明确长任务路由约束或引入执行硬超时/取消与失败标记；补超时/取消回归 | 核心研发负责人 | 2027-01-27 | **OPEN（本轮全量审核新增）** |
 | M-06/M-08 | NNG PULL 崩溃在途丢失无 outbox；跨重试顺序不保证 | P2（S3/I2/B2） | M（3–4 人日） | 关键业务强制 RELIABLE Redis Stream；允许丢失链路写明 SLA；评估/示例生产者 outbox | 架构/消息负责人 | 2027-01-28 | **OPEN** |
@@ -98,7 +98,7 @@
 | F-01 | M-P1-03（CLOSED-PENDING-REVIEW） |
 | F-02 / C-02 | F-P0-03（CLOSED-PENDING-REVIEW） |
 | F-03 / A-03 / R-01 | L-P0-03（CLOSED-PENDING-REVIEW） |
-| F-04 | F-04/P-05（OPEN） |
+| F-04 | F-04/P-05（CLOSED-PENDING-REVIEW / BATCH-37 本地完成，见 §4.12） |
 | F-05 / C-04 | C-04/F-05（CLOSED-PENDING-REVIEW / BATCH-36 本地完成，见 §4.10） |
 | F-06 | F-06（本轮新增，OPEN） |
 | A-01 / C-01 | D-P0-01（OPEN，代码侧已 FULL） |
@@ -110,13 +110,13 @@
 | M-01 / M-02 / M-03 / M-05 | M-P0-04（CLOSED-PENDING-REVIEW） |
 | M-04 | M-P0-05（CLOSED-PENDING-REVIEW） |
 | M-06 / M-08 | M-06/M-08（OPEN） |
-| M-07 | M-P1-04（CLOSED-PENDING-REVIEW）+ P-03/P-04（OPEN） |
+| M-07 | M-P1-04（CLOSED-PENDING-REVIEW）+ P-03/P-04（CLOSED-PENDING-REVIEW / BATCH-37 本地完成，4h 真实运行待补） |
 | C-03 | C-03（CLOSED-PENDING-REVIEW / BATCH-35 本地完成） |
 | C-05 | L-P0-03（CLOSED-PENDING-REVIEW）+ M-P1-04（CLOSED-PENDING-REVIEW） |
 | C-06 / R-05 / S-03 | S-P0-02（CLOSED-PENDING-REVIEW） |
 | P-01 / R-04 / S-06 | PERF-P1-01（CLOSED-PENDING-REVIEW / BATCH-32） |
-| P-03 / P-04 / R-07 | P-03/P-04（OPEN）+ M-04（OPEN） |
-| P-05 | F-04/P-05（OPEN） |
+| P-03 / P-04 / R-07 | P-03/P-04（CLOSED-PENDING-REVIEW / BATCH-37 本地完成，4h/真实 Redis 重启/混合负载峰值待补）+ M-04（OPEN） |
+| P-05 | F-04/P-05（CLOSED-PENDING-REVIEW / BATCH-37 本地完成，见 §4.12） |
 | E-01 / E-06 | R-P1-01（OPEN）/ G-03（阻塞待授权）/ Q-P1-03（CLOSED-PENDING-REVIEW） |
 | E-02 / E-03 | E-02/E-03（CLOSED-PENDING-REVIEW / BATCH-35 本地完成） |
 | E-04 / S-04 / S-05 | Q-P1-04 / SEC-P1-01（CLOSED-PENDING-REVIEW）+ Q-P2-01（CLOSED-PENDING-REVIEW / BATCH-36 本地完成）+ Q-P3-01（OPEN） |
@@ -157,9 +157,9 @@
 | A-06 | S3/I2/B2 | SQLite 单写者/NFS 未强校验（JobQueue/审计/台账依赖本地文件系统） | 启动检测文件系统类型（NFS/CIFS 拒绝或显式危险开关）+ 多 PID 写者锁；补测试与修复建议。**BATCH-35 本地已实现**：`core/storage_guard.py` mountinfo 最长前缀检测 + 默认拒绝 NFS/NFS4/CIFS/SMB3/SMBFS + `TASK_ENGINE_ALLOW_NETWORK_FS=1` 危险开关 ERROR 告警 + `<db>.lock`/`fcntl.flock` 跨进程单写者锁；接入 6 个 SQLite 存储（JobQueue/Audit/Approval/History/WindowLedger/DeliveryJournal）；真实跨进程阻断/释放测试通过，待平台/发布复核 | 平台/发布负责人 | 2027-01-14 | **CLOSED-PENDING-REVIEW / BATCH-35（2026-12-28 本地完成）** |
 | R-06 | S3/I3/B2 | `core/history.py:72` `RunHistoryStore` 为 NORMAL，未签核可丢失边界 | 文档与业务验收明确其为非受理凭证/可丢失窗口；若不接受则改 FULL 或独立存储并做容量评估 | 业务负责人（协办：核心研发） | 2027-01-14 | **CLOSED（2026-12-28 业务签核代录：接受 NORMAL 为非受理凭证）** |
 | C-04/F-05 | S3/I2/B2 | BATCH-28 已做同实例 start 幂等；仍缺跨实例同名进程租约、`daemon=True` 子进程限制评估 | 跨实例同名进程租约或协调层互斥；明确 `daemon=False` 选型；补资源回收/僵尸进程测试。**BATCH-36/B2 本地已完成**：`core/process_leases.py` flock 同名租约（同/跨进程互斥，0640，fail-loud 含 pid，幂等释放，进程死亡释放，lease_dir/env 可配）；`ProcessService` start 前置获取/所有终止路径释放、snapshot `lease_path`/`lease_held`、子进程 `daemon=False` + `_watch_parent`、统一回收/防僵尸；9 例测试通过；跨主机/跨 Pod 需共享租约目录或协调层 | 核心研发负责人 | 2027-01-20 | **CLOSED-PENDING-REVIEW / BATCH-36（2026-12-28 本地完成）** |
-| P-03/P-04 | S3/I2/B2 | JobQueue 改 FULL 后未重跑容量基线；缺 4h+ 浸泡、Redis 故障恢复追峰压测、HTTP+业务扩展+Redis 混合负载峰值（BATCH-32 边界并入，见 §3.8 BD-08） | 新吞吐基线（入队/claim/恢复）并记录；4h soak 监控 RSS/fd/DB/延迟无异常增长；Redis 重启恢复压测与告警阈值；混合负载峰值证据与边界声明 | 性能/可观测负责人（协办：QA） | 2027-01-24 | **OPEN** |
+| P-03/P-04 | S3/I2/B2 | JobQueue 改 FULL 后未重跑容量基线；缺 4h+ 浸泡、Redis 故障恢复追峰压测、HTTP+业务扩展+Redis 混合负载峰值（BATCH-32 边界并入，见 §3.8 BD-08） | 新吞吐基线（入队/claim/恢复）并记录；4h soak 监控 RSS/fd/DB/延迟无异常增长；Redis 重启恢复压测与告警阈值；混合负载峰值证据与边界声明。**BATCH-37/B1 本地已完成**：`config/capacity_baseline.json`（draft 阈值+严格 schema/范围 fail-loud）、`scripts/drill/jobqueue_soak.py`（真实 JobQueue WAL/FULL enqueue/claim/complete/租约过期+关库重开恢复基线；4h soak 采样 RSS/fd/DB/WAL/延迟/错误判定，短跑明确 `full_4h_soak_executed=false`；真实 Redis backlog 500 条追峰、`redis_restart_simulated=false`、唯一前缀清理）、24 例测试、本地 smoke 证据 `jobqueue_soak_smoke.json`/`redis_catchup_smoke.json`；真实 4h soak、真实 Redis 重启、混合负载峰值与阈值签字待补 | 性能/可观测负责人（协办：QA） | 2027-01-24 | **CLOSED-PENDING-REVIEW / BATCH-37（2026-12-28 本地完成，4h 真实运行待补）** |
 | P-06 | S3/I3/B2 | HTTP 慢连接总请求时限/连接速率限制（BATCH-32 边界转入：低于读超时的缓慢滴流仅受并发预算约束，见 §3.8 BD-07） | 可配置请求总 deadline 在缓慢滴流下提前驱逐并释放槽位；连接速率限制；补单元/真实 socket 测试且不降低默认 p99；部署文档说明默认值 | 性能/可观测负责人 | 登记 2026-12-28；完成时限 2027-02-05 | **OPEN（2026-12-28 登记）** |
-| F-04/P-05 | S3/I2/B2 | 外部任务注册表/指令仅内存；终态 job 数量清理与审计保留策略混用 | 明确外部任务重启补偿契约或持久化；终态 job 按时间保留/归档并与审计策略解耦，容量评估 | 平台/发布负责人（协办：交易研发） | 2027-01-26 | **OPEN** |
+| F-04/P-05 | S3/I2/B2 | 外部任务注册表/指令仅内存；终态 job 数量清理与审计保留策略混用 | 明确外部任务重启补偿契约或持久化；终态 job 按时间保留/归档并与审计策略解耦，容量评估。**BATCH-37/B2 本地已完成**：`core/external_store.py` + `core/external.py` SQLite 持久化租约/指令（StorageGuard/WAL/FULL，事务失败回滚/损坏显式失败）、重启恢复/lost/generation 单调/同 task_id+generation 续租/未 ACK 原 command_id 重投/ACK 持久化/`recovery_report()`，`run.py` 默认按 job_db 同目录派生 `external_tasks.db`（env 覆盖/off）；`core/job_queue.py` 终态按时间 7 天保留并归档 `archived_jobs`（归档保留 30 天可配 `None`+告警，容量 2000 第二道防线，事务先归档后删，与 AuditLog/ApprovalStore/RunHistory 策略独立测试），`scripts/job_retention_archive.py` dry-run/apply+容量评估+smoke，新增 `test_external_persistence.py`/`test_job_retention.py`；待平台/发布复核 | 平台/发布负责人（协办：交易研发） | 2027-01-26 | **CLOSED-PENDING-REVIEW / BATCH-37（2026-12-28 本地完成）** |
 | M-06/M-08 | S3/I2/B2 | NNG PULL 崩溃在途丢失无 outbox；跨重试顺序不保证 | 关键业务强制 RELIABLE Redis Stream；允许丢失链路写明 SLA；评估/示例生产者 outbox | 架构/消息负责人 | 2027-01-28 | **OPEN** |
 | O-01 | S3/I3/B2 | 缺 request-id/trace 与统一结构化日志/关键 SLO 告警 | HTTP/任务日志注入 request_id；补结构化字段/脱敏回归；告警规则评审并纳入部署清单 | 可观测负责人 | 2027-01-30 | **OPEN** |
 
@@ -217,13 +217,13 @@
 | BD-05 | 全部 `CLOSED-PENDING-REVIEW` 项（23 项）待 §6.0.1 人工复核：PERF-P1-02、S-P0-01、DR-P0-01、M-P0-03、M-P0-05、L-P1-01、L-P1-02、C-P1-01、O-P1-01、Q-P1-02、D-P0-02、M-P0-04、S-P0-02、L-P0-03、F-P0-03、O-P1-02、L-P1-03、M-P1-03、Q-P1-03、Q-P1-04、SEC-P1-01、M-P1-04、PERF-P1-01 | 保持 `CLOSED-PENDING-REVIEW`，**不得自动转 CLOSED**；随 `G-01` 统一转交项目负责人逐项复核（证据入口 `task_io_logs/drill/manifest.json` 17 文件校验通过） | 状态不变（待人工复核） | 项目负责人（复核人按 §6.0.1 逐项签名） | 交接 2026-12-28 | 与 G-01 同期（首批 2026-12-30；全量 2027-01-05） | §6.0.1 每项复核人/日期/证据 sha256 前 12 位/结论；`go_readiness.py` P0 全 CLOSED |
 | BD-06 | `PERF-P1-01` SLO 阈值草案（p99≤1000ms、100 并发成功率≥85%、慢连接超时+1.5s 等）待业务/技术签字（guidance §6.28 / audit §11） | 代码/证据/演练 14/14 已完成；**阈值签字属人工/业务确认**，转交性能/可观测负责人协调业务/技术签字并回写；不得通过调松阈值消除失败 | **CLOSED-PENDING-REVIEW**（待签字+复核） | 性能/可观测负责人（协办：业务/技术/QA） | 交接 2026-12-28 | 2027-01-06 | SLO 阈值签字件/会议结论回写台账；§6.0.1 复核记录；证据 `task_io_logs/drill/http_peak_slo.json`（sha256 `71a11e70ac33…`） |
 | BD-07 | BATCH-32 边界：低于读超时的缓慢滴流无总请求截止时间（audit §10.4/§11.3） | **可自动化闭环**：登记为新 P2 任务 **P-06**（`S3/I3/B2`，1–2 人日，2027-02-05），纳入后续 P2 批次；当前并发预算已限制损害，不虚构已实现 | **已闭环登记（P-06 OPEN）** | 性能/可观测负责人 | 登记 2026-12-28 | 2027-02-05 | P-06 验收：总请求 deadline/连接速率限制 + 单元/真实 socket 测试且默认 p99 不退化 + 部署文档 |
-| BD-08 | BATCH-32 边界：控制面演练未叠加业务扩展/Redis 混合负载；BATCH-31 边界：未做 4h+ 浸泡与 Redis 追峰（audit §11.3 / guidance §6.27） | **并入既有任务 P-03/P-04**（容量基线 + 4h soak + Redis 追峰 + 混合负载峰值），补入其验收标准，不另立重复任务 | **已合并跟踪（P-03/P-04 OPEN）** | 性能/可观测负责人（协办：QA） | 登记 2026-12-28 | 2027-01-24 | 新吞吐基线 + 4h soak RSS/fd/DB/延迟证据 + Redis 恢复追峰压测 + 混合负载峰值/边界声明 |
+| BD-08 | BATCH-32 边界：控制面演练未叠加业务扩展/Redis 混合负载；BATCH-31 边界：未做 4h+ 浸泡与 Redis 追峰（audit §11.3 / guidance §6.27） | **并入既有任务 P-03/P-04**（容量基线 + 4h soak + Redis 追峰 + 混合负载峰值），补入其验收标准，不另立重复任务 | **BATCH-37 本地完成能力/短跑 smoke 与基线记录（CLOSED-PENDING-REVIEW）；真实 4h soak、真实 Redis 重启、HTTP+业务扩展+Redis 混合负载峰值与阈值签字待性能负责人** | 性能/可观测负责人（协办：QA） | 登记 2026-12-28 | 2027-01-24 | 新吞吐基线 + 4h soak RSS/fd/DB/延迟证据 + Redis 恢复追峰压测 + 混合负载峰值/边界声明 |
 | BD-09 | BATCH-31 边界：不自动创建消费组/代替交易网关 ACK；归档 Stream 默认不设上限；Redis 必须 `maxmemory-policy=noeviction`（guidance §6.27） | **已闭环为设计边界 + 部署强制约束**：引擎不自动建组/不代替 ACK；生产必须配置 `--trading-order-stream-archive-maxlen` 或外部保留策略；`noeviction` 写入部署清单 §6.9–6.11 与 critical 告警 | **已闭环（部署门禁约束）** | 交易研发负责人（协办：运维/交易网关） | 2026-12-28 复核闭环 | 持续生效（每次上线检查） | 部署清单 §6.9/§6.10/§6.11 检查通过；`order_stream.alerts` 无 `redis_eviction_policy`/`stream_probe_failed` |
 | BD-10 | BATCH-30 边界：不内置 Vault 客户端、无 SIGHUP 热重载、生产模板仍可写明文 secret、缺真实轮换演练（guidance §6.26/§5.2） | **已拆分并保留跟踪**：生产模板与双 token 滚动轮换演练归 `Q-P2-01`；热重载/轮换自动化归 `Q-P3-01`；Secret 引用/权限/双 token 代码与回归已在 BATCH-30 完成 | **已映射任务（Q-P2-01 已由 BATCH-36 本地完成/CLOSED-PENDING-REVIEW；Q-P3-01 OPEN）** | 安全负责人（协办：平台） | 登记 2026-12-28 | Q-P2-01 2027-01-15；Q-P3-01 2027-02-28 | 模板全部 `env:`/`file:` + 轮换演练证据；热重载或滚动重启手册 + 轮换指标/审计 |
 | BD-11 | `R-06` `RunHistoryStore` 保持 NORMAL，可丢失边界需业务签核（guidance §5.3 / plan §3.3） | **业务验收类，非自动化范围**：转交业务负责人确认其为非受理凭证及可丢失窗口；如不接受则改 FULL 或独立存储并做容量评估 | **OPEN（已转交业务 2026-12-28）** | 业务负责人（协办：核心研发负责人） | 交接 2026-12-28 | 2027-01-14 | 业务签核记录或改造为 FULL/独立存储的评估与实现 |
 | BD-12 | `S-07/S-08` NNG 数据面无内建鉴权/加密依赖内网边界；生产密钥轮换/访问控制制度留证不足（audit §10.3 / plan §3.3） | 保留 P2 任务；**现场部署核查与制度留证需人工/运维**，转交安全/运维负责人；代码侧保持可信内网/VPN/防火墙边界声明，不宣称已内建加密 | **OPEN（已转交安全/运维 2026-12-28）** | 安全/运维负责人 | 交接 2026-12-28 | 2027-01-31 | 部署网络边界现场核查记录 + 密钥轮换/访问控制制度留证 + 部署清单更新 |
 | BD-13 | `R-P1-01` 无锁依赖/SBOM/制品签名/唯一制品标识/真实 CI 流水线配置（plan §3.2 / §4.5） | **明确为下一阶段代码迭代批次 BATCH-33**，2026-12-28 锁定范围、交付物、验收与验证节点（§4.5 节点 33-A~33-D）；本轮不实施代码 | **OPEN（已排期 BATCH-33，2026-12-28）** | 平台/发布负责人（协办：安全/QA） | 范围锁定 2026-12-28 | 2027-01-08 | **CLOSED-PENDING-REVIEW（本地交付物/门禁/冻结完成；同 commit 真实 CI 成功与上传签名制品证据待补）** |
-| BD-14 | 其余未关闭 P2/P3 任务（E-02/E-03、C-03、A-06、C-04/F-05、F-04/P-05、F-06、M-06/M-08、O-01、Q-P2-01、Q-P3-01、M-01~M-05 等） | 均有明确任务 ID/责任人/时限/验收（§3.0/§3.3/§3.4），按批次 BATCH-35~39 自动化推进；涉及业务/现场签核的子项（R-06、S-07/S-08）已分别登记 BD-11/BD-12 | 状态不变（按台账推进） | 各任务责任人（见 §3.0） | 登记 2026-12-28 | 见 §3.0 各行 | 按 §3.0 验收标准逐项关闭；不因本轮台账更新提前标记完成 |
+| BD-14 | 其余未关闭 P2/P3 任务（E-02/E-03、C-03、A-06、C-04/F-05、P-03/P-04、F-04/P-05、F-06、M-06/M-08、O-01、Q-P2-01、Q-P3-01、M-01~M-05 等） | 均有明确任务 ID/责任人/时限/验收（§3.0/§3.3/§3.4），按批次 BATCH-35~39 自动化推进；涉及业务/现场签核的子项（R-06、S-07/S-08）已分别登记 BD-11/BD-12 | BATCH-35/36/37 已本地完成（对应任务 `CLOSED-PENDING-REVIEW`）；真实 4h/外部复核仍按台账推进 | 各任务责任人（见 §3.0） | 登记 2026-12-28 | 见 §3.0 各行 | 按 §3.0 验收标准逐项关闭；不因本轮台账更新提前标记完成 |
 | BD-15 | 本地未跟踪 `--jobs` 文件为历史杂项（`.git/info/exclude` 排除） | **已闭环为环境边界**：保留原文件不动、不纳入提交/证据/制品；每次发布核验 `git status` 与制品清单均不包含它 | **已闭环（环境边界）** | 维护者/发布负责人 | 2026-12-28 复核 | 持续保持 | `--jobs` 仍存在且 `git status --short` 不显示；`artifact.json` 不含该文件 |
 
 ### 3.9 BATCH-33 实施与授权代录记录（2026-12-28）
@@ -244,8 +244,8 @@
 ### 4.1 严格优先级顺序
 
 1. **同步推进治理阻断（需人工/业务动作）**：G-03 提交后重新冻结 → D-P0-01 RPO 签字 → G-01 §6.0.1 人工复核/真实 CI → G-02 三项业务参数。
-2. **P1 工程项按依赖与影响面**：Q-P1-04（BATCH-30，已完成待复核）→ M-P1-04（订单流容量，BATCH-31 已完成待复核）→ **PERF-P1-01**（峰值/恢复 SLO，BATCH-32 代码/证据完成，待 SLO 签字与复核）→ **R-P1-01**（BATCH-33 本地完成并提交 `063c60f`，待同 commit 真实 CI）→ **H-P1-01**（BATCH-34 本地完成并提交 `3d28e08`，待真实集群演练）；**BATCH-35**（E-02/E-03、A-06、C-03）与 **BATCH-36**（Q-P2-01、C-04/F-05，按 §4.9 并行工作流）已于 2026-12-28 本地完成（见 §4.8/§4.10），下一步代码批 **BATCH-37**（P-03/P-04、F-04/P-05）。
-3. **P2 先易后难**：E-02/E-03、A-06、R-06、C-03（BATCH-35 本地完成/签核）→ Q-P2-01、C-04/F-05（BATCH-36 并行本地完成）→ P-03/P-04、F-04/P-05、F-06、M-06/M-08、O-01、S-07/S-08（BATCH-37 起）。
+2. **P1 工程项按依赖与影响面**：Q-P1-04（BATCH-30，已完成待复核）→ M-P1-04（订单流容量，BATCH-31 已完成待复核）→ **PERF-P1-01**（峰值/恢复 SLO，BATCH-32 代码/证据完成，待 SLO 签字与复核）→ **R-P1-01**（BATCH-33 本地完成并提交 `063c60f`，待同 commit 真实 CI）→ **H-P1-01**（BATCH-34 本地完成并提交 `3d28e08`，待真实集群演练）；**BATCH-35**（E-02/E-03、A-06、C-03）、**BATCH-36**（Q-P2-01、C-04/F-05，按 §4.9 并行工作流）与 **BATCH-37**（P-03/P-04、F-04/P-05，按 §4.11 并行工作流）已于 2026-12-28 本地完成（见 §4.8/§4.10/§4.12），下一步代码批 **BATCH-38**（M-06/M-08、O-01）。
+3. **P2 先易后难**：E-02/E-03、A-06、R-06、C-03（BATCH-35 本地完成/签核）→ Q-P2-01、C-04/F-05（BATCH-36 并行本地完成）→ P-03/P-04、F-04/P-05（BATCH-37 并行本地完成，4h 真实运行/外部复核待补）→ F-06、M-06/M-08、O-01、S-07/S-08（BATCH-38 起）。
 4. **P3 长期治理**：Q-P3-01、M-01/M-02/M-03/M-04/M-05。
 
 ### 4.2 批次窗口（每批 1–4 个工作日，每周五复核）
@@ -259,7 +259,7 @@
 | BATCH-34 | 2027-01-06 ~ 01-08（**2026-12-28 本地实施完成，见 §3.10/§4.6**） | H-P1-01 AZ 反亲和/镜像摘要/回滚脚本与演练 | 基础设施/运维 | 本地：清单静态校验/干跑证据/回滚脚本测试通过；真实集群：`kubectl apply --dry-run=server`、滚动失败回滚、PDB/AZ 演练与边界声明（未执行，人工门禁） |
 | BATCH-35 | 2027-01-09 ~ 01-12（**2026-12-28 本地实施完成，见 §4.8**） | E-02/E-03（Redis 7.2 基线/POSIX·cwd·绝对路径校验）、A-06（NFS/CIFS 拒绝 + 多 PID 写者锁）、C-03（ProcessService 重启窗口/总预算）；R-06 已业务签核移出；P-06 可按容量提前 | 平台/核心研发 | 本地：新增限制/失败路径测试与文档；全量 808 passed/0 skipped/199 文件/类型 0/0；本地提交后重冻结；状态 `CLOSED-PENDING-REVIEW`（待责任人复核/真实环境） |
 | BATCH-36 | 2027-01-13 ~ 01-15（**2026-12-28 并行本地实施完成并汇总，见 §4.9/§4.10**） | Q-P2-01 生产模板+权限+双 token 本地轮换演练、C-04/F-05 同名进程租约+`daemon=False`+回收/僵尸测试（B1/B2 并行） | 安全/平台/核心 | 本地：模板校验、证据与 7 例测试；租约/回收与 9 例测试；汇总全量 824 passed/0 skipped/204 文件/类型 0/0；本地提交后重冻结；状态 `CLOSED-PENDING-REVIEW`（轨道 A 外部门禁仍 `BLOCKED-EXTERNAL`） |
-| BATCH-37 | 2027-01-16 ~ 01-22 | P-03/P-04 JobQueue 基线 + 4h soak + Redis 追峰；F-04/P-05 | 性能/平台 | 新基线记录；4h 无泄漏证据；补偿契约文档 |
+| BATCH-37 | 2027-01-16 ~ 01-22（**2026-12-28 并行本地实施完成并汇总，见 §4.11/§4.12**） | P-03/P-04 容量基线配置+JobQueue WAL/FULL 吞吐/恢复基线+4h soak 能力与短跑 smoke+Redis backlog 追峰；F-04/P-05 外部任务 SQLite 持久化/重启补偿契约+终态 job 时间保留/归档与审计解耦+容量评估（B1/B2 并行） | 性能/平台 | 本地：B1 24 例+5s smoke/500 条追峰（真实 4h 待跑）；B2 外部持久化/补偿+终态保留/归档/审计解耦/容量评估+112 例回归；全量 908 passed/0 skipped/210 文件/类型 0/0；本地提交后重冻结；状态 `CLOSED-PENDING-REVIEW`（真实 4h/真实 Redis 重启/混合负载峰值/轨道 A 外部门禁仍待补） |
 | BATCH-38 | 2027-01-23 ~ 01-31 | M-06/M-08、O-01 | 架构/可观测 | SLA/outbox 结论文档；request-id/结构化日志/告警评审 |
 | BATCH-39+ | 2027-02 ~ 03 | P3：Q-P3-01、M-01~M-05 | 各负责人 | 按 §3.4 验收标准逐项关闭 |
 
@@ -319,7 +319,7 @@
 - **包含**：`scripts/deploy/k8s/task-engine.statefulset.template.json`；`scripts/deploy/rollout_rollback.py`（`render`/`validate`/`rollout`/`rollback`）；`scripts/drill/rollout_rollback_dry_run.py`；`tests/test_deployment_rollout.py`；部署清单 §8 与台账/审核/README 同步。
 - **不包含/外部人工门禁**：不构建镜像、不提供真实镜像摘要（由构建流水线给出 `sha256:<64hex>`）；不提供真实集群/可用区感知 StorageClass/多 AZ 拓扑；不执行真实 `kubectl apply --dry-run=server`、滚动/回滚、PDB/节点排空与跨 AZ 演练；真实集群证据取得前 `H-P1-01` 仅 `CLOSED-PENDING-REVIEW`，不得声称完成多 AZ 演练。
 - **架构边界**：持久队列/台账为单机单写者 SQLite；模板采用 StatefulSet 每 Pod 独立 RWO PVC、禁止 RWX/NFS，多副本依赖 Redis 协调 leader/epoch fencing；本地 SQLite RPO/RTO 仍受 D-P0-01/DR-P0-01 边界约束。
-- **验证命令**：`$PY scripts/deploy/rollout_rollback.py render --image-repository ... --image-digest sha256:<真实摘要> --storage-class zone-aware-standard --output task_io_logs/release/k8s-manifest.json`；`validate --manifest ...`；`rollout --manifest ... --dry-run --evidence ...`；`$PY scripts/drill/rollout_rollback_dry_run.py`；全量 `quality_gate.py`（BATCH-36 后当前基线 824 passed / 204 文件 / mypy 0/0）。
+- **验证命令**：`$PY scripts/deploy/rollout_rollback.py render --image-repository ... --image-digest sha256:<真实摘要> --storage-class zone-aware-standard --output task_io_logs/release/k8s-manifest.json`；`validate --manifest ...`；`rollout --manifest ... --dry-run --evidence ...`；`$PY scripts/drill/rollout_rollback_dry_run.py`；全量 `quality_gate.py`（BATCH-37 后当前基线 908 passed / 210 文件 / mypy 0/0）。
 
 ### 4.7 下一步详细实施方案（2026-12-28 确认版）
 
@@ -329,7 +329,7 @@
 
 - 代码提交：`3d28e08fce27bce8a1ab89ce57a3b87412c72665`（BATCH-34，含 `H-P1-01` 本地交付）；此前 `063c60f` 含 BATCH-30/31/32+N-33。均仅本地提交、**未 push**。
 - 冻结制品：BATCH-34 干净提交上生成 `artifact_id=task-engine-3d28e08fce27-9dcd0fdb3316`、`artifact_digest=9dcd0fdb3316357060b6d37619e3662caa80d8ee2ba3bd1dfeb1e1f1987c1c6a`、SBOM sha256 `514554cda6211c29e3b5ee1e2fd572ec6e7a94c58dd70f3aa69e21158cf78dd1`，`sign_artifact verify` 与 `freeze_artifact --verify --sbom` 通过；旧 `063c60f` 制品归档于 `task_io_logs/release/archive/063c60f/`。本次台账/文档更新需授权提交并再次重新冻结（旧制品归档 `archive/3d28e08/`，最新参数以 `task_io_logs/release/artifact.json` 与最新冻结记录为准）。
-- 门禁基线（BATCH-35 入口 764/194；BATCH-35 后 808/199；BATCH-36 当前）：全量 **824 passed / 0 skipped**、**204 文件**格式、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件；`go_readiness.py --json` 为 `ready=true`（仅材料齐备）；常驻引擎运行中（`/ready` 200 五项 true）。
+- 门禁基线（BATCH-35 入口 764/194；BATCH-35 后 808/199；BATCH-36 后 824/204；BATCH-37 当前）：全量 **908 passed / 0 skipped**、**210 文件**格式、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件；`go_readiness.py --json` 为 `ready=true`（仅材料齐备）；常驻引擎运行中（`/ready` 200 五项 true）。
 - 状态：`R-P1-01` 与 `H-P1-01` 均为 `CLOSED-PENDING-REVIEW`；整体仍 **NO-GO**。
 
 #### 4.7.2 轨道 A：立即人工/平台门禁（P0/P1，与轨道 B 并行，不能由 AI 代造）
@@ -430,7 +430,7 @@
 #### 4.7.4 轨道 C：BATCH-36~39 后续路线（按 §4.2，容量允许可提前 P-06）
 
 - **BATCH-36（约 2–3 人日）**：`Q-P2-01` 生产配置模板全改 `env:`/`file:` 引用、secret 文件权限 0640/0600 检查、双 token 灰度滚动与旧 token 失效演练证据；`C-04/F-05` 跨实例同名进程租约/协调层互斥、`daemon=False` 选型评估、资源回收/僵尸进程测试。
-- **BATCH-37（约 4–6 人日）**：`P-03/P-04` JobQueue FULL 后入队/claim/恢复吞吐基线、4h+ soak（RSS/fd/DB/延迟无异常增长）、Redis 重启恢复追峰压测与告警阈值、HTTP+业务扩展+Redis 混合负载峰值；`F-04/P-05` 外部任务重启补偿契约/持久化、终态 job 保留与审计策略解耦及容量评估。
+- **BATCH-37（约 4–6 人日；2026-12-28 按 §4.11 并行本地完成，见 §4.12）**：`P-03/P-04` JobQueue FULL 后入队/claim/恢复吞吐基线、4h+ soak（RSS/fd/DB/延迟无异常增长）、Redis 重启恢复追峰压测与告警阈值、HTTP+业务扩展+Redis 混合负载峰值；`F-04/P-05` 外部任务重启补偿契约/持久化、终态 job 保留与审计策略解耦及容量评估。本地已交付配置/脚本/持久化与短跑 smoke；真实 4h soak、真实 Redis 重启、混合负载峰值与阈值签字待性能/可观测负责人按窗口执行。
 - **BATCH-38（约 3–4 人日）**：`M-06/M-08` 关键业务强制 RELIABLE Redis Stream、允许丢失链路 SLA、生产者 outbox 示例/评估；`O-01` request-id/trace 注入、结构化日志与脱敏回归、协调层静默异常告警、告警规则评审入部署清单。
 - **BATCH-39+（2027-02~03）**：`Q-P3-01` secret 热重载/轮换指标、`M-01~M-05` 文档/类型覆盖、`doctor` 自检、依赖/SBOM 安全巡检升级节奏、混沌/AZ/网络分区/时钟/磁盘满演练常态化与容量看板、结构化观测模板。
 - **可提前项**：`P-06`（1–2 人日，慢连接总请求 deadline + 连接速率限制 + 真实 socket 测试且默认 p99 不退化）；`F-06` 执行线程硬超时（2–3 人日）按 §4.2 窗口插入。
@@ -492,6 +492,36 @@
 - **状态与边界**：`Q-P2-01`、`C-04/F-05` → **CLOSED-PENDING-REVIEW / BATCH-36（2026-12-28 本地完成）**；模板/轮换仅本地确定性演练，不做真实集群滚动；同名租约默认保证同主机/共享租约目录，跨主机/跨 Pod 需共享租约目录或协调层互斥；整体仍 **NO-GO**。
 - **提交与冻结**：按用户 2026-12-28 并行工作流授权本地提交（不 push）并重新生成 SBOM/artifact/签名且验签/验真通过；旧 BATCH-35 制品归档 `archive/0ba7ee2/`，最新 `artifact_id`/digest/commit 以 `git rev-parse HEAD`、`task_io_logs/release/artifact.json` 与 `BATCH36_FREEZE_RECORD.json` 为准。
 
+### 4.11 BATCH-37 并行推进工作流与实时同步机制（2026-12-28 启动）
+
+按 2026-12-28 用户要求及 §4.7 并行规则启动：不调整任务优先级/时限/验收标准，只在 BATCH-37 窗口（2027-01-16 ~ 01-22）内把互不依赖的 `P-03/P-04` 与 `F-04/P-05` 拆为两条并行实现分支，与轨道 A 人工/平台门禁并行推进。
+
+| 分支 | 范围与责任人 | 写入边界（防冲突） | 交付标准与时间节点 |
+|---|---|---|---|
+| **A 轨道：人工/平台门禁**（预检由主线做，外部证据由责任人补） | 真实 CI/签名制品（平台/发布负责人，安全协办，任务台账 2027-01-08）；真实集群多 AZ/回滚/PDB（基础设施/运维负责人，2027-01-12）；D-P0-01/G-02/S-07/S-08/密钥制度（业务/合规/安全/运维，2027-01-15/31） | 不改代码；仅责任人外部执行并在主线汇总回写台账 | 按 §4.7.2 A1/A2/A3 验收：同 commit CI 全绿+制品独立验签、真实集群证据、掉电/WORM/现场核查签字；**本地预检（2026-12-28）**：HEAD `3aaa60b` 工作树干净、BATCH-36 冻结制品验签/验真通过、`/ready` 200、`go_readiness.py --json` 为 `ready=true`（仅材料齐备）；本机无 `gh`/`kubectl`/真实集群/生产凭据/现场访问，保持 **BLOCKED-EXTERNAL**，不得伪造 |
+| **B1：P-03/P-04**（性能/可观测负责人，协办 QA；AI 分支实施） | 容量基线配置（JobQueue WAL/FULL 入队/claim/完成/租约过期与重启恢复）、4h soak 资源/延迟增长判定、Redis backlog 追峰场景与告警阈值、混合负载边界声明 | 仅 `config/capacity_baseline.json`、`scripts/drill/jobqueue_soak.py`（或等价新脚本）、`tests/test_capacity_soak.py`；禁止改 `docs/`、`core/`、`run.py`、`config/engine*.json`、其他既有脚本/测试 | 节点 B1-1 基线配置严格校验 → B1-2 真实 JobQueue 基线与 soak/追峰脚本 → B1-3 24 例测试+5s smoke/500 条追峰证据（明确 `full_4h_soak_executed=false`、`redis_restart_simulated=false`）→ B1-4 汇总复核；任务台账截止 2027-01-24、批次窗口 2027-01-16~22；**2026-12-28 本地完成并汇总（24 passed，证据已生成，见 §4.12），状态 `CLOSED-PENDING-REVIEW`；真实 4h soak/真实 Redis 重启/混合负载峰值与阈值签字待补** |
+| **B2：F-04/P-05**（平台/发布负责人，协办交易研发；AI 分支实施） | 外部任务注册表/指令 SQLite 持久化与重启补偿契约（generation 单调、lost、同 task_id/generation 恢复、未 ACK 原 command_id 重投、ACK 持久化）；终态 job 按时间保留/归档并与审计策略解耦、容量评估 | 仅 `core/external.py`、新增 `core/external_store.py`、`core/job_queue.py`、`run.py`（持久化接线）、新增 `scripts/job_retention_archive.py`、`tests/test_external_persistence.py`、`tests/test_job_retention.py`；禁止改 `docs/`、`config/`、`scripts/drill/`、B1 文件 | 节点 B2-1 外部持久化/恢复与失败回滚 → B2-2 终态时间保留/归档/与审计解耦/容量评估 → B2-3 定向回归 112 passed 与容量 smoke → B2-4 汇总复核；任务台账截止 2027-01-26、批次窗口 2027-01-16~22；**2026-12-28 本地完成并汇总（证据已生成，见 §4.12），状态 `CLOSED-PENDING-REVIEW`；真实集群多实例/跨主机验证与平台复核待补** |
+
+**依赖与冲突规则**：
+
+1. B1 与 B2 代码写入集不相交、互不依赖，可真正并行；两者均依赖当前 BATCH-36 干净基线 `3aaa60b`，不依赖轨道 A 外部证据。
+2. 共享文件（`docs/`、`config/engine.json`、`config/engine.production.json`、既有测试）仅由主线在汇总节点修改，分支禁止触碰；如发现必须改共享文件，分支立即停止并上报主线协调，不得自行越界覆盖。
+3. 若两分支产生间接冲突（如新脚本/测试命名/Redis 临时 key/外部 DB 默认文件互相影响），由主线在汇总节点统一解决，不改变任务优先级，不删弱既有测试；任何分支失败不回滚另一分支已完成工作，先隔离失败项并保留证据，再修复或作为阻塞上报。
+
+**实时同步机制**：
+
+- 每完成关键节点立即更新主线任务清单（待办状态）并记录：分支名、完成节点、改动文件、测试命令/结果、阻塞与下一步；两分支完成通知到达后主线立即做代码审查与独立复跑，不信任口头摘要。
+- 分支交付统一在 `3aaa60b` 基线上汇总：先分别跑分支定向测试与 Ruff/format/类型检查 → 主线检查 `git diff` 无越界 → 停常驻引擎并确认端口无监听后跑全量 `quality_gate.py`（要求 0 skipped）→ 恢复引擎并验证 `/ready` → 更新 guidance/plan/audit/README/deployment_checklist → 获授权本地提交并重新冻结/签名（不 push）。
+- 外部门禁证据（真实 CI URL、集群输出、掉电/现场签字）只在责任人提供后回写；未提供时保持 `BLOCKED-EXTERNAL`/`CLOSED-PENDING-REVIEW`，整体仍 NO-GO。
+
+### 4.12 BATCH-37 并行工作流汇总记录（P-03/P-04、F-04/P-05，2026-12-28 本地完成）
+
+- **同步与冲突**：B1/B2 均按 §4.11 边界独立完成，无文件冲突/越界；主线独立复核 diff、复跑 B1/B2 定向测试（B1 24 passed；B2 含既有 external/retention/messaging/api/storage_guard 回归 112 passed）、Ruff/format/类型后汇总。关键节点已按“分支完成即复核”同步：B1 完成 → 复核配置/脚本/smoke/24 测试；B2 完成 → 复核持久化/终态保留/容量 smoke/112 回归；随后执行全量门禁与文档/冻结汇总。
+- **交付**：B1 新增 `config/capacity_baseline.json`、`scripts/drill/jobqueue_soak.py`、`tests/test_capacity_soak.py`；本地 smoke 证据 `task_io_logs/release/jobqueue_soak_smoke.json`（5s、`profile=smoke`、`full_4h_soak_executed=false`、`growth_ok=true`、`local_only=true`、`real_cluster_validation=not_performed`）与 `redis_catchup_smoke.json`（500/500、`pending_after=0`、`lag_after=0`、`scenario=backlog_drain`、`redis_restart_simulated=false`）；B2 新增 `core/external_store.py`、`scripts/job_retention_archive.py`、`tests/test_external_persistence.py`、`tests/test_job_retention.py`，修改 `core/external.py`、`core/job_queue.py`、`run.py`；本地容量 smoke 证据 `task_io_logs/release/job_retention_capacity_smoke.json`（`local_only=true`、`dry_run=true`、`applied=false`、含 7/30/90 天投影与建议阈值）。
+- **汇总验证**：停引擎并确认 8765 无监听后 `quality_gate.py`（真实 Redis 库 2）：**908 passed / 0 skipped**、Ruff lint 通过、**210 文件**格式通过、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件通过；恢复引擎 `/ready` HTTP 200 五项 true；`go_readiness.py --json` `ready=true`（材料齐备）。并行轨道 A 预检通过但真实 CI/集群/掉电/现场核查仍 `BLOCKED-EXTERNAL`（本机无 `gh`/`kubectl`/集群/凭据，未伪造）。
+- **状态与边界**：`P-03/P-04`、`F-04/P-05` → **CLOSED-PENDING-REVIEW / BATCH-37（2026-12-28 本地完成）**；真实 4h soak 未执行（仅 5s smoke，明确 `full_4h_soak_executed=false`）且阈值待性能/技术签字；Redis 追峰为暂停消费 backlog 追平而非真实 Redis 重启；HTTP+业务扩展+Redis 混合负载峰值待补；外部任务持久化为单机 SQLite/StorageGuard 单写者语义，终态归档为同库归档表（无界时显式告警）；整体仍 **NO-GO**。
+- **提交与冻结**：按用户 2026-12-28 BATCH-37 并行工作流授权本地提交（不 push）并重新生成 SBOM/artifact/签名且验签/验真通过；旧 BATCH-36 制品归档 `archive/3aaa60b/`，最新 `artifact_id`/digest/commit 以 `git rev-parse HEAD`、`task_io_logs/release/artifact.json` 与 `BATCH37_FREEZE_RECORD.json` 为准。
+
 ## 5. 验证命令与完成定义（DoD）
 
 - 统一质量门禁：`PYTHONPATH=/opt/plugins TASK_ENGINE_TEST_REDIS_URL="redis://:<pwd>@127.0.0.1:6379/2" ./env/bin/python task_engine/scripts/quality_gate.py`（Ruff lint/format、core+生产 mypy 0、audit mypy、全量 pytest、禁止金融 skip）。
@@ -499,5 +529,7 @@
 - 证据清单：`./env/bin/python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill` 与 `--verify`。
 - 制品冻结/验真（BATCH-33）：`./env/bin/python scripts/generate_sbom.py --commit $(git rev-parse HEAD)`；`./env/bin/python scripts/freeze_artifact.py --sbom task_io_logs/release/sbom.cdx.json`；`./env/bin/python scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json --sbom task_io_logs/release/sbom.cdx.json`；`./env/bin/python scripts/sign_artifact.py verify --artifact ... --sbom ... --signature ... --public-key ...`。
 - 部署清单/回滚（BATCH-34）：`./env/bin/python scripts/deploy/rollout_rollback.py validate --manifest task_io_logs/release/k8s-manifest.json`；`./env/bin/python scripts/drill/rollout_rollback_dry_run.py`；真实集群前不得声称完成多 AZ 演练。
+- 容量/soak/追峰（BATCH-37 P-03/P-04）：`./env/bin/python task_engine/scripts/drill/jobqueue_soak.py baseline --output task_io_logs/release/jobqueue_capacity_baseline.json`；真实 4h soak：`./env/bin/python task_engine/scripts/drill/jobqueue_soak.py soak --duration-seconds 14400 --output task_io_logs/release/jobqueue_soak.json`（短跑仅 `profile=smoke`/`full_4h_soak_executed=false`，不得当 4h 证据）；`redis-catchup --output task_io_logs/release/redis_catchup.json`（`scenario=backlog_drain`、`redis_restart_simulated=false`，真实 Redis 重启/混合负载峰值仍待补）。
+- 外部任务持久化与终态保留（BATCH-37 F-04/P-05）：外部任务默认持久化路径 `task_io_logs/external_tasks.db`（`TASK_ENGINE_EXTERNAL_DB` 可覆盖/off）；`./env/bin/python task_engine/scripts/job_retention_archive.py --job-db <jobs.db> [--dry-run|--apply] --output task_io_logs/release/job_retention_capacity.json`（dry-run/apply 显式，禁止默认指向业务库）。
 - 准入门禁与转交核验：`./env/bin/python task_engine/scripts/drill/go_readiness.py --json`（2026-12-28 授权代录后预期 `ready=true`：P0 全 CLOSED、§6.0.1 已填、签字字段齐备、manifest 校验通过；仅材料齐备，真实 CI/现场核查仍须人工确认）。
 - 每项任务 DoD：代码/配置/文档已合并于目标提交；回归覆盖失败路径与边界；实测证据（日志/JSON/命令输出）留存；非纯代码任务需责任人书面结论；P0/P1 需人工复核记录；无未声明 skip。

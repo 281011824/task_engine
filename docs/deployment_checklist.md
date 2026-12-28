@@ -47,6 +47,7 @@ cd $ENGINE
 | 2.7 | 挂死自愈 | 事务里 `sleep 120`（模拟主循环卡死）→ 等 90s | systemd 因看门狗超时重启 |
 | 2.8 | 启动环境（POSIX/cwd/绝对路径） | 启动日志 grep `启动环境校验通过`；检查 `--job-db`/`--audit-log`/`--approvals-db`/`--log-file`/`--history-db`/`--nng-ingest-journal` | 非 POSIX 平台启动阶段拒绝并报 POSIX 错误；cwd 存在且可读可进入；生产（非回环监听）持久化路径全部为绝对路径（相对路径启动返回 2 并给修复建议）；回环开发模式相对路径按 cwd 显式解析并记录 |
 | 2.9 | 同名进程租约与 daemon=False（C-04/F-05） | 同实例/第二进程尝试启动同名进程隔离服务；`ls -l task_io_logs/process_leases/`（或 `TASK_ENGINE_PROCESS_LEASE_DIR`）；检查隔离任务内派生子进程与 `stop` 后无僵尸/残留 | 第二实例 `start()` 失败并记录 ERROR 含「租约/lease」，不影响持有者；锁文件权限 0640；隔离任务可再派生子进程（`daemon=False`）+ `_watch_parent` 看门狗；`stop()` 后子进程被回收、`/proc` 无 Z 状态、无子进程累积；跨主机/跨 Pod 若未共享租约目录，需由协调层保证同名互斥（默认仅保证同主机/共享 lease 目录语义） |
+| 2.10 | 外部任务持久化与重启补偿（F-04） | 检查启动日志 `External task registry persistence: .../external_tasks.db` 与同目录 `external_tasks.db`/`.lock`；注册外部任务+指令后重启引擎，检查 `/api/v1/external/tasks` 与 `recovery_report()`（或 snapshot.persistence） | 默认按 `job_db` 同目录启用 SQLite 持久化（`TASK_ENGINE_EXTERNAL_DB` 可覆盖，显式 `off` 才退回内存并告警）；重启后任务/指令恢复、`generation_seq` 单调、超时任务标 `lost`、同 task_id+原 generation 续租恢复、未 ACK 指令按原 command_id 重投、ACK 结果持久化；SQLite 单写者存储守卫遵守路径要求（见 5.8） |
 
 > 不要用 `--daemon` 当守护器：daemon 模式只做 fork 脱离终端，崩溃后无人拉起。
 
@@ -94,6 +95,7 @@ cd $ENGINE
 | 5.7 | 掉电语义已告知 | 见下方「掉电与重启语义」 | 负责人确认接受 RPO 定档（D-P0-01） |
 | 5.8 | SQLite 本地存储守卫（A-06） | `findmnt -T /var/lib/task-engine -o FSTYPE`；启动日志 grep `SQLite`/`锁`；同目录检查 `<db>.lock`；尝试起第二实例 | 文件系统不是 `nfs/nfs4/cifs/smb3/smbfs`（本地块存储/独立 RWO PVC）；启动后 `<db>.lock` 存在且单写者持有；第二进程打开同一 SQLite 立即失败并提示「单写者锁」；只有经审批的危险开关 `TASK_ENGINE_ALLOW_NETWORK_FS=1` 才放行且日志报 ERROR |
 | 5.9 | 同名进程租约与隔离进程回收（C-04/F-05） | 尝试启动同名第二个进程隔离服务；查看 `task_io_logs/process_leases/*.lock`（权限/pid 信息）；隔离任务内派生子进程；`stop` 后检查 `/proc` 与子进程集合 | 第二实例被同名租约拒绝并报 ERROR（不影响首个实例）；`daemon=False` 允许任务内部再派生子进程且父死看门狗退出；`stop`/halt/超时/重启上限等路径释放租约并回收子进程，无僵尸、无 fd/进程累积 |
+| 5.10 | 终态 job 保留/归档与审计策略解耦（P-05） | `$PY scripts/job_retention_archive.py --job-db <jobs.db> --dry-run --output task_io_logs/release/job_retention_capacity.json`；按需 `--apply`；检查 `prune_policy()`/`capacity_report()` | 终态（succeeded/dead）job 默认按时间 7 天保留并先归档至同库 `archived_jobs` 再删除，默认归档保留 30 天（可配置 `None` 但显式告警无界），容量上限 2000 为第二道防线；pending/running 永不清理；job 清理/归档不触碰 AuditLog/ApprovalStore/RunHistory，三套策略独立配置；按容量评估阈值关注 DB/WAL 水位（建议 warn 64MiB / critical 256MiB 起步，按实际日速率复核） |
 
 > 队列只允许**单写者**（单机单进程）。不要把 SQLite 放到 NFS/共享盘：启动守卫默认拒绝 NFS/CIFS/SMB 上的 SQLite（`core/storage_guard.py`），并用 `fcntl.flock` + `<db>.lock` 阻止第二进程写者（同进程多实例按引用计数共享；跨进程立即 fail-loud）。`TASK_ENGINE_ALLOW_NETWORK_FS=1` 仅作为需要审批留证的危险开关，不推荐使用。
 
@@ -118,7 +120,18 @@ cd $ENGINE
   `/ready` 转 0、`TaskServiceDead` 告警触发；需人工 `POST /api/v1/services/<name>/restart`
   （重新调用 `start()` 会重置预算）或先排查崩溃原因。
 - **浸泡建议**：上线首周做一次 4 小时浸泡，观察 RSS / fd / `jobs.db` 是否单调增长
-  （24 分钟压测已验证线程/异步/隔离/背压/崩溃自愈，未覆盖长时间资源漂移）。
+  （24 分钟压测已验证线程/异步/隔离/背压/崩溃自愈，未覆盖长时间资源漂移）。BATCH-37 已提供
+  `scripts/drill/jobqueue_soak.py soak --duration-seconds 14400 --output task_io_logs/release/jobqueue_soak.json`
+  与 `config/capacity_baseline.json` 阈值判定；本地 5s smoke 明确 `profile=smoke`/`full_4h_soak_executed=false`，
+  **不得把短跑当 4h 证据**；真实 4h 运行、真实 Redis 重启与 HTTP+业务扩展+Redis 混合负载峰值仍待性能负责人执行并签字；失败不得调松阈值。
+- **外部任务重启补偿**：`ExternalTaskRegistry` 默认持久化到 `job_db` 同目录 `external_tasks.db`
+  （`TASK_ENGINE_EXTERNAL_DB` 可覆盖/显式 `off`）；重启后恢复租约与指令、旧代际被拒、未 ACK 指令按原
+  `command_id` 重投；新 `task_id` 注册同名任务不继承旧 `lost` 租约指令。该持久化为单机单写者 SQLite 语义，
+  多实例/跨主机需共享存储/协调层另行评估。
+
+- **终态 job 与审计保留解耦**：终态 job 默认按时间保留 7 天并归档到同库 `archived_jobs`
+  （归档默认 30 天、可配 `None` 但告警），与 AuditLog/ApprovalStore/RunHistory 各自独立策略；
+  运维通过 `scripts/job_retention_archive.py --job-db <jobs.db> --dry-run` 先评估容量，再显式 `--apply`。
 
 ---
 
@@ -145,6 +158,7 @@ cd $ENGINE
 | 6.17 | NNG 数据面网络边界现场核查（S-07） | 网络拓扑/防火墙/VPN 策略现场核查记录 | 部署声明仅可信内网/VPN/防火墙边界内运行，核查记录签字；**不宣称已内建加密/鉴权**，越界暴露即禁止上线 |
 | 6.18 | Redis 版本基线与能力探针（E-02/E-03） | `redis-cli INFO server \| grep redis_version`；启动/连接日志 grep `Redis .*生产基线 7.2` 或 `6.0 回退路径` | 生产基线 **Redis 7.2**；6.0.x 仅作回退路径且必须通过实际能力探针（任务入口 `XAUTOCLAIM` 或 `XPENDING+XCLAIM`；RELIABLE 订阅需 `XAUTOCLAIM`，不可用即 fail-closed）；日志/错误信息统一标注当前版本、7.2 基线与 6.0 回退边界，不凭版本号绕过探针 |
 | 6.19 | 生产配置模板与双 token 灰度轮换（Q-P2-01） | `$PY scripts/check_production_templates.py --check-secret-files --secrets-root /etc/task-engine/secrets`；`$PY scripts/drill/token_rotation_drill.py --output task_io_logs/release/token_rotation_drill.json` | 生产使用 `config/engine.production.json` + `config/rbac.production.json`，所有 secret 字段均为 `env:`/`file:` 且无明文/重复引用；secret 文件权限仅 0640/0600（0644/0620/空/超限 fail-closed）；本地演练证据 `outcome=local_drill_passed`、双 token 灰度后旧 token 失效、RBAC 多引用与权限负例通过、无明文 token；明确 `local_only=true`/`real_cluster_validation=not_performed`（真实滚动/灰度仍须平台按窗口演练留证） |
+| 6.20 | 容量基线/4h soak/Redis 追峰（P-03/P-04） | `$PY scripts/drill/jobqueue_soak.py baseline --output task_io_logs/release/jobqueue_capacity_baseline.json`；`$PY scripts/drill/jobqueue_soak.py soak --duration-seconds 14400 --output task_io_logs/release/jobqueue_soak.json`；`$PY scripts/drill/jobqueue_soak.py redis-catchup --output task_io_logs/release/redis_catchup.json` | 阈值来自 `config/capacity_baseline.json`（draft 待性能/技术签字），配置缺失/错类型/非法阈值 fail-loud；基线记录 JobQueue WAL+FULL 入队/claim/完成/租约与重启恢复吞吐及 p99；真实 4h soak 需真实跑满 14400s、RSS/fd/DB/WAL/延迟无异常增长且 `full_4h_soak_executed=true`（短跑为 `profile=smoke`/`false`，不可当 4h 证据）；Redis 追峰证据 `scenario=backlog_drain`、`pending_after=0`、`lag_after=0`、`redis_restart_simulated=false`（非真实 Redis 重启）；HTTP+业务扩展+Redis 混合负载峰值待补；不达标不得调松阈值 |
 
 ### 6.1 发布制品、SBOM 与签名密钥管理（R-P1-01 / BATCH-33）
 

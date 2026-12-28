@@ -1230,15 +1230,48 @@ def _build_security_gate(state: _EngineState) -> Any:
     return gate
 
 
+def _resolve_external_store_path(state: _EngineState) -> Path | None:
+    """解析外部任务持久化路径（F-04）。
+
+    优先级：``TASK_ENGINE_EXTERNAL_DB`` 非空且非显式禁用 → 使用该路径；
+    否则基于 ``state.job_db`` 同目录推导 ``external_tasks.db``，保证默认启用
+    持久化且与 job_db 共享目录（StorageGuard 按文件独立持锁）。
+    显式禁用（job_db=off 且未设 env，或 env 显式 off）时退回内存模式并告警。
+    """
+    off_values = ("", "0", "off", "none", "false")
+    raw_env = os.environ.get("TASK_ENGINE_EXTERNAL_DB", "").strip()
+    if raw_env:
+        if raw_env.lower() in off_values:
+            log.warning(
+                "External task persistence explicitly disabled "
+                "(TASK_ENGINE_EXTERNAL_DB=%r)",
+                raw_env,
+            )
+            return None
+        return Path(raw_env).expanduser().resolve()
+    raw_job = state.job_db.strip()
+    if raw_job.lower() in off_values:
+        log.warning(
+            "External task persistence disabled: job_db is off and "
+            "TASK_ENGINE_EXTERNAL_DB is not set"
+        )
+        return None
+    return Path(raw_job).expanduser().resolve().with_name("external_tasks.db")
+
+
 def _start_http(state: _EngineState) -> int:
     """⑥⑦ 启动 HealthServer 与可选控制 API；APIServer 失败返回 1。"""
     # ⑥ 启动 HealthServer（监控端点）
     #    外部任务租约表与 APIServer 共用：/status 只读聚合，/api/v1/external/* 管理
+    external_store_path = _resolve_external_store_path(state)
     state.external_registry = ExternalTaskRegistry(
         heartbeat_interval=state.external_cfg["heartbeat_interval"],
         lost_factor=state.external_cfg["lost_factor"],
         command_ttl_seconds=state.external_cfg["command_ttl_seconds"],
+        store_path=external_store_path,
     )
+    if external_store_path is not None:
+        log.info("External task registry persistence: %s", external_store_path)
     # 消息控制面统一接入 project 数据面：绑定后 /api/v1/messaging 才聚合跨进程指标
     for extension in state.active_extensions:
         bind = getattr(extension, "bind_data_planes", None)
@@ -1378,6 +1411,11 @@ def _start_http(state: _EngineState) -> int:
     if api._httpd is None:
         log.error("APIServer failed to start on %s:%d", state.http_host, state.api_port)
         health.stop()
+        if state.external_registry is not None:
+            try:
+                state.external_registry.close()
+            except Exception:
+                log.exception("close external task registry failed")
         return 1
     return 0
 
@@ -1524,6 +1562,11 @@ def _shutdown(state: _EngineState) -> int:
             state.job_store.close()
         except Exception:
             log.exception("close job store failed")
+    if state.external_registry is not None:
+        try:
+            state.external_registry.close()
+        except Exception:
+            log.exception("close external task registry failed")
     if state.coord_store is not None:
         try:
             state.coord_store.close()

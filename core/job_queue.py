@@ -5,6 +5,18 @@
 - 租约 + lease_token 栅栏，避免旧执行者回写覆盖新执行者
 - 失败指数退避重试；超过次数进入死信（dead）
 - 记录 attempts / result / error，API 可查询
+- 终态（succeeded/dead）job 按时间保留并可归档到同库 ``archived_jobs``；容量上限
+  作为第二道防线，自动/显式清理均在事务内先归档再删除，避免数据丢失
+
+保留策略与审计策略解耦（P-05）：
+- 本模块只管理 ``jobs.db`` 内的 ``jobs`` / ``archived_jobs`` / ``meta``；
+  ``terminal_retention_seconds``（默认 7 天）、``max_terminal_jobs``（默认 2000）、
+  ``archive`` 与 ``archive_retention_seconds``（默认 30 天，可设 ``None`` 关闭）各自独立配置。
+- 与 ``AuditLog``（audit.db + 按月只读归档）、``ApprovalStore``（approvals.db）、
+  ``RunHistoryStore``（run_history.db）完全独立：job 清理/归档不会触碰审计、审批或
+  运行历史记录，反之审计归档/清理也不会影响 jobs/归档表。三套策略需分别配置与执行。
+- 容量评估：``capacity_report()`` / ``archive_stats()`` 提供行数、DB/WAL 字节、
+  每行平均字节、日速率与 7/30/90 天容量估算，供离线脚本与运维阈值评估。
 
 语义是 **at-least-once**：崩溃恢复可能重复执行，业务需幂等。
 """
@@ -13,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -34,13 +47,21 @@ logger = logging.getLogger(__name__)
 
 _MAX_RESULT_CHARS = 20_000
 _MAX_ERROR_CHARS = 8_000
-# 终态任务保留上限；每 _PRUNE_EVERY 次入队才检查一次，清理只删溢出量。
+# 终态任务保留上限；每 _PRUNE_EVERY 次入队才检查一次，按时间/容量清理。
 _MAX_TERMINAL_JOBS = 2_000
 _PRUNE_EVERY = 64
+# P-05：终态 job 默认按时间保留 7 天，归档保留 30 天（仅 jobs.db 内，与审计策略无关）
+_DEFAULT_TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
+_DEFAULT_ARCHIVE_RETENTION_SECONDS = 30 * 24 * 60 * 60
+# 容量估算的行固定开销（索引/头部近似）与 SQLite 基础开销
+_ROW_OVERHEAD_BYTES = 96
+_SQLITE_BASE_OVERHEAD_BYTES = 64 * 1024
 # 入队容量默认上限：宽松但有限，避免无界写入吃满磁盘
 _DEFAULT_MAX_QUEUE = 100_000
 # 任务的全部合法状态（与 DB 内取值一致），指标与参数校验共用
 _STATUSES = ("pending", "running", "succeeded", "dead")
+# 类内有方法名 list，类作用域内直接写 list[...] 会被 mypy 解析成方法；用别名避开
+_RowList = list[sqlite3.Row]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -68,11 +89,55 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs (status, available_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_terminal ON jobs (status, finished_at);
+CREATE TABLE IF NOT EXISTS archived_jobs (
+    id           TEXT PRIMARY KEY,
+    status       TEXT NOT NULL,
+    finished_at  REAL,
+    archived_at  REAL NOT NULL,
+    job_json     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_archived_jobs_finished
+    ON archived_jobs (finished_at);
+CREATE INDEX IF NOT EXISTS idx_archived_jobs_archived
+    ON archived_jobs (archived_at);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
 """
+
+
+def _validate_positive_seconds(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return number
+
+
+def _validate_now(now: Any) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError(f"now must be a finite number, got {now!r}")
+    stamp = float(now)
+    if not math.isfinite(stamp):
+        raise ValueError(f"now must be a finite number, got {now!r}")
+    return stamp
+
+
+def _validate_max_rows(max_rows: Any) -> int:
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError(f"max_rows must be an int >= 1, got {max_rows!r}")
+    return max_rows
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return int(path.stat().st_size)
+    except FileNotFoundError:
+        return 0
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -138,15 +203,40 @@ class JobQueueStore:
     """SQLite 持久队列；所有方法线程安全。"""
 
     def __init__(
-        self, path: str | Path, *, max_queue: int = _DEFAULT_MAX_QUEUE
+        self,
+        path: str | Path,
+        *,
+        max_queue: int = _DEFAULT_MAX_QUEUE,
+        terminal_retention_seconds: float = _DEFAULT_TERMINAL_RETENTION_SECONDS,
+        max_terminal_jobs: int | None = None,
+        archive: bool = True,
+        archive_retention_seconds: float | None = _DEFAULT_ARCHIVE_RETENTION_SECONDS,
     ) -> None:
         if isinstance(max_queue, bool) or not isinstance(max_queue, int):
             raise ValueError(f"max_queue must be an int, got {max_queue!r}")
         if max_queue < 1:
             raise ValueError(f"max_queue must be >= 1, got {max_queue}")
+        terminal_retention = _validate_positive_seconds(
+            terminal_retention_seconds, "terminal_retention_seconds"
+        )
+        if max_terminal_jobs is not None:
+            _validate_max_rows(max_terminal_jobs)
+        if not isinstance(archive, bool):
+            raise ValueError(f"archive must be a bool, got {archive!r}")
+        archive_retention = (
+            None
+            if archive_retention_seconds is None
+            else _validate_positive_seconds(
+                archive_retention_seconds, "archive_retention_seconds"
+            )
+        )
         self._path = str(Path(path).expanduser().resolve())
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._max_queue = max_queue
+        self._terminal_retention_seconds = terminal_retention
+        self._max_terminal_jobs = max_terminal_jobs
+        self._archive_enabled = archive
+        self._archive_retention_seconds = archive_retention
         # 容量检查按 1s 或每 64 次入队节流：COUNT(*) 与入队同量级，不能每次入队都扫一遍
         self._last_capacity_check = 0.0
         self._enq_since_check = 0
@@ -325,7 +415,7 @@ class JobQueueStore:
                         now,
                     ),
                 )
-                self._prune_locked()
+                self._prune_locked(now)
                 self._db.commit()
             except Exception:
                 self._db.rollback()
@@ -652,6 +742,428 @@ class JobQueueStore:
             result[str(row["status"])] = int(row["n"])
         return result
 
+    # ------------------------------------------------------------------ P-05 保留/归档/容量
+    def _effective_max_terminal_jobs(self) -> int:
+        return (
+            self._max_terminal_jobs
+            if self._max_terminal_jobs is not None
+            else int(_MAX_TERMINAL_JOBS)
+        )
+
+    def prune_policy(self) -> dict[str, Any]:
+        """返回当前终态保留/归档策略（仅供 jobs.db，不影响审计等独立策略）。"""
+        return {
+            "terminal_retention_seconds": self._terminal_retention_seconds,
+            "max_terminal_jobs": self._effective_max_terminal_jobs(),
+            "archive_enabled": self._archive_enabled,
+            "archive_retention_seconds": self._archive_retention_seconds,
+            "auto_prune_every": int(_PRUNE_EVERY),
+        }
+
+    def _terminal_counts_locked(self, cutoff: float) -> tuple[int, int]:
+        row = self._db.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   COALESCE(SUM(
+                       CASE WHEN COALESCE(finished_at, created_at) < ?
+                            THEN 1 ELSE 0 END
+                   ), 0) AS old
+              FROM jobs
+             WHERE status IN ('succeeded', 'dead')
+            """,
+            (cutoff,),
+        ).fetchone()
+        return int(row["total"]), int(row["old"])
+
+    def _select_terminal_candidates_locked(
+        self, now: float, retention_seconds: float, max_rows: int
+    ) -> tuple[_RowList, int, int]:
+        """选出需要清理的终态行：时间过期优先，再按容量上限删最旧溢出。
+
+        行按 ``COALESCE(finished_at, created_at)`` 升序排列，因此时间过期行是
+        排序前缀，候选数 = max(过期数, 超出容量数)。返回 ``(rows, by_time, by_capacity)``。
+        """
+        cutoff = now - retention_seconds
+        total, old = self._terminal_counts_locked(cutoff)
+        if total <= 0:
+            return [], 0, 0
+        capacity_over = max(total - max_rows, 0)
+        candidate_count = min(max(old, capacity_over), total)
+        if candidate_count <= 0:
+            return [], 0, 0
+        rows = self._db.execute(
+            """
+            SELECT * FROM jobs
+             WHERE status IN ('succeeded', 'dead')
+             ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC, id ASC
+             LIMIT ?
+            """,
+            (candidate_count,),
+        ).fetchall()
+        by_time = min(old, len(rows))
+        return rows, by_time, len(rows) - by_time
+
+    def _archive_rows_locked(self, rows: _RowList, now: float) -> int:
+        """把终态 job 完整行以 JSON 写入 archived_jobs（与删除同一事务）。"""
+        for row in rows:
+            payload = {column: row[column] for column in row.keys()}
+            encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            self._db.execute(
+                """
+                INSERT INTO archived_jobs
+                    (id, status, finished_at, archived_at, job_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(row["id"]),
+                    str(row["status"]),
+                    row["finished_at"],
+                    float(now),
+                    encoded,
+                ),
+            )
+        return len(rows)
+
+    def _delete_rows_locked(self, rows: _RowList) -> int:
+        if not rows:
+            return 0
+        ids = [(str(row["id"]),) for row in rows]
+        self._db.executemany("DELETE FROM jobs WHERE id = ?", ids)
+        return len(ids)
+
+    def _count_expired_archive_locked(self, now: float) -> int:
+        if not self._archive_enabled or self._archive_retention_seconds is None:
+            return 0
+        cutoff = now - self._archive_retention_seconds
+        row = self._db.execute(
+            "SELECT COUNT(*) AS n FROM archived_jobs WHERE archived_at < ?",
+            (cutoff,),
+        ).fetchone()
+        return int(row["n"])
+
+    def _delete_expired_archive_locked(self, now: float) -> int:
+        if not self._archive_enabled or self._archive_retention_seconds is None:
+            return 0
+        cutoff = now - self._archive_retention_seconds
+        cursor = self._db.execute(
+            "DELETE FROM archived_jobs WHERE archived_at < ?", (cutoff,)
+        )
+        return max(int(cursor.rowcount), 0)
+
+    def _apply_prune_locked(self, rows: _RowList, now: float) -> tuple[int, int, int]:
+        """先归档再删除终态行，最后清理超过 archive_retention 的旧归档。"""
+        archived = 0
+        if rows and self._archive_enabled:
+            archived = self._archive_rows_locked(rows, now)
+        deleted = self._delete_rows_locked(rows)
+        expired = self._delete_expired_archive_locked(now)
+        return archived, deleted, expired
+
+    def prune_terminal(
+        self,
+        now: float | None = None,
+        retention_seconds: float | None = None,
+        max_rows: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """显式清理终态 job：按时间保留 + 容量第二道防线 + 先归档后删除。
+
+        ``dry_run=True`` 只计算候选与预计动作，不写入/删除任何行。策略参数非法
+        直接抛 ``ValueError``；事务失败回滚，jobs 与归档表保持一致。
+        """
+        if not isinstance(dry_run, bool):
+            raise ValueError(f"dry_run must be a bool, got {dry_run!r}")
+        stamp = _validate_now(now)
+        retention = (
+            self._terminal_retention_seconds
+            if retention_seconds is None
+            else _validate_positive_seconds(retention_seconds, "retention_seconds")
+        )
+        limit = (
+            self._effective_max_terminal_jobs()
+            if max_rows is None
+            else _validate_max_rows(max_rows)
+        )
+        cutoff = stamp - retention
+        archive_cutoff = (
+            stamp - self._archive_retention_seconds
+            if self._archive_enabled and self._archive_retention_seconds is not None
+            else None
+        )
+        with self._lock:
+            if dry_run:
+                rows, by_time, by_capacity = self._select_terminal_candidates_locked(
+                    stamp, retention, limit
+                )
+                would_archive = len(rows) if self._archive_enabled else 0
+                would_expired = self._count_expired_archive_locked(stamp)
+                return {
+                    "dry_run": True,
+                    "applied": False,
+                    "now": stamp,
+                    "cutoff": cutoff,
+                    "retention_seconds": retention,
+                    "max_rows": limit,
+                    "archive_enabled": self._archive_enabled,
+                    "archive_expired_cutoff": archive_cutoff,
+                    "candidates": len(rows),
+                    "by_time": by_time,
+                    "by_capacity": by_capacity,
+                    "would_archive": would_archive,
+                    "would_delete": len(rows),
+                    "would_archive_expired_delete": would_expired,
+                    "archived": 0,
+                    "deleted": 0,
+                    "archive_expired_deleted": 0,
+                }
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                rows, by_time, by_capacity = self._select_terminal_candidates_locked(
+                    stamp, retention, limit
+                )
+                would_expired = self._count_expired_archive_locked(stamp)
+                archived, deleted, expired = self._apply_prune_locked(rows, stamp)
+                self._db.commit()
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.rollback()
+                raise
+            return {
+                "dry_run": False,
+                "applied": True,
+                "now": stamp,
+                "cutoff": cutoff,
+                "retention_seconds": retention,
+                "max_rows": limit,
+                "archive_enabled": self._archive_enabled,
+                "archive_expired_cutoff": archive_cutoff,
+                "candidates": len(rows),
+                "by_time": by_time,
+                "by_capacity": by_capacity,
+                "would_archive": len(rows) if self._archive_enabled else 0,
+                "would_delete": len(rows),
+                "would_archive_expired_delete": would_expired,
+                "archived": archived,
+                "deleted": deleted,
+                "archive_expired_deleted": expired,
+            }
+
+    def archive_stats(self, now: float | None = None) -> dict[str, Any]:
+        """jobs / 归档表统计（供观测与容量评估）。"""
+        stamp = _validate_now(now)
+        with self._lock:
+            counts = self.counts()
+            term = self._db.execute(
+                """
+                SELECT COUNT(*) AS n,
+                       MIN(COALESCE(finished_at, created_at)) AS oldest,
+                       MAX(COALESCE(finished_at, created_at)) AS newest
+                  FROM jobs
+                 WHERE status IN ('succeeded', 'dead')
+                """
+            ).fetchone()
+            archive = self._db.execute(
+                """
+                SELECT COUNT(*) AS n,
+                       MIN(archived_at) AS oldest,
+                       MAX(archived_at) AS newest
+                  FROM archived_jobs
+                """
+            ).fetchone()
+        return {
+            "now": stamp,
+            "jobs": counts,
+            "jobs_total": sum(counts.values()),
+            "terminal_jobs": int(term["n"]),
+            "archived_jobs": int(archive["n"]),
+            "oldest_terminal_finished_at": (
+                None if term["oldest"] is None else float(term["oldest"])
+            ),
+            "newest_terminal_finished_at": (
+                None if term["newest"] is None else float(term["newest"])
+            ),
+            "oldest_archived_at": (
+                None if archive["oldest"] is None else float(archive["oldest"])
+            ),
+            "newest_archived_at": (
+                None if archive["newest"] is None else float(archive["newest"])
+            ),
+            "archive_enabled": self._archive_enabled,
+            "archive_retention_seconds": self._archive_retention_seconds,
+            "terminal_retention_seconds": self._terminal_retention_seconds,
+            "max_terminal_jobs": self._effective_max_terminal_jobs(),
+        }
+
+    def _row_payload_bytes_locked(self) -> tuple[int, float, int, float]:
+        job_row = self._db.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(SUM(
+                       COALESCE(LENGTH(CAST(id AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(label AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(COALESCE(class_path, '') AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(COALESCE(service_name, '') AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(kwargs_json AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(COALESCE(result_json, '') AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(COALESCE(error_type, '') AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(COALESCE(error_text, '') AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(COALESCE(lease_token, '') AS BLOB)), 0)
+                   ), 0) AS payload
+              FROM jobs
+            """
+        ).fetchone()
+        archive_row = self._db.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(SUM(
+                       COALESCE(LENGTH(CAST(COALESCE(job_json, '') AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(id AS BLOB)), 0) +
+                       COALESCE(LENGTH(CAST(status AS BLOB)), 0)
+                   ), 0) AS payload
+              FROM archived_jobs
+            """
+        ).fetchone()
+        job_count = int(job_row["n"])
+        job_avg = (
+            round(
+                (int(job_row["payload"]) + job_count * _ROW_OVERHEAD_BYTES) / job_count,
+                2,
+            )
+            if job_count
+            else 0.0
+        )
+        archive_count = int(archive_row["n"])
+        archive_avg = (
+            round(
+                (int(archive_row["payload"]) + archive_count * _ROW_OVERHEAD_BYTES)
+                / archive_count,
+                2,
+            )
+            if archive_count
+            else 0.0
+        )
+        return job_count, job_avg, archive_count, archive_avg
+
+    def capacity_report(self, now: float | None = None) -> dict[str, Any]:
+        """容量评估：当前行数/字节/行均大小、日速率与 7/30/90 天估算与建议阈值。"""
+        stamp = _validate_now(now)
+        with self._lock:
+            counts = self.counts()
+            archived_count = int(
+                self._db.execute("SELECT COUNT(*) AS n FROM archived_jobs").fetchone()[
+                    "n"
+                ]
+            )
+            rate_row = self._db.execute(
+                """
+                SELECT COUNT(*) AS n
+                  FROM jobs
+                 WHERE status IN ('succeeded', 'dead')
+                   AND COALESCE(finished_at, created_at) >= ?
+                   AND COALESCE(finished_at, created_at) <= ?
+                """,
+                (stamp - 86_400.0, stamp),
+            ).fetchone()
+            span_row = self._db.execute(
+                """
+                SELECT MIN(COALESCE(finished_at, created_at)) AS oldest,
+                       MAX(COALESCE(finished_at, created_at)) AS newest
+                  FROM jobs
+                 WHERE status IN ('succeeded', 'dead')
+                """
+            ).fetchone()
+            _, avg_job_row_bytes, _, avg_archive_row_bytes = (
+                self._row_payload_bytes_locked()
+            )
+
+        db_path = Path(self._path)
+        db_bytes = _file_size(db_path)
+        wal_bytes = _file_size(Path(f"{self._path}-wal"))
+        shm_bytes = _file_size(Path(f"{self._path}-shm"))
+        terminal_last_24h = int(rate_row["n"])
+        daily_rate = float(terminal_last_24h)
+        if span_row["oldest"] is None or span_row["newest"] is None:
+            observed_span_seconds = 0.0
+        else:
+            observed_span_seconds = max(
+                float(span_row["newest"]) - float(span_row["oldest"]), 0.0
+            )
+        retention_days = self._terminal_retention_seconds / 86_400.0
+        archive_days = (
+            self._archive_retention_seconds / 86_400.0
+            if self._archive_enabled and self._archive_retention_seconds is not None
+            else None
+        )
+        active_rows = int(counts.get("pending", 0)) + int(counts.get("running", 0))
+        projections: dict[str, dict[str, Any]] = {}
+        for horizon in (7, 30, 90):
+            terminal_days = min(float(horizon), retention_days)
+            projected_terminal_rows = math.ceil(daily_rate * terminal_days)
+            if self._archive_enabled and archive_days is not None:
+                projected_archived_rows = math.ceil(
+                    daily_rate * min(float(horizon), archive_days)
+                )
+                archive_unbounded = False
+            elif self._archive_enabled:
+                projected_archived_rows = math.ceil(daily_rate * float(horizon))
+                archive_unbounded = True
+            else:
+                projected_archived_rows = 0
+                archive_unbounded = False
+            jobs_bytes = math.ceil(projected_terminal_rows * avg_job_row_bytes)
+            archived_bytes = math.ceil(projected_archived_rows * avg_archive_row_bytes)
+            projections[f"{horizon}d"] = {
+                "horizon_days": horizon,
+                "terminal_days": round(terminal_days, 6),
+                "projected_jobs_rows": projected_terminal_rows,
+                "projected_archived_rows": projected_archived_rows,
+                "projected_jobs_bytes": jobs_bytes,
+                "projected_archived_bytes": archived_bytes,
+                "projected_storage_bytes": (
+                    jobs_bytes + archived_bytes + _SQLITE_BASE_OVERHEAD_BYTES
+                ),
+                "archive_unbounded": archive_unbounded,
+            }
+        steady_terminal_rows = math.ceil(daily_rate * retention_days)
+        projected_90d = int(projections["90d"]["projected_storage_bytes"])
+        recommended = {
+            "max_terminal_jobs": max(
+                self._effective_max_terminal_jobs(),
+                math.ceil(steady_terminal_rows * 1.5),
+            ),
+            "max_queue": self._max_queue,
+            "warn_db_bytes": max(64 * 1024 * 1024, math.ceil(projected_90d * 1.5)),
+            "critical_db_bytes": max(256 * 1024 * 1024, math.ceil(projected_90d * 3.0)),
+            "archive_retention_seconds": self._archive_retention_seconds,
+        }
+        return {
+            "now": stamp,
+            "job_db": self._path,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "shm_bytes": shm_bytes,
+            "total_disk_bytes": db_bytes + wal_bytes + shm_bytes,
+            "jobs": counts,
+            "jobs_total": sum(counts.values()),
+            "active_jobs": active_rows,
+            "terminal_jobs": int(counts.get("succeeded", 0))
+            + int(counts.get("dead", 0)),
+            "archived_jobs": archived_count,
+            "avg_job_row_bytes": avg_job_row_bytes,
+            "avg_archived_row_bytes": avg_archive_row_bytes,
+            "row_bytes_basis": (
+                "sqlite text payload bytes + "
+                f"{_ROW_OVERHEAD_BYTES} fixed overhead per row"
+            ),
+            "rate_window_seconds": 86_400.0,
+            "terminal_last_24h": terminal_last_24h,
+            "daily_rate_jobs": daily_rate,
+            "observed_span_seconds": round(observed_span_seconds, 3),
+            "policy": self.prune_policy(),
+            "projections": projections,
+            "recommended_thresholds": recommended,
+        }
+
     def close(self) -> None:
         """关闭 SQLite 连接；重复调用是安全的。
 
@@ -706,36 +1218,22 @@ class JobQueueStore:
             "finished_at": _iso(row["finished_at"]),
         }
 
-    def _prune_locked(self) -> None:
-        """按摊销方式清理终态任务：每 `_PRUNE_EVERY` 次入队才检查一次。
+    def _prune_locked(self, now: float) -> None:
+        """自动摊销清理：每 `_PRUNE_EVERY` 次入队按时间+容量策略检查一次。
 
-        旧实现每次 enqueue 都做「全终态排序 + NOT IN 反连接」，终态表写满
-        2000 行后单次入队多付 ~8.5ms（入队吞吐 1992 → 114/s）。现在先用
-        `(status, finished_at)` 索引数出溢出量，再按索引序只删溢出那几行。
-        必须在调用方的事务里执行。
+        候选选择与显式 ``prune_terminal`` 共用同一逻辑；必须在调用方事务里执行，
+        先归档再删除终态行，避免数据丢失。
         """
         self._enqueues_since_prune += 1
         if self._enqueues_since_prune < _PRUNE_EVERY:
             return
         self._enqueues_since_prune = 0
-        row = self._db.execute(
-            "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('succeeded', 'dead')"
-        ).fetchone()
-        overflow = int(row["n"]) - _MAX_TERMINAL_JOBS
-        if overflow <= 0:
-            return
-        self._db.execute(
-            """
-            DELETE FROM jobs
-             WHERE id IN (
-                 SELECT id FROM jobs
-                  WHERE status IN ('succeeded', 'dead')
-                  ORDER BY finished_at ASC
-                  LIMIT ?
-             )
-            """,
-            (overflow,),
+        rows, _by_time, _by_capacity = self._select_terminal_candidates_locked(
+            now,
+            self._terminal_retention_seconds,
+            self._effective_max_terminal_jobs(),
         )
+        self._apply_prune_locked(rows, now)
 
 
 @dataclass(frozen=True)

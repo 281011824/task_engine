@@ -22,19 +22,40 @@
 * **指令在同一 task_id 租约内至少投递一次。** GET /commands 只租出指令，未 ACK
   的指令在重投间隔后按同一 command_id 再交付；调用方执行失败或 ACK 未达后，
   后续拉取会收到同一 ID。pause / resume / stop 本身幂等，调用方仍须按 ID 去重
-  执行结果。外部进程换新 task_id 或引擎重启都不会继承旧指令，本机制不承诺
-  跨租约、跨引擎重启持久化。
+  执行结果。
+
+持久化与重启补偿契约（F-04，``store_path`` 非空时启用，默认内存模式兼容旧调用）::
+
+    1. 租约与全部指令写入 SQLite（``core.external_store.ExternalTaskStore``），
+       每次写操作在事务内落盘后才更新内存视图；序列化/磁盘失败显式抛出，
+       不留下半截状态，也不静默降级成内存模式。
+    2. 引擎重启后自动恢复任务与指令；``generation_seq`` 与每任务 ``generation``
+       单调不重用。旧代际上报仍被 ``ExternalLeaseStale`` 拒绝。
+    3. 恢复时/首次访问时按既有心跳 sweep 把超时任务标 ``lost`` 并持久化；
+       ``lost``/``stopped`` 状态在 ``snapshot()`` 与 API 中可见。
+    4. 同一 task_id 的外部进程重启后，可用原 ``task_id`` + 原 ``generation``
+       发 heartbeat 恢复 ``running``，并继续拉取/ACK 未过期指令（至少一次语义）。
+    5. 未 ACK 指令保留原 ``command_id`` 与投递计数，重启后 GET commands 仍按原
+       ID 重投；首次 ACK 结果持久化，重复 ACK 幂等、冲突结果不可覆盖。
+    6. 新进程用新 task_id 注册同名任务时，按既有规则清理已 ``lost`` 的旧任务；
+       旧任务未 ACK 指令随旧租约删除，不继承给新租约，避免跨租约误投。
+    7. 默认内存模式（``store_path=None``）保持纯进程内语义，不承诺跨重启持久化。
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from task_engine.core.external_store import ExternalTaskStore
 
 #: 默认心跳周期（秒）；外部进程按它发心跳，引擎按它的 3 倍判失联
 DEFAULT_HEARTBEAT_INTERVAL = 5.0
@@ -176,7 +197,11 @@ class ExternalTask:
 
 
 class ExternalTaskRegistry:
-    """线程安全的外部任务租约表（进程内单例，由 run.py 创建后共享给 Health/API Server）。"""
+    """线程安全的外部任务租约表（进程内单例，由 run.py 创建后共享给 Health/API Server）。
+
+    ``store_path=None`` 时为纯内存模式（与历史行为完全兼容）；提供 SQLite 路径时
+    启用持久化与重启补偿契约（见模块 docstring）。
+    """
 
     def __init__(
         self,
@@ -185,6 +210,7 @@ class ExternalTaskRegistry:
         lost_factor: float = LOST_FACTOR,
         command_ttl_seconds: float = DEFAULT_COMMAND_TTL_SECONDS,
         clock: Any = time.time,
+        store_path: str | Path | None = None,
     ) -> None:
         if heartbeat_interval <= 0:
             raise ValueError(
@@ -196,6 +222,8 @@ class ExternalTaskRegistry:
             raise ValueError(
                 f"command_ttl_seconds 必须是有限正数，实际为 {command_ttl_seconds}"
             )
+        if isinstance(store_path, str) and not store_path.strip():
+            raise ValueError("store_path 不能为空字符串；内存模式请显式传 None")
         self._heartbeat_interval = float(heartbeat_interval)
         self._lost_after = self._heartbeat_interval * float(lost_factor)
         self._command_ttl_seconds = float(command_ttl_seconds)
@@ -206,6 +234,33 @@ class ExternalTaskRegistry:
         self._generation_seq = 0
         self._stale_reports = 0
         self._data_plane_reports = 0
+        self._store: ExternalTaskStore | None = None
+        self._restored_tasks = 0
+        self._restored_commands = 0
+        self._lost_on_recovery = 0
+        if store_path is not None:
+            self._init_store(store_path)
+
+    def _init_store(self, store_path: str | Path) -> None:
+        from task_engine.core.external_store import ExternalTaskStore
+
+        store = ExternalTaskStore(store_path)
+        try:
+            tasks, generation_seq = store.load_state()
+            self._store = store
+            self._tasks = tasks
+            self._generation_seq = generation_seq
+            self._restored_tasks = len(tasks)
+            self._restored_commands = sum(len(task.commands) for task in tasks.values())
+            before_lost = sum(1 for task in tasks.values() if task.status == LOST)
+            # 恢复/首次访问即按当前时钟执行 sweep，超时任务标 lost 并持久化
+            self._sweep_locked()
+            after_lost = sum(1 for task in self._tasks.values() if task.status == LOST)
+            self._lost_on_recovery = max(after_lost - before_lost, 0)
+        except BaseException:
+            self._store = None
+            store.close()
+            raise
 
     # ------------------------------------------------------------------ 只读属性
     @property
@@ -219,6 +274,29 @@ class ExternalTaskRegistry:
     @property
     def command_ttl_seconds(self) -> float:
         return self._command_ttl_seconds
+
+    @property
+    def store_path(self) -> str | None:
+        return self._store.path if self._store is not None else None
+
+    @property
+    def persistent(self) -> bool:
+        return self._store is not None
+
+    @property
+    def closed(self) -> bool:
+        return self._store is not None and self._store.closed
+
+    def _ensure_open(self) -> None:
+        if self._store is not None:
+            self._store.ensure_open()
+
+    @staticmethod
+    def _copy_task(task: ExternalTask) -> ExternalTask:
+        """复制租约壳与指令表，用于先落盘、成功后再替换内存视图。"""
+        clone = copy.copy(task)
+        clone.commands = dict(task.commands)
+        return clone
 
     # ------------------------------------------------------------------ 写操作
     def register(
@@ -237,6 +315,7 @@ class ExternalTaskRegistry:
         tid = (task_id or "").strip() or str(uuid.uuid4())
         now = self._clock()
         with self._lock:
+            self._ensure_open()
             self._sweep_locked()  # 先按当前时钟刷新 lost，再判断是否有同名旧租约
             if tid in self._tasks:
                 raise ExternalTaskExists(
@@ -245,14 +324,12 @@ class ExternalTaskRegistry:
                 )
             # 同名旧租约已失联 → 视为被新进程取代，直接清掉，避免面板上留幽灵行。
             # 同名但仍在心跳的租约不清理：那可能是两个进程抢同一任务，需要人看见。
-            stale = [
+            stale = sorted(
                 key
                 for key, task in self._tasks.items()
                 if task.name == clean_name and task.status == LOST
-            ]
-            for key in stale:
-                del self._tasks[key]
-            self._generation_seq += 1
+            )
+            new_generation = self._generation_seq + 1
             task = ExternalTask(
                 task_id=tid,
                 name=clean_name,
@@ -260,9 +337,15 @@ class ExternalTaskRegistry:
                 endpoint=endpoint.strip(),
                 registered_at=now,
                 last_heartbeat=now,
-                generation=self._generation_seq,
+                generation=new_generation,
                 meta=dict(meta or {}),
             )
+            if self._store is not None:
+                # 原子替换旧租约并插入新租约；失败时内存状态保持不变
+                self._store.replace_task(task, stale, new_generation)
+            for key in stale:
+                del self._tasks[key]
+            self._generation_seq = new_generation
             self._tasks[tid] = task
             return task.to_dict(now=now, lost_after=self._lost_after)
 
@@ -289,6 +372,7 @@ class ExternalTaskRegistry:
         if messaging is not None and generation is None:
             raise ExternalTaskError("上报数据面指标必须携带 generation（目标代际）")
         with self._lock:
+            self._ensure_open()
             task = self._require(task_id)
             now = self._clock()
             if generation is not None:
@@ -300,20 +384,25 @@ class ExternalTaskRegistry:
                         f"generation {generation} 已过期（当前目标代际 "
                         f"{task.generation}）；请重新注册"
                     )
-            task.last_heartbeat = now
+            new_task = self._copy_task(task)
+            new_task.last_heartbeat = now
             # 失联任务恢复心跳即视为重新存活（进程重启后复用同一 task_id 的场景）
-            task.status = status if status is not None else RUNNING
+            new_task.status = status if status is not None else RUNNING
             if runs is not None:
-                task.runs = int(runs)
+                new_task.runs = int(runs)
             if errors is not None:
-                task.errors = int(errors)
+                new_task.errors = int(errors)
             if last_result is not None:
-                task.last_result = last_result
+                new_task.last_result = last_result
             if messaging is not None:
-                task.data_plane = messaging
-                task.data_plane_at = now
+                new_task.data_plane = messaging
+                new_task.data_plane_at = now
+            if self._store is not None:
+                self._store.upsert_task(new_task)
+            self._tasks[task_id] = new_task
+            if messaging is not None:
                 self._data_plane_reports += 1
-            return task.to_dict(now=now, lost_after=self._lost_after)
+            return new_task.to_dict(now=now, lost_after=self._lost_after)
 
     def enqueue_command(
         self, task_id: str, command: str, *, command_id: str | None = None
@@ -330,6 +419,7 @@ class ExternalTaskRegistry:
                 "command_id 须为 1~128 位字母/数字/._:-，且以字母或数字开头"
             )
         with self._lock:
+            self._ensure_open()
             task = self._require(task_id)
             now = self._clock()
             existing = task.commands.get(clean_id) if clean_id else None
@@ -352,12 +442,15 @@ class ExternalTaskRegistry:
                 created_at=now,
                 expires_at=now + self._command_ttl_seconds,
             )
+            if self._store is not None:
+                self._store.upsert_command(task_id, item)
             task.commands[cid] = item
             return self._command_enqueued_payload(task, item, now=now, replayed=False)
 
     def pull_commands(self, task_id: str) -> list[dict[str, Any]]:
         """租出待执行/已到重投时间的指令；只有 ACK 才会终结交付。"""
         with self._lock:
+            self._ensure_open()
             task = self._require(task_id)
             now = self._clock()
             due = [
@@ -367,13 +460,21 @@ class ExternalTaskRegistry:
                 and now < item.expires_at
                 and now >= item.next_delivery_at
             ]
+            new_task = self._copy_task(task)
+            delivered: list[ExternalCommand] = []
             for item in due:
-                item.deliveries += 1
-                item.last_delivered_at = now
-                item.next_delivery_at = now + self._heartbeat_interval
+                updated = copy.copy(item)
+                updated.deliveries += 1
+                updated.last_delivered_at = now
+                updated.next_delivery_at = now + self._heartbeat_interval
+                new_task.commands[updated.command_id] = updated
+                delivered.append(updated)
             # 拉取指令说明进程还活着，顺手续约
-            task.last_heartbeat = now
-            return [item.to_dict(now=now) for item in due]
+            new_task.last_heartbeat = now
+            if self._store is not None:
+                self._store.upsert_task_commands(new_task, delivered)
+            self._tasks[task_id] = new_task
+            return [item.to_dict(now=now) for item in delivered]
 
     def ack_command(
         self,
@@ -396,6 +497,7 @@ class ExternalTaskRegistry:
             raise ExternalTaskError("outcome=succeeded 时不得携带 error")
 
         with self._lock:
+            self._ensure_open()
             task = self._require(task_id)
             item = self._require_command(task, command_id)
             now = self._clock()
@@ -419,17 +521,22 @@ class ExternalTaskRegistry:
                 raise ExternalCommandConflict(
                     f"command_id {command_id!r} 尚未投递，不能 ACK"
                 )
-            item.outcome = outcome
-            item.result = result
-            item.error = clean_error
-            item.acknowledged_at = now
-            payload = item.to_dict(now=now)
+            updated = copy.copy(item)
+            updated.outcome = outcome
+            updated.result = result
+            updated.error = clean_error
+            updated.acknowledged_at = now
+            if self._store is not None:
+                self._store.upsert_command(task_id, updated)
+            task.commands[command_id] = updated
+            payload = updated.to_dict(now=now)
             payload["ack_replayed"] = False
             return payload
 
     def get_command(self, task_id: str, command_id: str) -> dict[str, Any]:
         """查询单条指令的投递与执行结果。"""
         with self._lock:
+            self._ensure_open()
             task = self._require(task_id)
             item = self._require_command(task, command_id)
             return item.to_dict(now=self._clock())
@@ -458,11 +565,18 @@ class ExternalTaskRegistry:
     def unregister(self, task_id: str) -> bool:
         """注销租约；返回是否真的删掉了。"""
         with self._lock:
-            return self._tasks.pop(task_id, None) is not None
+            self._ensure_open()
+            if task_id not in self._tasks:
+                return False
+            if self._store is not None:
+                self._store.delete_task(task_id)
+            self._tasks.pop(task_id, None)
+            return True
 
     # ------------------------------------------------------------------ 读操作
     def get(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:
+            self._ensure_open()
             self._sweep_locked()
             task = self._tasks.get(task_id)
             if task is None:
@@ -472,6 +586,7 @@ class ExternalTaskRegistry:
     def list_tasks(self) -> list[dict[str, Any]]:
         """按任务名排序返回全部租约（稳定顺序，便于 diff 与面板对比）。"""
         with self._lock:
+            self._ensure_open()
             self._sweep_locked()
             now = self._clock()
             return [
@@ -482,25 +597,76 @@ class ExternalTaskRegistry:
     def sweep(self) -> list[str]:
         """把超时未心跳的任务标记 lost，返回本次新失联的任务名。"""
         with self._lock:
+            self._ensure_open()
             return self._sweep_locked()
+
+    def persistence_stats(self) -> dict[str, Any]:
+        """持久化与恢复观测视图（内存模式 enabled=False）。"""
+        with self._lock:
+            self._ensure_open()
+            return {
+                "enabled": self._store is not None,
+                "path": self.store_path,
+                "generation_seq": self._generation_seq,
+                "restored_tasks": self._restored_tasks,
+                "restored_commands": self._restored_commands,
+                "lost_on_recovery": self._lost_on_recovery,
+            }
+
+    def recovery_report(self) -> dict[str, Any]:
+        """重启补偿/恢复报告：持久化、恢复、lost 与指令投递计数。"""
+        with self._lock:
+            self._ensure_open()
+            self._sweep_locked()
+            now = self._clock()
+            tasks = list(self._tasks.values())
+            commands = [command for task in tasks for command in task.commands.values()]
+            unacked = [command for command in commands if command.outcome is None]
+            return {
+                "persistent": self._store is not None,
+                "store_path": self.store_path,
+                "restored_tasks": self._restored_tasks,
+                "restored_commands": self._restored_commands,
+                "lost_on_recovery": self._lost_on_recovery,
+                "tasks_total": len(tasks),
+                "running": sum(1 for task in tasks if task.status == RUNNING),
+                "paused": sum(1 for task in tasks if task.status == PAUSED),
+                "lost": sum(1 for task in tasks if task.status == LOST),
+                "stopped": sum(1 for task in tasks if task.status == STOPPED),
+                "commands_total": len(commands),
+                "pending_commands": sum(
+                    1 for command in unacked if now < command.expires_at
+                ),
+                "expired_commands": sum(
+                    1 for command in unacked if now >= command.expires_at
+                ),
+                "acked_commands": len(commands) - len(unacked),
+                "generation_seq": self._generation_seq,
+                "stale_reports": self._stale_reports,
+                "data_plane_reports": self._data_plane_reports,
+            }
 
     def snapshot(self) -> dict[str, Any]:
         """聚合视图：/status 与 /api/v1/tasks 共用。"""
-        tasks = self.list_tasks()
-        alive = sum(1 for task in tasks if task["alive"])
-        return {
-            "tasks": tasks,
-            "count": len(tasks),
-            "alive": alive,
-            "lost": len(tasks) - alive,
-            "heartbeat_interval": self._heartbeat_interval,
-            "lost_after_seconds": self._lost_after,
-            "data_plane": self.data_plane_stats(),
-        }
+        with self._lock:
+            self._ensure_open()
+            tasks = self.list_tasks()
+            alive = sum(1 for task in tasks if task["alive"])
+            return {
+                "tasks": tasks,
+                "count": len(tasks),
+                "alive": alive,
+                "lost": len(tasks) - alive,
+                "heartbeat_interval": self._heartbeat_interval,
+                "lost_after_seconds": self._lost_after,
+                "data_plane": self.data_plane_stats(),
+                "persistence": self.persistence_stats(),
+            }
 
     def data_plane_stats(self) -> dict[str, int]:
         """数据面上报计数；``stale_reports`` 必须可见，不能被静默丢弃。"""
         with self._lock:
+            self._ensure_open()
             return {
                 "reported_instances": sum(
                     1 for task in self._tasks.values() if task.data_plane is not None
@@ -509,15 +675,28 @@ class ExternalTaskRegistry:
                 "stale_reports": self._stale_reports,
             }
 
+    def close(self) -> None:
+        """释放持久化 SQLite 连接与写者锁；内存模式为空操作，可重复调用。"""
+        with self._lock:
+            if self._store is not None:
+                self._store.close()
+
     def _sweep_locked(self) -> list[str]:
         now = self._clock()
         newly_lost: list[str] = []
+        updated: list[ExternalTask] = []
         for task in self._tasks.values():
             if task.status in (LOST, STOPPED):
                 continue
             if now - task.last_heartbeat > self._lost_after:
-                task.status = LOST
-                newly_lost.append(task.name)
+                clone = self._copy_task(task)
+                clone.status = LOST
+                updated.append(clone)
+                newly_lost.append(clone.name)
+        if updated and self._store is not None:
+            self._store.upsert_tasks(updated)
+        for clone in updated:
+            self._tasks[clone.task_id] = clone
         return newly_lost
 
     def _require(self, task_id: str) -> ExternalTask:
