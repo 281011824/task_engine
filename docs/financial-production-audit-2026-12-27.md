@@ -492,3 +492,27 @@
 
 - 本轮真实执行了 pip 锁安装（离线 wheel 证据）、git 临时仓库、openssl 签名/验签、SBOM 复算、冻结验真与全量 Redis 门禁；未通过 mock 冒充核心链路。
 - 未推送远端、未注入真实生产私钥、未运行 GitHub Actions、未伪造 CI URL/现场核查/掉电注入证据。
+
+## 14. BATCH-34（H-P1-01）K8s 多 AZ 清单与滚动回滚实施（2026-12-28）
+
+按用户 2026-12-28 确认（保持现有质量门禁、`py.typed` 不加、启动 BATCH-34）实施 `H-P1-01` 本地静态/干跑范围；详见 guidance §6.31 与执行计划 §3.10/§4.6、部署清单 §8。
+
+### 14.1 实现清单
+
+- **K8s 清单模板**（`scripts/deploy/k8s/task-engine.statefulset.template.json`）：StatefulSet（3 副本、`podManagementPolicy: Parallel`、`RollingUpdate maxUnavailable=1`、`minReadySeconds=5`、`revisionHistoryLimit=10`、zone+hostname `topologySpreadConstraints` `DoNotSchedule/maxSkew=1`、required hostname `podAntiAffinity`、readiness `/ready` + liveness/startup `/health`、非 root/只读根/清空 capabilities/禁 hostPath/hostNetwork、`automountServiceAccountToken:false`、每 Pod RWO PVC 挂载 `/var/lib/task-engine` 且校验禁止 RWX/NFS、PDB `maxUnavailable=1`、滚动/回滚超时注解 300s/180s、镜像摘要注记与容器 digest 绑定）、ConfigMap（`auth_token`/`redis_url` 仅 `env:` 引用、启用 Redis 协调）、headless/ClusterIP Service。
+- **渲染与静态校验/回滚脚本**（`scripts/deploy/rollout_rollback.py`）：`render` 强制 `sha256:<64hex>`、拒绝 tag-only/全零摘要/`<2` 副本/非法 StorageClass/未替换占位符；`validate` 校验调度/探针/更新策略/PDB/卷/安全/凭据引用等字段；`rollout` 执行 apply→`rollout status --timeout=Ns`→校验实际容器镜像摘要，失败/超时/摘要不符自动 `rollout undo` 并 `rollout status --timeout=Ms`；退出码 0 成功/干跑、1 校验/执行环境失败、2 已自动回滚、3 回滚失败需人工；`rollback` 支持带超时独立回滚；`--dry-run` 不触碰集群。
+- **干跑证据**（`scripts/drill/rollout_rollback_dry_run.py`）：生成本地 `task_io_logs/release/k8s-manifest.json` 与 `rollout_rollback_dry_run.json`，显式 `cluster_touched=false`、`outcome=dry_run_only`、`drill.cluster_available=false`、`drill.real_cluster_validation=not_performed`、合成摘要标注为仅静态校验；不改动既有 `task_io_logs/drill/manifest.json`。
+- **测试与文档**：新增 `tests/test_deployment_rollout.py` 21 例（模板渲染与非法输入拒绝、静态校验反例、占位符、Deployment 分支、干跑计划、假 kubectl 成功/滚动失败回滚/摘要不符回滚/回滚失败退出码 3/真实超时限制触发回滚、回滚前不调用 kubectl、独立回滚干跑与失败、kubectl 缺失 fail-loud、干跑证据边界）；`docs/deployment_checklist.md` §8 与验收汇总更新；guidance/plan/audit/README 同步。
+
+### 14.2 验证结果（2026-12-28）
+
+- 本地干跑：`outcome=dry_run_only`、`cluster_touched=false`、5 步计划命令、rollout 300s/rollback 180s、模板与渲染清单静态校验通过。
+- 真实子进程超时验证：子进程宽限置 0 + `--rollout-timeout 1`，假 kubectl 阻塞被强制终止（`timed_out=true`、`returncode=124`），自动回滚成功退出码 2。
+- 假 kubectl 集成路径：成功退出 0；滚动失败自动 undo 并退出 2；镜像摘要不符自动 undo 并退出 2；回滚也失败退出 3；期望摘要不一致在调用 kubectl 前拒绝。
+- 全量统一质量门禁（停止常驻引擎，真实 Redis 库 2）：**764 passed / 0 skipped**、Ruff lint 通过、**194 文件**格式通过、core **0 errors / 0 files**、生产包 **0 errors / 0 files（required 0，含新增部署/演练脚本）**、audit mypy 8 文件通过；常驻引擎已恢复，`/ready` HTTP 200 五项全 true。
+
+### 14.3 边界与待人工项
+
+- task_engine 持久队列/台账为单机单写者 SQLite；K8s 模板用 StatefulSet 每 Pod 独立 RWO PVC、禁 RWX/NFS，多副本依赖 Redis 协调 leader/epoch fencing，本地 SQLite RPO/RTO 仍受 D-P0-01/DR-P0-01 边界约束。
+- 本机无 `kubectl`/真实集群：**未执行** `kubectl apply --dry-run=server`、真实滚动失败回滚、PDB/节点排空、跨 AZ 调度与 StorageClass 拓扑验证；未伪造集群/多 AZ 演练；`H-P1-01` 保持 `CLOSED-PENDING-REVIEW`，须发布/运维负责人在真实集群演练并留证后复核转 `CLOSED`。
+- BATCH-34 改动已获用户 2026-12-28 授权本地提交（不 push），并在干净提交上重新生成 SBOM/制品/签名且验签/验真通过；产物、commit/digest/artifact_id 记录于忽略目录 `task_io_logs/release/`（以清单与 `BATCH34_FREEZE_RECORD.json` 为准）。

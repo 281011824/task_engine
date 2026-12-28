@@ -1,0 +1,373 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "__CONFIG_MAP_NAME__",
+        "namespace": "__NAMESPACE__",
+        "labels": {
+          "app.kubernetes.io/name": "task-engine",
+          "app.kubernetes.io/part-of": "task-engine"
+        }
+      },
+      "data": {
+        "engine.json": "{\"server\":{\"http_host\":\"0.0.0.0\",\"http_port\":8765,\"api_port\":8766,\"auth_token\":\"env:TASK_ENGINE_AUTH_TOKEN\"},\"runtime\":{\"tasks_package\":[\"task_engine.tasks\"],\"only\":\"\",\"excluded_tasks\":[],\"watch_dirs\":[],\"scan_interval\":2.0,\"hot_registry\":true,\"auto_start_new\":false},\"execution\":{\"isolation\":false,\"worker_process\":false},\"jobs\":{\"db\":\"/var/lib/task-engine/jobs.db\",\"concurrency\":8,\"lease_seconds\":300.0,\"max_attempts\":3,\"max_pending\":32,\"max_queue\":100000},\"coordination\":{\"enabled\":true,\"redis_url\":\"env:TASK_ENGINE_REDIS_URL\",\"instance_id\":\"\",\"zone\":\"__ZONE__\",\"capacity\":10,\"key_prefix\":\"te\"},\"logging\":{\"daemon\":false,\"log_file\":\"/var/log/task-engine/engine.log\",\"log_max_bytes\":10485760,\"log_backups\":5},\"panel\":{\"enabled\":true,\"refresh_interval\":1.0,\"allow_engine_control\":true},\"external\":{\"heartbeat_interval\":5.0,\"lost_factor\":3.0,\"command_ttl_seconds\":300.0}}"
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "StatefulSet",
+      "metadata": {
+        "name": "task-engine",
+        "namespace": "__NAMESPACE__",
+        "labels": {
+          "app.kubernetes.io/name": "task-engine",
+          "app.kubernetes.io/part-of": "task-engine"
+        },
+        "annotations": {
+          "task-engine/rollout-timeout-seconds": "300",
+          "task-engine/rollback-timeout-seconds": "180",
+          "task-engine/image-digest": "__IMAGE_DIGEST__",
+          "task-engine/coordination-mode": "redis"
+        }
+      },
+      "spec": {
+        "serviceName": "task-engine-headless",
+        "replicas": "__REPLICAS__",
+        "podManagementPolicy": "Parallel",
+        "revisionHistoryLimit": 10,
+        "minReadySeconds": 5,
+        "updateStrategy": {
+          "type": "RollingUpdate",
+          "rollingUpdate": {
+            "partition": 0,
+            "maxUnavailable": 1
+          }
+        },
+        "selector": {
+          "matchLabels": {
+            "app.kubernetes.io/name": "task-engine"
+          }
+        },
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/name": "task-engine",
+              "app.kubernetes.io/part-of": "task-engine"
+            }
+          },
+          "spec": {
+            "terminationGracePeriodSeconds": 30,
+            "automountServiceAccountToken": false,
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 10001,
+              "runAsGroup": 10001,
+              "fsGroup": 10001,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "topologySpreadConstraints": [
+              {
+                "maxSkew": 1,
+                "topologyKey": "topology.kubernetes.io/zone",
+                "whenUnsatisfiable": "DoNotSchedule",
+                "labelSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/name": "task-engine"
+                  }
+                }
+              },
+              {
+                "maxSkew": 1,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "DoNotSchedule",
+                "labelSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/name": "task-engine"
+                  }
+                }
+              }
+            ],
+            "affinity": {
+              "podAntiAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [
+                  {
+                    "labelSelector": {
+                      "matchLabels": {
+                        "app.kubernetes.io/name": "task-engine"
+                      }
+                    },
+                    "topologyKey": "kubernetes.io/hostname"
+                  }
+                ]
+              }
+            },
+            "containers": [
+              {
+                "name": "task-engine",
+                "image": "__IMAGE_REPOSITORY__@__IMAGE_DIGEST__",
+                "imagePullPolicy": "IfNotPresent",
+                "command": [
+                  "/opt/plugins/env/bin/python",
+                  "/opt/plugins/task_engine/run.py"
+                ],
+                "args": [
+                  "--config-dir",
+                  "/var/lib/task-engine/config",
+                  "--instance-id",
+                  "$(POD_NAME)",
+                  "--job-db",
+                  "/var/lib/task-engine/jobs.db",
+                  "--history-db",
+                  "/var/lib/task-engine/run_history.db",
+                  "--log-file",
+                  "/var/log/task-engine/engine.log"
+                ],
+                "ports": [
+                  {
+                    "name": "http",
+                    "containerPort": 8765,
+                    "protocol": "TCP"
+                  },
+                  {
+                    "name": "api",
+                    "containerPort": 8766,
+                    "protocol": "TCP"
+                  }
+                ],
+                "env": [
+                  {
+                    "name": "PYTHONUNBUFFERED",
+                    "value": "1"
+                  },
+                  {
+                    "name": "PYTHONDONTWRITEBYTECODE",
+                    "value": "1"
+                  },
+                  {
+                    "name": "TMPDIR",
+                    "value": "/tmp"
+                  },
+                  {
+                    "name": "POD_NAME",
+                    "valueFrom": {
+                      "fieldRef": {
+                        "fieldPath": "metadata.name"
+                      }
+                    }
+                  },
+                  {
+                    "name": "TASK_ENGINE_AUTH_TOKEN",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "__SECRET_NAME__",
+                        "key": "auth-token"
+                      }
+                    }
+                  },
+                  {
+                    "name": "TASK_ENGINE_REDIS_URL",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "__SECRET_NAME__",
+                        "key": "redis-url"
+                      }
+                    }
+                  }
+                ],
+                "readinessProbe": {
+                  "httpGet": {
+                    "path": "/ready",
+                    "port": 8765,
+                    "scheme": "HTTP"
+                  },
+                  "initialDelaySeconds": 5,
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 2,
+                  "failureThreshold": 3,
+                  "successThreshold": 1
+                },
+                "livenessProbe": {
+                  "httpGet": {
+                    "path": "/health",
+                    "port": 8765,
+                    "scheme": "HTTP"
+                  },
+                  "initialDelaySeconds": 15,
+                  "periodSeconds": 10,
+                  "timeoutSeconds": 2,
+                  "failureThreshold": 3
+                },
+                "startupProbe": {
+                  "httpGet": {
+                    "path": "/health",
+                    "port": 8765,
+                    "scheme": "HTTP"
+                  },
+                  "failureThreshold": 30,
+                  "periodSeconds": 2,
+                  "timeoutSeconds": 2
+                },
+                "resources": {
+                  "requests": {
+                    "cpu": "500m",
+                    "memory": "512Mi"
+                  },
+                  "limits": {
+                    "cpu": "2",
+                    "memory": "2Gi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "volumeMounts": [
+                  {
+                    "name": "config",
+                    "mountPath": "/var/lib/task-engine/config/engine.json",
+                    "subPath": "engine.json",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "data",
+                    "mountPath": "/var/lib/task-engine"
+                  },
+                  {
+                    "name": "logs",
+                    "mountPath": "/var/log/task-engine"
+                  },
+                  {
+                    "name": "tmp",
+                    "mountPath": "/tmp"
+                  }
+                ]
+              }
+            ],
+            "volumes": [
+              {
+                "name": "config",
+                "configMap": {
+                  "name": "__CONFIG_MAP_NAME__"
+                }
+              },
+              {
+                "name": "logs",
+                "emptyDir": {}
+              },
+              {
+                "name": "tmp",
+                "emptyDir": {}
+              }
+            ]
+          }
+        },
+        "volumeClaimTemplates": [
+          {
+            "metadata": {
+              "name": "data"
+            },
+            "spec": {
+              "accessModes": [
+                "ReadWriteOnce"
+              ],
+              "storageClassName": "__STORAGE_CLASS__",
+              "resources": {
+                "requests": {
+                  "storage": "__DATA_SIZE__"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "task-engine-headless",
+        "namespace": "__NAMESPACE__",
+        "labels": {
+          "app.kubernetes.io/name": "task-engine"
+        }
+      },
+      "spec": {
+        "clusterIP": "None",
+        "selector": {
+          "app.kubernetes.io/name": "task-engine"
+        },
+        "ports": [
+          {
+            "name": "http",
+            "port": 8765,
+            "targetPort": "http"
+          },
+          {
+            "name": "api",
+            "port": 8766,
+            "targetPort": "api"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "task-engine",
+        "namespace": "__NAMESPACE__",
+        "labels": {
+          "app.kubernetes.io/name": "task-engine"
+        }
+      },
+      "spec": {
+        "type": "ClusterIP",
+        "selector": {
+          "app.kubernetes.io/name": "task-engine"
+        },
+        "ports": [
+          {
+            "name": "http",
+            "port": 8765,
+            "targetPort": "http"
+          },
+          {
+            "name": "api",
+            "port": 8766,
+            "targetPort": "api"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "policy/v1",
+      "kind": "PodDisruptionBudget",
+      "metadata": {
+        "name": "task-engine",
+        "namespace": "__NAMESPACE__",
+        "labels": {
+          "app.kubernetes.io/name": "task-engine"
+        }
+      },
+      "spec": {
+        "maxUnavailable": 1,
+        "selector": {
+          "matchLabels": {
+            "app.kubernetes.io/name": "task-engine"
+          }
+        }
+      }
+    }
+  ]
+}

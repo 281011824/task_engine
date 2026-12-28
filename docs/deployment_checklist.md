@@ -187,6 +187,97 @@ $PY scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json \
 | 7.3 | 队列兼容 | 回滚后 `GET /api/v1/jobs?limit=5` | schema 自动迁移，无报错 |
 | 7.4 | 回滚触发阈值 | 文档化：`task_ready=0` 或 `error_count` 持续增长 5 分钟 → 立即回滚 | 有人签字确认阈值 |
 | 7.5 | 重启前在途任务已确认 | `curl -s "127.0.0.1:8766/api/v1/jobs?status=running"` | 记录在途数；>0 时确认业务幂等可重跑 |
+| 7.6 | K8s 自动回滚 | 见 §8（`scripts/deploy/rollout_rollback.py`） | 滚动失败/超时/镜像摘要不符自动回滚；回滚也失败时退出码 3 并人工介入 |
+
+---
+
+## 8. K8s 多 AZ 与滚动回滚（H-P1-01 / BATCH-34）
+
+> **架构边界（必须先确认）**：task_engine 的持久队列/台账为**单机单写者 SQLite**，本仓库不提供外部数据库。
+> K8s 清单采用 **StatefulSet**（每个副本独立 PVC，`ReadWriteOnce`，禁止 `ReadWriteMany`/NFS/CIFS），
+> 多副本模式要求启用 Redis 协调（`coordination.enabled=true`）并由协调层 leader/epoch fencing 约束单写者；
+> 本地 SQLite 的 RPO/RTO 仍受 D-P0-01/DR-P0-01 边界约束。没有可用区感知 StorageClass 或真实多 AZ 集群时，
+> **只能声明静态校验/干跑证据，不得声明已完成多 AZ 演练**。
+
+### 8.1 清单渲染（镜像摘要固定）
+
+```bash
+export ENGINE=/opt/plugins/task_engine
+export PY=/opt/plugins/env/bin/python
+export PYTHONPATH=/opt/plugins
+cd $ENGINE
+# 从制品构建流水线取得真实镜像摘要（必须 sha256:<64位小写hex>，禁止可变 tag）
+export IMAGE_DIGEST="sha256:<真实镜像摘要>"
+# 渲染到忽略目录（不入库）；storage-class 必须可用区感知
+$PY scripts/deploy/rollout_rollback.py render \
+  --template scripts/deploy/k8s/task-engine.statefulset.template.json \
+  --image-repository registry.example.com/task-engine \
+  --image-digest "$IMAGE_DIGEST" \
+  --storage-class zone-aware-standard \
+  --namespace task-engine --replicas 3 --zone zone-a \
+  --output task_io_logs/release/k8s-manifest.json
+# 静态字段校验（不依赖 kubectl/集群）
+$PY scripts/deploy/rollout_rollback.py validate \
+  --manifest task_io_logs/release/k8s-manifest.json
+```
+
+通过标准：`render` 拒绝 tag-only/非法/全零摘要与 `<2` 副本、缺失可用区 StorageClass；`validate` 退出码 0。
+清单强制包含：`topologySpreadConstraints`（zone + hostname，`DoNotSchedule`、`maxSkew=1`）、
+required `podAntiAffinity`（hostname）、readiness `/ready` + liveness/startup `/health`、`minReadySeconds`、
+`updateStrategy.rollingUpdate.maxUnavailable=1`、`task-engine/rollout-timeout-seconds=300` 与
+`task-engine/rollback-timeout-seconds=180`、镜像 `repo@sha256:...` 与 `task-engine/image-digest` 注解一致、
+`PodDisruptionBudget.maxUnavailable=1`、非 root/只读根文件系统/无 hostPath/hostNetwork、
+敏感 env 仅 `secretKeyRef`、ConfigMap 中 `auth_token`/`redis_url` 仅 `env:`/`file:` 引用。
+
+### 8.2 集群前置与 Secret（人工/外部）
+
+- 创建外部 Secret（**不得**提交到仓库或写入清单；由 KMS/密钥管理系统或受控 `kubectl create secret generic` 注入）：
+  `task-engine-secrets` 至少包含 `auth-token`（轮换用多行 token ring）与 `redis-url`（密码段由 secret 管理）。
+- 校验条件：集群有 ≥3 个可用区/节点与可用区感知块存储；StorageClass 支持每 Pod 独立 RWO PVC；
+  `kubectl` 与集群凭证由发布/运维负责人持有。无集群时不得跳过此步并声称完成多 AZ。
+- 如集群可用，执行服务端干跑：`kubectl apply --dry-run=server -f task_io_logs/release/k8s-manifest.json`
+  并记录版本、命名空间、输出（真实 CI/集群证据需回写台账）。
+
+### 8.3 滚动发布与自动回滚
+
+```bash
+# 干跑（无集群/预检）：只做静态校验 + 计划命令记录，不触碰集群
+$PY scripts/deploy/rollout_rollback.py rollout \
+  --manifest task_io_logs/release/k8s-manifest.json \
+  --expected-digest "$IMAGE_DIGEST" --dry-run \
+  --evidence task_io_logs/release/rollout_rollback_dry_run.json
+# 真实滚动（有集群）：超时/失败/摘要不符自动 undo 并在回滚超时内验证
+$PY scripts/deploy/rollout_rollback.py rollout \
+  --manifest task_io_logs/release/k8s-manifest.json \
+  --expected-digest "$IMAGE_DIGEST" \
+  --rollout-timeout 300 --rollback-timeout 180 \
+  --evidence task_io_logs/release/rollout_evidence.json
+# 独立手动回滚（同样有超时上限）
+$PY scripts/deploy/rollout_rollback.py rollback \
+  --namespace task-engine --kind statefulset --name task-engine \
+  --timeout 180 --evidence task_io_logs/release/rollback_evidence.json
+```
+
+退出码：`0` 成功/干跑通过；`1` 校验/参数/apply/kubectl 缺失/证据写入失败；`2` 滚动失败（或超时、回滚失败）
+但自动回滚成功；`3` 回滚也失败/超时（**必须人工介入**，不得视为成功）。
+触发自动回滚的条件：`rollout status` 非零或超时、apply 后读取的容器镜像摘要与期望不完全一致；
+回滚命令带 `--timeout=<rollback_timeout>s`，子进程超时上限额外收紧并由脚本强制终止。
+
+### 8.4 本地干跑与真实集群演练步骤（边界声明）
+
+1. **本地可执行（已完成）**：`$PY scripts/drill/rollout_rollback_dry_run.py` → 生成
+   `task_io_logs/release/k8s-manifest.json`（样例摘要仅为静态校验合成，不代表真实镜像）与
+   `task_io_logs/release/rollout_rollback_dry_run.json`（`cluster_touched=false`、`outcome=dry_run_only`、
+   `drill.cluster_available=false`、`drill.real_cluster_validation=not_performed`）。
+2. **真实集群工具链干跑**：上述 `kubectl apply --dry-run=server` + `kubectl auth can-i` 记录。
+3. **真实滚动与失败回滚演练**（需集群）：先发布旧摘要，再发布新摘要；人为使新版本 readiness 失败或注入摘要不符，
+   验证脚本自动 `rollout undo` 且回滚后 `/ready` 恢复 true；记录时间线、事件与证据。
+4. **节点排空/PDB 演练**：`kubectl drain` 验证 PDB `maxUnavailable=1` 与反亲和下不会同时驱逐多个副本。
+5. **多 AZ 验证**：检查 Pod 分布在不同 `topology.kubernetes.io/zone`，并记录 StorageClass 绑定拓扑；
+   未执行前只写“静态校验/干跑完成”，不得写“完成多 AZ 演练”。
+
+> 本地无 `kubectl`/真实集群，BATCH-34 仅交付并验证了渲染、静态校验、干跑证据与回滚执行器（假 kubectl 集成测试
+> 覆盖成功/失败/超时/摘要不符/回滚失败路径）；真实集群执行与现场复核为人工/基础设施门禁。
 
 ---
 
@@ -194,12 +285,13 @@ $PY scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json \
 
 | 维度 | 项数 | PASS | FAIL | 负责人 |
 |---|---|---|---|---|
-| 代码与门禁 | 5 | | | |
+| 代码与门禁 | 10 | | | |
 | 启动与守护 | 7 | | | |
 | 启动后验收 | 5 | | | |
 | 监控与告警 | 5 | | | |
 | 队列与磁盘 | 6 | | | |
 | 安全 | 9 | | | |
+| K8s/AZ 与回滚 | 5 | | | |
 | 回滚 | 4 | | | |
 
 > 任一项 FAIL 不得上线；`⚠️` 类项（依赖外部系统）当日现场执行并留证据。

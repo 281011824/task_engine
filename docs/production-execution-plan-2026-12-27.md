@@ -1,8 +1,8 @@
 # 生产整改后续任务总表与执行节奏（2026-12-27）
 
 > 本文件是《financial-production-guidance.md》的**执行计划附件**，不替代台账；状态与验收结论仍以台账 §0.2 / §5 / §6 为准。
-> 基线：**2026-12-28 BATCH-33 实施后复验**，全量统一质量门禁 **743 passed / 0 skipped**、Ruff lint 通过、**191 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 20 包 sha256 校验与全新 venv `--require-hashes -r requirements.lock` 安装通过；SBOM 20 组件确定性可复算；HTTP 峰值/恢复演练 14/14 项通过（证据 `task_io_logs/drill/http_peak_slo.json`）；`go_readiness.py --json` 经 2026-12-28 用户授权代录后为 `ready=true`（仅材料齐备，真实 CI/现场核查仍需人工确认）。
-> 当前工作树状态：BATCH-30/31/32、2026-12-28 台账更新与 BATCH-33 已获用户授权本地提交（不 push，未改动 `--jobs` 排除边界）；在干净提交上重新生成 SBOM、`artifact.json`（唯一 `artifact_id`）与 detached 签名并完成 `--verify --sbom`/验签，产物在忽略目录 `task_io_logs/release/`（不入库避免摘要自引用，commit/digest/artifact_id 以清单为准）；既有证据清单 17 文件仍绑定 `b8b7178` 且校验通过。
+> 基线：**2026-12-28 BATCH-34 实施后复验**，全量统一质量门禁 **764 passed / 0 skipped**、Ruff lint 通过、**194 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 20 包 sha256 校验与全新 venv `--require-hashes -r requirements.lock` 安装通过；SBOM 20 组件确定性可复算；HTTP 峰值/恢复演练 14/14 项通过（证据 `task_io_logs/drill/http_peak_slo.json`）；`go_readiness.py --json` 经 2026-12-28 用户授权代录后为 `ready=true`（仅材料齐备，真实 CI/现场核查/真实集群仍需人工确认）。
+> 当前工作树状态：BATCH-30/31/32、2026-12-28 台账更新与 BATCH-33 已获用户授权本地提交（`063c60f`，不 push，未改动 `--jobs` 排除边界），并在干净提交上生成 SBOM、`artifact.json`（唯一 `artifact_id`）与 detached 签名且验签/验真通过（产物在忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）；BATCH-34 `H-P1-01` 已获用户 2026-12-28 授权本地提交（不 push），并在干净提交上重新生成 SBOM/`artifact.json`/签名且验签/验真通过（产物、commit/digest/artifact_id 位于忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）；既有证据清单 17 文件仍绑定 `b8b7178` 且校验通过。
 
 ## 1. 分级口径（三维度合并规则）
 
@@ -15,11 +15,11 @@
 
 补充规则：同一任务按“严重度→影响范围→业务优先级”排序；P0/P1 未闭环前，P2/P3 只能在不影响关键路径时并行；所有 `CLOSED-PENDING-REVIEW` 只有按台账 §6.0.1 填齐复核记录后才能转 `CLOSED`；`git_dirty=true` 期间只能复核方法，不能声明发布达标。
 
-## 2. 当前状态快照（BATCH-32 后）
+## 2. 当前状态快照（BATCH-34 后）
 
-- **已完成代码并已按 2026-12-28 授权代录复核**：`Q-P1-03`（生产类型债/制品冻结，BATCH-29）、`Q-P1-04`（Secret 引用/双 token 轮换/生产强制 RBAC，BATCH-30，覆盖 `SEC-P1-01` 与生产 RBAC fail-closed）、`M-P1-04`（订单流消费组安全边界/归档后裁剪/容量告警/指标/演练，BATCH-31）、`PERF-P1-01`（HTTP 并发预算/慢连接限速/健康端点预算/峰值与恢复追峰演练与指标，BATCH-32）、`R-P1-01` 本地范围（锁依赖/SBOM/签名/唯一 `artifact_id`/CI 配置/密钥文档，BATCH-33，仍待同 commit 真实 CI）、`O-P1-02`、`L-P1-03`、`M-P1-03`，以及 BATCH-27 新增 P0 项。
-- **P0 治理项**：`D-P0-01`（RPO=5s/RTO=60s，单机已提交 WAL FULL RPO=0）、`G-01`/`G-02`/`G-03` 与 §6.0.1 已按 2026-12-28 用户授权代录；**真实 CI run、生产密钥注入、掉电注入与现场核查无外部证据，不伪造，仍须责任人发布前确认**。
-- **仍 OPEN/PARTIAL 的 P1 工程项**：`R-P1-01` 本地已完成但为 `CLOSED-PENDING-REVIEW`（待真实 CI 成功与上传签名制品证据）、`H-P1-01`（故障域/镜像摘要/回滚）。
+- **已完成代码并已按 2026-12-28 授权代录复核**：`Q-P1-03`（生产类型债/制品冻结，BATCH-29）、`Q-P1-04`（Secret 引用/双 token 轮换/生产强制 RBAC，BATCH-30，覆盖 `SEC-P1-01` 与生产 RBAC fail-closed）、`M-P1-04`（订单流消费组安全边界/归档后裁剪/容量告警/指标/演练，BATCH-31）、`PERF-P1-01`（HTTP 并发预算/慢连接限速/健康端点预算/峰值与恢复追峰演练与指标，BATCH-32）、`R-P1-01` 本地范围（锁依赖/SBOM/签名/唯一 `artifact_id`/CI 配置/密钥文档，BATCH-33，已提交 `063c60f`，仍待同 commit 真实 CI）、`H-P1-01` 本地范围（K8s 多 AZ StatefulSet 模板/渲染/静态校验、镜像 digest 固定、readiness 门禁、maxUnavailable、PDB、带回滚超时脚本与干跑，BATCH-34，已获授权本地提交并重新冻结，仍待真实集群演练）、`O-P1-02`、`L-P1-03`、`M-P1-03`，以及 BATCH-27 新增 P0 项。
+- **P0 治理项**：`D-P0-01`（RPO=5s/RTO=60s，单机已提交 WAL FULL RPO=0）、`G-01`/`G-02`/`G-03` 与 §6.0.1 已按 2026-12-28 用户授权代录；**真实 CI run、生产密钥注入、掉电注入、现场核查与真实集群多 AZ 演练无外部证据，不伪造，仍须责任人发布前确认**。
+- **仍 OPEN/PARTIAL 的 P1 工程项**：`R-P1-01` 本地已完成但为 `CLOSED-PENDING-REVIEW`（待真实 CI 成功与上传签名制品证据）、`H-P1-01` 本地已完成但为 `CLOSED-PENDING-REVIEW`（BATCH-34，待真实集群干跑/多 AZ/回滚演练与人工复核）。
 - **BATCH-30 边界**：不随包内置 Vault 客户端（`SecretProvider` 协议可注册扩展）；轮换通过 secret 源多行 token ring + RBAC 多 token 引用配合**滚动重启**生效，尚无 SIGHUP 热重载；生产中仍应把 `config/engine.json` 的 `server.auth_token`/`coordination.redis_url` 改为 `env:`/`file:` 引用并单独做轮换演练（见 Q-P2-01）。
 - **BATCH-31 边界**：不自动创建消费组/代替交易网关 ACK，安全裁剪通过 `scripts/order_stream_maintenance.py --prune` 或运行期方法显式触发；归档 Stream 默认不设上限，生产必须配置 `--trading-order-stream-archive-maxlen` 或外部备份保留策略；真实 Redis 演练为 2000 条（0.138s），4h+ 实盘浸泡归 P-03/P-04。
 - **BATCH-32 边界**：演练为真实回环 HTTP/socket + 独立子进程负载，但未接入业务扩展/Redis/RBAC 混合负载（RBAC+审计链由金融场景集成测试单独覆盖）；SLO 阈值（p99≤1000ms、100 并发成功率≥85%、慢连接超时+1.5s 关闭等）为**草案，待业务/技术签字**，签字前不得作为承诺；读超时只约束单次读取，低于超时的缓慢滴流仅受并发预算约束；4h+ 浸泡与 Redis 追峰属 P-03/P-04。
@@ -70,7 +70,7 @@
 | O-P1-01 | 消息控制面未统一接入数据面，聚合可能重复 | P1（S2/I1/B1） | 已完成（M，含回归） | generation + 紧凑 channels，按实例+代际+topic 聚合，旧代际 409，真实 project 挂载验证 | 可观测负责人 | 复核 2026-12-30 | CLOSED（2026-12-28 授权代录复核） |
 | PERF-P1-01 | HTTP 预算/限速/读超时之后**峰值与故障恢复追峰 SLO**、慢连接/长连接压测缺失 | P1（S2/I2/B1） | 已完成代码与证据（M–L，约 3 人日 + SLO 签字会议） | 可复现脚本与脱敏 JSON：20/100 并发、慢连接、认证失败 429、恢复追峰；记录 p50/p99/拒绝率/线程峰值；14/14 项通过（p99 5.4/37.5ms）；阈值经业务/技术签字并回写台账；不达标不得调松阈值；§6.0.1 复核 | 性能/可观测负责人 | SLO 签字与复核 2027-01-06（代码/证据 2026-12-27 已完成） | CLOSED（2026-12-28 授权代录复核） |
 | R-P1-01 | 无锁依赖/SBOM/制品签名；CI 未产唯一签名制品。**2026-12-28 已锁定为 BATCH-33 下一步代码批范围**（§4.5：锁依赖、SBOM、制品签名、唯一制品标识、真实 CI 流水线配置） | P1（S2/I1/B1） | L（6–10 人日，含测试/文档与本地验证） | hash pin 锁文件 + CycloneDX SBOM；`artifact.json` 可验证签名/验签与篡改拒绝；确定性唯一 `artifact_id`；干净提交可复现 `freeze_artifact.py` 摘要；CI 流水线配置锁安装/SBOM/签名/验签/上传；同 commit 真实 CI 成功并上传签名制品；密钥保管/轮换文档；见 §4.5 节点 33-A~33-D | 平台/发布负责人（协办：安全/QA） | 范围锁定 2026-12-28；完成时限 2027-01-08 | **CLOSED-PENDING-REVIEW / BATCH-33（2026-12-28 本地实施，待真实 CI）** |
-| H-P1-01 | 无 AZ 反亲和、镜像摘要验真、滚动失败自动回滚 | P1（S2/I1/B1） | L（5–8 人日） | 可校验 K8s/部署清单：topologySpreadConstraints/反亲和、readiness 门禁、maxUnavailable、镜像 digest 固定、回滚超时脚本与演练步骤；无真实集群时仅声明静态校验/干跑证据 | 基础设施/运维负责人 | 2027-01-12 | **OPEN** |
+| H-P1-01 | 无 AZ 反亲和、镜像摘要验真、滚动失败自动回滚 | P1（S2/I1/B1） | L（5–8 人日） | **BATCH-34 本地已完成（§3.10/§4.6）**：StatefulSet 模板（zone/hostname 反亲和、readiness `/ready`、`maxUnavailable=1`、镜像 `@sha256` 绑定、PDB、每 Pod RWO PVC）、`rollout_rollback.py`（render/validate/rollout/rollback，失败/超时/摘要不符自动回滚，退出码 2/3 fail-loud）、干跑证据与 21 例测试；全量 764 passed/194 文件/生产 mypy 0/0；**未执行真实集群/多 AZ 演练（本机无 kubectl），未伪造；待真实集群演练与发布/运维复核后转 CLOSED**；已获授权本地提交并重新冻结 | 基础设施/运维负责人 | 2027-01-12 | **CLOSED-PENDING-REVIEW / BATCH-34（2026-12-28 本地静态/干跑完成，待真实集群）** |
 | Q-P2-01 | 生产配置模板仍可写明文 secret；缺真实轮换演练 | P2（S3/I2/B2） | M（2–3 人日） | 生产模板全用 `env:`/`file:` 引用；secret 文件权限 0640/0600 检查；双 token 灰度滚动与旧 token 失效演练证据（含 RBAC 多引用） | 安全负责人 | 2027-01-15 | **OPEN** |
 | E-02/E-03 | Redis 版本标准未统一（6.0 vs 7.2）；POSIX/cwd 相对路径未启动校验 | P2（S3/I2/B2） | S–M（1–2 人日） | 部署基线声明 Redis 7.2（保留 6.0 回退路径）；启动/文档校验 cwd、绝对路径与 POSIX 限制并给明确报错 | 平台/发布负责人 | 2027-01-09 | **OPEN** |
 | C-03 | ProcessService 退避窗口崩溃循环可无限重启 | P2（S3/I3/B2） | M（2–3 人日） | 时间窗口内最多 N 次 + 总预算，超限停止并告警；补崩溃循环测试 | 核心研发负责人 | 2027-01-16 | **OPEN** |
@@ -106,7 +106,7 @@
 | A-04 / P-02 | O-P1-02（CLOSED-PENDING-REVIEW） |
 | A-05 | L-P1-03（CLOSED-PENDING-REVIEW） |
 | A-06 | A-06（OPEN） |
-| A-07 | H-P1-01（OPEN）/ DR-P0-01（CLOSED-PENDING-REVIEW） |
+| A-07 | H-P1-01（CLOSED-PENDING-REVIEW / BATCH-34 本地完成，待真实集群）/ DR-P0-01（CLOSED-PENDING-REVIEW） |
 | M-01 / M-02 / M-03 / M-05 | M-P0-04（CLOSED-PENDING-REVIEW） |
 | M-04 | M-P0-05（CLOSED-PENDING-REVIEW） |
 | M-06 / M-08 | M-06/M-08（OPEN） |
@@ -120,7 +120,7 @@
 | E-01 / E-06 | R-P1-01（OPEN）/ G-03（阻塞待授权）/ Q-P1-03（CLOSED-PENDING-REVIEW） |
 | E-02 / E-03 | E-02/E-03（OPEN） |
 | E-04 / S-04 / S-05 | Q-P1-04 / SEC-P1-01（CLOSED-PENDING-REVIEW）+ Q-P2-01（OPEN）+ Q-P3-01（OPEN） |
-| E-05 | H-P1-01（OPEN） |
+| E-05 | H-P1-01（CLOSED-PENDING-REVIEW / BATCH-34 本地完成，待真实集群） |
 | R-02 | M-P0-04 / F-P0-03（CLOSED-PENDING-REVIEW） |
 | R-03 | L-P0-03（CLOSED-PENDING-REVIEW） |
 | R-06 | R-06（OPEN） |
@@ -145,7 +145,7 @@
 | M-P1-04 | S2/I2/B1 | 订单流默认无 MAXLEN（`business/trading/executor.py:54,247`），BATCH-31 已补消费组安全边界/归档裁剪/容量告警；剩余需人工复核，且长跑浸泡归 P-03/P-04 | 已实现 `business/trading/order_stream.py`：跨消费组最小安全边界（最早 PENDING 或 last-delivered-id）、无消费组/状态不可判定/归档失败 fail-closed、先归档后精确 `XDEL`、dry-run；`/state.order_stream` 与 `/metrics` 暴露长度/最老消息年龄/PENDING/内存/归档长度/告警（含 `maxmemory-policy != noeviction` critical）；CLI 参数、运维脚本与 2000 条真实 Redis 演练（1999 归档/裁剪、锚点 1、PENDING 0）；`tests/test_order_stream_retention.py` 6 例；部署要求已写入台账 §6.27/§0.4 与部署清单 | 交易研发负责人（协办：平台/安全） | 复核 2026-12-30（原时限 2027-01-05） | **CLOSED（2026-12-28 授权代录复核）** |
 | PERF-P1-01 | S2/I2/B1 | HTTP 预算/限速/读超时已完成（BATCH-28）；BATCH-32 补齐健康端点预算、并发/过载指标、峰值与恢复追峰压测及证据（14/14 项通过）；剩余 SLO 阈值业务/技术签字与 §6.0.1 人工复核 | 可复现脚本 `scripts/drill/http_peak_slo.py` 与脱敏 JSON：20/100 并发、慢连接、认证失败 429、恢复追峰；记录 p50/p99/拒绝率/线程峰值；SLO 阈值经业务/技术签字并回写台账；阈值不达标不得调阈值消除；见台账 §6.28 | 性能/可观测负责人（协办：平台/QA） | SLO 签字+复核 2027-01-06（代码/证据 2026-12-27 已完成） | **CLOSED（2026-12-28 授权代录复核）** |
 | R-P1-01 | S2/I1/B1 | 无锁依赖/SBOM/制品签名；`requirements-optional.txt` 为版本区间，CI 未产唯一签名制品。**已锁定为 BATCH-33 下一步代码批**，范围与交付/验证节点见 §4.5 | §4.5 节点 33-A~33-D：hash pin 锁文件（`requirements.lock`）+ CycloneDX 风格 SBOM；`artifact.json` 可验证签名/验签与篡改拒绝；确定性唯一 `artifact_id`；干净提交可复现 `freeze_artifact.py` 摘要；CI 流水线配置锁安装/SBOM/签名/验签/上传；同 commit 真实 CI 成功并上传签名制品；发布文档写明密钥保管与轮换 | 平台/发布负责人（协办：安全/QA） | 范围锁定 2026-12-28；完成时限 2027-01-08 | **CLOSED-PENDING-REVIEW / BATCH-33（2026-12-28 本地实施，待真实 CI）** |
-| H-P1-01 | S2/I1/B1 | 无 AZ 反亲和、镜像摘要验真、滚动失败自动回滚 | 提供可校验的 K8s/部署清单：topologySpreadConstraints/反亲和、readiness 门禁、maxUnavailable、镜像 digest 固定、回滚超时脚本与演练步骤；无真实集群时只可声明静态校验/干跑证据，不得声称完成多 AZ 演练 | 基础设施/运维负责人（协办：发布负责人） | 2027-01-12 | **OPEN** |
+| H-P1-01 | S2/I1/B1 | 无 AZ 反亲和、镜像摘要验真、滚动失败自动回滚 | 提供可校验的 K8s/部署清单：topologySpreadConstraints/反亲和、readiness 门禁、maxUnavailable、镜像 digest 固定、回滚超时脚本与演练步骤；无真实集群时只可声明静态校验/干跑证据，不得声称完成多 AZ 演练。**BATCH-34 本地已交付模板/渲染/静态校验/带回滚超时脚本/干跑证据与 21 例测试；未执行真实集群演练，未伪造；需真实集群 `kubectl apply --dry-run=server`、滚动失败回滚、PDB/节点排空与跨 AZ 验证后复核转 CLOSED** | 基础设施/运维负责人（协办：发布负责人） | 2027-01-12 | **CLOSED-PENDING-REVIEW / BATCH-34（2026-12-28 本地静态/干跑完成，待真实集群）** |
 
 ### 3.3 P2 持续质量改进（含 BATCH-30 新发现）
 
@@ -233,6 +233,12 @@
 - **授权代录（项目负责人授权，AI 未独立判定）**：`docs/go-approval.json` 13 字段（decision=GO、approver=项目负责人（用户；授权代录）、approved_at=2026-12-28、evidence_commit=`b8b71786182262dea0dd051c5b7573b3b1412671`、阈值 582.0/10.0/10.0/60.0/5.0、owners 发布/运维值班）；§6.0.1 23 项复核记录；`D-P0-01` RPO=5s/RTO=60s；`G-02` 保留 24 个月/对象存储合规锁不可变副本/销毁业务+合规双人书面审批并写审计链；`R-06` 接受 NORMAL 为非受理凭证；`S-07/S-08` 可信内网/VPN/防火墙边界与密钥 90 天轮换/双人保管制度条款。全部注明代录限制。
 - **G-03**：用户授权本地提交（不 push）后，在干净提交上生成 `sbom.cdx.json`、带唯一 `artifact_id` 的 `artifact.json` 与 `artifact.json.sig` 并完成验签/验真；产物位于忽略目录 `task_io_logs/release/`（不入库避免摘要自引用，commit/digest/artifact_id 以清单为准）；`go_readiness.py --json` 为 `ready=true`（仅材料齐备，真实 CI/现场核查仍未伪造、待人工补齐）。
 
+### 3.10 BATCH-34 实施记录（H-P1-01，2026-12-28）
+
+- **范围**：按用户 2026-12-28 确认“保持门禁、`py.typed` 不加、启动 BATCH-34 `H-P1-01`”实施本地静态/干跑范围：K8s 多 AZ StatefulSet 模板、镜像 digest 固定与摘要注解绑定、zone/hostname 反亲和、readiness `/ready` 门禁、`maxUnavailable=1`、PDB、每 Pod RWO PVC（禁 RWX/NFS）、ConfigMap 仅 env 引用、非 root/只读根/无 hostPath；渲染/静态校验/滚动失败自动回滚脚本（退出码 0/1/2/3，回滚超时上限）；本地干跑证据；`tests/test_deployment_rollout.py` 21 例；`docs/deployment_checklist.md` §8。
+- **验证**：全量门禁 **764 passed / 0 skipped**、**194 文件**格式、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件；干跑 `outcome=dry_run_only`、`cluster_touched=false`、rollback 超时 180s；真实子进程超时限制与假 kubectl 成功/失败/超时/摘要不符/回滚失败路径通过。
+- **边界**：本机无 kubectl/真实集群，未执行 `kubectl apply --dry-run=server`、真实多 AZ/滚动回滚/PDB 排空演练，未伪造；`H-P1-01` 保持 `CLOSED-PENDING-REVIEW`；BATCH-34 已获用户 2026-12-28 授权本地提交（不 push），并在干净提交上重新生成 SBOM/制品/签名且验签/验真通过（产物位于忽略目录 `task_io_logs/release/`）。
+
 ## 4. 执行顺序与迭代节奏
 
 ### 4.1 严格优先级顺序
@@ -250,7 +256,7 @@
 | BATCH-31 | 2026-12-27（已完成） | M-P1-04 订单流保留/归档/容量监控；并行为 G-03 重新冻结/G-01 首批复核 | 交易研发负责人 + 发布 | 726 passed；订单流 6 例 + 2000 条真实 Redis 演练；质量门禁全绿；文档/台账同步；待复核 |
 | BATCH-32 | 2026-12-27（本次提前执行，原窗口 12-30~01-02；代码/证据已完成） | PERF-P1-01 健康端点预算/并发过载指标/峰值与恢复追峰演练；并行为 G-01/G-02 签字 | 性能负责人 + 业务 | 736 passed；**14/14 SLO 检查通过**；HTTP 证据 JSON + manifest 17 文件校验通过；质量门禁全绿；待 SLO 签字与人工复核 |
 | BATCH-33 | 2027-01-03 ~ 01-05（**2026-12-28 本地实施完成，见 §4.5/§3.9**） | **R-P1-01 供应链与制品治理**：hash pin 锁依赖（`requirements.lock`）、CycloneDX 风格 SBOM、制品签名/验签（`scripts/sign_artifact.py`）、唯一制品标识（`artifact_id`）、真实 CI 流水线配置与签名制品上传、密钥保管/轮换文档、测试与全量门禁 | 平台/发布负责人（协办：安全/QA） | 本地 33-A~33-D 全部通过（锁安装/SBOM/签名正反例/唯一 ID/CI 配置/文档/743 passed/干净 commit 冻结签名）；同 commit 真实 CI 成功并上传签名制品由平台/安全负责人执行后回写；未取得真实 CI 证据前保持 `CLOSED-PENDING-REVIEW` |
-| BATCH-34 | 2027-01-06 ~ 01-08 | H-P1-01 AZ 反亲和/镜像摘要/回滚脚本与演练 | 基础设施/运维 | 清单可校验；干跑/演练证据与边界声明 |
+| BATCH-34 | 2027-01-06 ~ 01-08（**2026-12-28 本地实施完成，见 §3.10/§4.6**） | H-P1-01 AZ 反亲和/镜像摘要/回滚脚本与演练 | 基础设施/运维 | 本地：清单静态校验/干跑证据/回滚脚本测试通过；真实集群：`kubectl apply --dry-run=server`、滚动失败回滚、PDB/AZ 演练与边界声明（未执行，人工门禁） |
 | BATCH-35 | 2027-01-09 ~ 01-12 | E-02/E-03、A-06、R-06、C-03 | 平台/核心研发 | 新增限制/测试/签核完成；全量门禁 |
 | BATCH-36 | 2027-01-13 ~ 01-15 | Q-P2-01 生产模板+轮换演练、C-04/F-05 | 安全/平台/核心 | 模板改用 secret 引用；轮换演练证据；租约测试 |
 | BATCH-37 | 2027-01-16 ~ 01-22 | P-03/P-04 JobQueue 基线 + 4h soak + Redis 追峰；F-04/P-05 | 性能/平台 | 新基线记录；4h 无泄漏证据；补偿契约文档 |
@@ -272,7 +278,7 @@
 | 阶段 0：治理门禁（并行，人工） | 2026-12-28 已授权本地提交并冻结新清单；`go-approval.json` 13 字段、§6.0.1 23 项、D-P0-01/G-02/R-06/S-07/S-08 按推荐值授权代录；真实 CI run、掉电注入与现场核查待人工 | `freeze_artifact.py --verify --sbom`；`go_readiness.py --json`；§6.0.1 无占位 | 材料齐备 `ready=true`；真实 CI/现场证据仍须责任人补齐，未补齐前整体保持 NO-GO |
 | 阶段 1：BATCH-32 PERF-P1-01（代码/证据已完成，2026-12-27） | `network/http/bounded_server.py`、`api_server.py`/`health.py` 预算与统计、`/metrics` HTTP 指标、`scripts/drill/http_peak_slo.py`、`tests/test_http_peak_slo.py` 9 例 + `test_drill_scripts.py` 冒烟、证据 `task_io_logs/drill/http_peak_slo.json`（sha256 `71a11e70ac33…`） | 单元：百分位/SLO 评估失败显式；集成：健康/控制面 503 预算、慢连接超时释放、429 锁定与恢复；金融场景：RBAC 并发读 60/60 + 审计链完整；演练：20/100 并发、慢连接、429、恢复 14/14；全量门禁 736 passed / 187 文件 / 生产 mypy 125 checked | 代码与证据已过门禁；**SLO 阈值业务/技术签字 + §6.0.1 复核**后转 CLOSED |
 | 阶段 2：BATCH-33 R-P1-01（**2026-12-28 本地实施完成，见 §4.5/§3.9**） | `requirements.lock`（hash pin）+ `scripts/dependency_lock.py`；`scripts/generate_sbom.py` + CycloneDX SBOM；`scripts/sign_artifact.py sign/verify`；`scripts/freeze_artifact.py` 唯一 `artifact_id`；`.github/workflows/audit-gate.yml` 接入锁安装/SBOM/签名/验签/上传；发布密钥保管/轮换文档；`tests/test_release_supply_chain.py` | 全新 venv `pip install --require-hashes -r requirements.lock`；SBOM 确定性/schema 校验；签名正例 + 篡改/错钥匙反例；干净提交连续两次 `freeze_artifact.py` 产生相同 `artifact_id` 且 `--verify` 通过；CI 配置静态断言；`quality_gate.py` 零 skip；同 commit 真实 CI run URL 与签名制品下载验签记录 | 本地代码/测试/门禁/冻结与签名验真已通过（743 passed、全新 venv 锁安装、SBOM 复算、openssl 正反例、`artifact_id` 确定性与 `--verify --sbom`），保持 `CLOSED-PENDING-REVIEW`；取得同 commit 真实 CI 成功 + 签名制品上传下载验签 + 安全/发布负责人复核后才可转 `CLOSED`；真实 CI 运行与密钥注入为人工/平台外部节点（联动 G-01/G-03） |
-| 阶段 3：BATCH-34 H-P1-01 | K8s/部署清单（topologySpreadConstraints/反亲和、readiness、maxUnavailable、镜像 digest 固定）、回滚超时脚本、干跑/演练步骤与边界声明 | `kubectl apply --dry-run=server` 或等价静态校验；清单字段测试；回滚脚本干跑记录 | 无真实集群时只接受静态/干跑证据，不得声称完成多 AZ 演练 |
+| 阶段 3：BATCH-34 H-P1-01（**本地完成，待真实集群**） | K8s/部署清单（topologySpreadConstraints/反亲和、readiness、maxUnavailable、镜像 digest 固定）、回滚超时脚本、干跑/演练步骤与边界声明 | 本地等价静态校验（`rollout_rollback.py validate`）与干跑记录（`task_io_logs/release/rollout_rollback_dry_run.json`，`cluster_touched=false`）、21 例回归；真实集群 `kubectl apply --dry-run=server`/滚动失败回滚/PDB/AZ 演练待人工 | 无真实集群时只接受静态/干跑证据，不得声称完成多 AZ 演练；BATCH-34 已获授权本地提交并重新冻结 |
 | 阶段 4：BATCH-35~38 P2 | E-02/E-03、A-06、R-06、C-03、Q-P2-01、C-04/F-05、P-03/P-04（含 4h soak）、F-04/P-05、F-06、M-06/M-08、O-01、S-07/S-08 | 每项新增失败路径/边界回归；4h soak 指标（RSS/fd/DB/延迟）；Redis 故障恢复追峰；全量门禁零 skip | 每项按 §3.0 验收标准与责任人结论关闭 |
 | 阶段 5：BATCH-39+ P3 | Q-P3-01、M-01~M-05 | 文档/类型覆盖检查；`doctor` 自检回归；季度演练证据；容量看板评审 | 纳入排期并留记录，不阻塞发布 |
 
@@ -308,11 +314,19 @@
 
 **前置依赖与责任**：`G-03` 授权提交（否则无法在干净 commit 生成可复现制品与真实 CI 证据）、`G-01` 真实 CI/复核流程配合；平台/发布负责人主办，安全/QA 协办。
 
+### 4.6 BATCH-34 范围、验证与边界（H-P1-01，2026-12-28 本地完成）
+
+- **包含**：`scripts/deploy/k8s/task-engine.statefulset.template.json`；`scripts/deploy/rollout_rollback.py`（`render`/`validate`/`rollout`/`rollback`）；`scripts/drill/rollout_rollback_dry_run.py`；`tests/test_deployment_rollout.py`；部署清单 §8 与台账/审核/README 同步。
+- **不包含/外部人工门禁**：不构建镜像、不提供真实镜像摘要（由构建流水线给出 `sha256:<64hex>`）；不提供真实集群/可用区感知 StorageClass/多 AZ 拓扑；不执行真实 `kubectl apply --dry-run=server`、滚动/回滚、PDB/节点排空与跨 AZ 演练；真实集群证据取得前 `H-P1-01` 仅 `CLOSED-PENDING-REVIEW`，不得声称完成多 AZ 演练。
+- **架构边界**：持久队列/台账为单机单写者 SQLite；模板采用 StatefulSet 每 Pod 独立 RWO PVC、禁止 RWX/NFS，多副本依赖 Redis 协调 leader/epoch fencing；本地 SQLite RPO/RTO 仍受 D-P0-01/DR-P0-01 边界约束。
+- **验证命令**：`$PY scripts/deploy/rollout_rollback.py render --image-repository ... --image-digest sha256:<真实摘要> --storage-class zone-aware-standard --output task_io_logs/release/k8s-manifest.json`；`validate --manifest ...`；`rollout --manifest ... --dry-run --evidence ...`；`$PY scripts/drill/rollout_rollback_dry_run.py`；全量 `quality_gate.py`（764 passed）。
+
 ## 5. 验证命令与完成定义（DoD）
 
 - 统一质量门禁：`PYTHONPATH=/opt/plugins TASK_ENGINE_TEST_REDIS_URL="redis://:<pwd>@127.0.0.1:6379/2" ./env/bin/python task_engine/scripts/quality_gate.py`（Ruff lint/format、core+生产 mypy 0、audit mypy、全量 pytest、禁止金融 skip）。
 - HTTP 峰值/恢复演练：`./env/bin/python task_engine/scripts/drill/http_peak_slo.py --output task_io_logs/drill/http_peak_slo.json`（14/14 项通过；阈值需签字，失败不得调松）。
 - 证据清单：`./env/bin/python task_engine/scripts/drill/evidence_manifest.py --dir task_io_logs/drill` 与 `--verify`。
 - 制品冻结/验真（BATCH-33）：`./env/bin/python scripts/generate_sbom.py --commit $(git rev-parse HEAD)`；`./env/bin/python scripts/freeze_artifact.py --sbom task_io_logs/release/sbom.cdx.json`；`./env/bin/python scripts/freeze_artifact.py --verify task_io_logs/release/artifact.json --sbom task_io_logs/release/sbom.cdx.json`；`./env/bin/python scripts/sign_artifact.py verify --artifact ... --sbom ... --signature ... --public-key ...`。
+- 部署清单/回滚（BATCH-34）：`./env/bin/python scripts/deploy/rollout_rollback.py validate --manifest task_io_logs/release/k8s-manifest.json`；`./env/bin/python scripts/drill/rollout_rollback_dry_run.py`；真实集群前不得声称完成多 AZ 演练。
 - 准入门禁与转交核验：`./env/bin/python task_engine/scripts/drill/go_readiness.py --json`（2026-12-28 授权代录后预期 `ready=true`：P0 全 CLOSED、§6.0.1 已填、签字字段齐备、manifest 校验通过；仅材料齐备，真实 CI/现场核查仍须人工确认）。
 - 每项任务 DoD：代码/配置/文档已合并于目标提交；回归覆盖失败路径与边界；实测证据（日志/JSON/命令输出）留存；非纯代码任务需责任人书面结论；P0/P1 需人工复核记录；无未声明 skip。
