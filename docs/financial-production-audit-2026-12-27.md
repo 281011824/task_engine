@@ -582,3 +582,9 @@
 - **R11 调整**：平台锁适配/Windows CI、Redis Stream 共享内核、API handler 拆分、worker inflight、批处理 map_collect、SQLite 环境化基线、py3.10 UTC、video opt-in、URL/SQL 安全、告警 validator、测试口径汇总及路线图边界已落地；详见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`。
 - **P-06 进度**：连接速率限制（token bucket/429/env 配置/真实 socket 测试）完成并提交 `8283832`；剩余总请求 deadline 缓慢滴流驱逐与部署文档默认值，完成时限 2027-02-05，状态 `IN PROGRESS`。
 - **台账对齐**：`docs/financial-production-guidance.md`、`docs/production-execution-plan-2026-12-27.md`、`docs/BATCH40_ROADMAP.md` 已同步最新提交/验证口径；外部 CI/Windows runner/promtool/集群/掉电/现场证据仍 `BLOCKED-EXTERNAL`，整体仍 **NO-GO**。
+
+## 21. R12 P0/P1 质量修复、F-06 硬超时与 NO-GO 差距（2026-12-29）
+
+- **已提交**：`132886d`（R12 P0/P1：RunHistoryStore 生命周期、生产 assert 清除、file_io 规范化、window_ledger limit/SQL 静态化、Redis 探针收窄、日志工厂锁）与 `6da738b`（F-06：JobRunner per-job timeout、取消事件、late result 忽略、API timeout stats、`TASK_ENGINE_JOB_TIMEOUT_SECONDS`）。本地 `main` 领先 `origin/main` 2 个提交；制品仍绑定 BATCH-38，待授权推送/重冻结。
+- **验证**：全量质量门禁 **1012 passed / 0 skipped / 245 文件**，Ruff lint/format、core/生产 mypy 0、audit mypy 8 文件通过。
+- **NO-GO 差距**：内部剩余 8 项：`P-06`（IN PROGRESS，剩总 deadline）＋`M-P2-02`、`Q-P3-01`、`M-01~M-05`（OPEN）；其余为 `CLOSED-PENDING-REVIEW` 与外部证据/人工签核（真实 CI/Windows/promtool、真实集群、掉电/WORM/NNG、Redis 7.2/旋转/4h soak/混合负载、告警阈值签字）。未齐备前整体保持 **NO-GO**。
