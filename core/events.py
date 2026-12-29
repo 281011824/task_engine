@@ -21,6 +21,8 @@ from task_engine.common.timeutils import utc_ms_now
 
 @dataclass(frozen=True)
 class Event:
+    """事件总线中的单条有序事件（topic + 单调 seq + payload）。"""
+
     topic: str
     seq: int
     payload: dict[str, Any]
@@ -30,6 +32,8 @@ class Event:
 
 @dataclass(frozen=True)
 class Gap:
+    """订阅端可见的序号缺口，用于显式暴露环形缓冲丢弃而非静默跳过。"""
+
     topic: str
     from_seq: int
     to_seq: int
@@ -37,6 +41,8 @@ class Gap:
 
 @dataclass
 class Batch:
+    """一次拉取返回的事件、缺口与按 topic 统计的丢弃计数。"""
+
     events: list[Event] = field(default_factory=list)
     gaps: list[Gap] = field(default_factory=list)
     dropped: dict[str, int] = field(default_factory=dict)
@@ -164,6 +170,8 @@ class Subscription:
 
 
 class EventBus:
+    """进程内线程安全发布/订阅总线，按 topic 维护 seq 与环形缓冲。"""
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._topics: dict[str, Topic] = {}

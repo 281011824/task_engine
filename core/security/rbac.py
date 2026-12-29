@@ -85,6 +85,8 @@ class Principal:
 
 @dataclass(frozen=True)
 class Decision:
+    """RBAC 动作判决：是否允许、动作名与所需最低角色。"""
+
     allowed: bool
     action: str
     required_role: str

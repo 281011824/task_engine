@@ -27,10 +27,13 @@ APIServer 会把它映射为 HTTP 400，而不是等到运行期才炸。
 
 from __future__ import annotations
 
+import logging
 import types
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, Union, get_args, get_origin, get_type_hints
+
+logger = logging.getLogger(__name__)
 
 
 class ParamContractError(ValueError):
@@ -72,6 +75,11 @@ def _check_type(name: str, value: Any, expected: Any) -> Any:
             try:
                 return _check_type(name, value, option)
             except ParamContractError:
+                logger.debug(
+                    "params: value for %s does not match union member %s; try next",
+                    name,
+                    option,
+                )
                 continue
         raise ParamContractError(
             f"parameter '{name}' must be {_type_name(expected)}, "

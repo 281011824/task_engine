@@ -160,6 +160,7 @@ class WorkerProcess:
                 return None
             return ticks / sysconf("SC_CLK_TCK")
         except (OSError, IndexError, ValueError):
+            logger.debug("worker: cannot sample cpu seconds for pid=%s", pid)
             return None
 
     def alive_names(self) -> list[str]:
@@ -408,6 +409,7 @@ class WorkerProcess:
                     continue
                 message = conn.recv()
             except (EOFError, OSError):
+                logger.debug("worker: parent connection closed while reading")
                 return
             self._handle_message(message)
 
@@ -457,7 +459,7 @@ def _build_deps() -> dict[str, Any]:
 
         deps["weather_api"] = _MockWeatherAPI()
     except ImportError:
-        pass
+        logger.debug("worker: optional weather mock unavailable, skip")
     return deps
 
 

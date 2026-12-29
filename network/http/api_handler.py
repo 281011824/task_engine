@@ -15,7 +15,10 @@ from task_engine.common.logging_utils import (
     bind_log_context,
     normalize_request_id,
 )
-from task_engine.core.security.secrets import token_matches
+from task_engine.core.security.secrets import (
+    record_old_token_rejection,
+    token_matches,
+)
 from task_engine.network.http.api_routes import build_routes, match_route
 from task_engine.network.http.handlers import resolve_task_level as _resolve_task_level
 
@@ -147,6 +150,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 method != "GET" or path.startswith("/api/v1/")
             ) and not self._is_authenticated():
                 self._api._auth_limiter.record_failure(client_ip)
+                record_old_token_rejection()
                 self._send_auth_required()
                 return False
             self._api._auth_limiter.record_success(client_ip)
@@ -163,6 +167,7 @@ class APIHandler(BaseHTTPRequestHandler):
             return True
         if decision.status == 401:
             self._api._auth_limiter.record_failure(client_ip)
+            record_old_token_rejection()
             self._send_auth_required()
         else:
             self._api._auth_limiter.record_success(client_ip)
@@ -214,6 +219,7 @@ class APIHandler(BaseHTTPRequestHandler):
         try:
             length = int(raw)
         except ValueError:
+            logger.debug("api: invalid Content-Length header %r", raw)
             return None
         if length < 0:
             return None
@@ -688,107 +694,98 @@ class APIHandler(BaseHTTPRequestHandler):
     def _post_service_control(self, path: str) -> None:
         if path.startswith("/api/v1/services/"):
             rest = path[len("/api/v1/services/") :]
-            # 协调模式：pause/resume 仅作用于本机实例；terminate 写全局 stopped
-            if self._api._coordination:
-                for _act in ("/terminate", "/pause", "/resume"):
-                    if rest.endswith(_act):
-                        _name = rest[: -len(_act)]
-                        if _act == "/terminate":
-                            self._api._handle_delete_service_coord(self, _name)
-                            return
-                        _agent = self._api._agent
-                        if _agent is None:
-                            self._send_json(
-                                501,
-                                {"error": "agent not available on this instance"},
-                            )
-                            return
-                        _ok = (
-                            _agent.pause_task(_name)
-                            if _act == "/pause"
-                            else _agent.resume_task(_name)
-                        )
-                        if not _ok:
-                            self._send_json(
-                                404,
-                                {
-                                    "error": "task not running on this instance",
-                                    "name": _name,
-                                    "hint": "it may be assigned to another instance; check GET /api/v1/services/{name}",
-                                },
-                            )
-                        else:
-                            self._send_json(
-                                200,
-                                {
-                                    "status": "paused"
-                                    if _act == "/pause"
-                                    else "running",
-                                    "name": _name,
-                                    "instance_id": self._api._instance_id,
-                                },
-                            )
-                        return
+            if self._api._coordination and self._post_service_control_coord(rest):
+                return
             if rest.endswith("/pause"):
-                name = rest[: -len("/pause")]
-                svc = self._api._find_service(name)
-                if svc is None:
-                    self._send_json(404, {"error": "service not found", "name": name})
-                else:
-                    svc.pause()
-                    self._send_json(
-                        200,
-                        {
-                            "status": "paused",
-                            "name": name,
-                            "snapshot": svc.snapshot(),
-                        },
-                    )
+                self._local_service_toggle(rest[: -len("/pause")], pause=True)
                 return
-            elif rest.endswith("/resume"):
-                name = rest[: -len("/resume")]
-                svc = self._api._find_service(name)
-                if svc is None:
-                    self._send_json(404, {"error": "service not found", "name": name})
-                else:
-                    svc.resume()
-                    self._send_json(
-                        200,
-                        {
-                            "status": "running",
-                            "name": name,
-                            "snapshot": svc.snapshot(),
-                        },
-                    )
+            if rest.endswith("/resume"):
+                self._local_service_toggle(rest[: -len("/resume")], pause=False)
                 return
-            elif rest.endswith("/terminate"):
-                name = rest[: -len("/terminate")]
-                svc = self._api._find_service(name)
-                if svc is None:
-                    self._send_json(404, {"error": "service not found", "name": name})
-                    return
-                # 先停止并确认线程真正退出，再摘表：stop 超时后旧线程仍在跑，
-                # 不能返回 terminated 让运维误以为交易/任务已停，也不能隐藏它。
-                svc.stop()
-                if svc.alive:
-                    self._send_json(
-                        409,
-                        {
-                            "error": "service still running after stop timeout",
-                            "name": name,
-                            "alive": True,
-                            "status": "stop_timeout",
-                        },
-                    )
-                    return
-                with self._api._list_lock:  # AF-01 fix
-                    if svc in self._api._services:
-                        self._api._services.remove(svc)
-                self._send_json(200, {"status": "terminated", "name": name})
+            if rest.endswith("/terminate"):
+                self._local_service_terminate(rest[: -len("/terminate")])
                 return
-
-        # POST /api/v1/discover → 立即扫描任务目录（无需 body）
         self._send_json(404, {"error": "not found", "path": path})
+
+    def _post_service_control_coord(self, rest: str) -> bool:
+        """协调模式：pause/resume 仅作用于本机实例；terminate 写全局 stopped。"""
+        for action in ("/terminate", "/pause", "/resume"):
+            if not rest.endswith(action):
+                continue
+            name = rest[: -len(action)]
+            if action == "/terminate":
+                self._api._handle_delete_service_coord(self, name)
+                return True
+            self._coord_toggle_service(name, pause=action == "/pause")
+            return True
+        return False
+
+    def _coord_toggle_service(self, name: str, *, pause: bool) -> None:
+        agent = self._api._agent
+        if agent is None:
+            self._send_json(501, {"error": "agent not available on this instance"})
+            return
+        ok = agent.pause_task(name) if pause else agent.resume_task(name)
+        if not ok:
+            self._send_json(
+                404,
+                {
+                    "error": "task not running on this instance",
+                    "name": name,
+                    "hint": "it may be assigned to another instance; check GET /api/v1/services/{name}",
+                },
+            )
+            return
+        self._send_json(
+            200,
+            {
+                "status": "paused" if pause else "running",
+                "name": name,
+                "instance_id": self._api._instance_id,
+            },
+        )
+
+    def _local_service_toggle(self, name: str, *, pause: bool) -> None:
+        svc = self._api._find_service(name)
+        if svc is None:
+            self._send_json(404, {"error": "service not found", "name": name})
+            return
+        if pause:
+            svc.pause()
+        else:
+            svc.resume()
+        self._send_json(
+            200,
+            {
+                "status": "paused" if pause else "running",
+                "name": name,
+                "snapshot": svc.snapshot(),
+            },
+        )
+
+    def _local_service_terminate(self, name: str) -> None:
+        svc = self._api._find_service(name)
+        if svc is None:
+            self._send_json(404, {"error": "service not found", "name": name})
+            return
+        # 先停止并确认线程真正退出，再摘表：stop 超时后旧线程仍在跑，
+        # 不能返回 terminated 让运维误以为交易/任务已停，也不能隐藏它。
+        svc.stop()
+        if svc.alive:
+            self._send_json(
+                409,
+                {
+                    "error": "service still running after stop timeout",
+                    "name": name,
+                    "alive": True,
+                    "status": "stop_timeout",
+                },
+            )
+            return
+        with self._api._list_lock:  # AF-01 fix
+            if svc in self._api._services:
+                self._api._services.remove(svc)
+        self._send_json(200, {"status": "terminated", "name": name})
 
     def _post_discover(self, path: str) -> None:
         if path == "/api/v1/discover":

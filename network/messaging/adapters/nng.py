@@ -73,6 +73,8 @@ def _decode_transport_payload(topic: str, envelope: Any) -> Message:
 
 
 class TransportSubscription:
+    """NNG 订阅包装：把底层 transport 的 recv 适配为总线 Subscription。"""
+
     def __init__(
         self, topic: str, transport: Transport, *, protocol: str = PROTOCOL_JSON
     ) -> None:
@@ -168,6 +170,8 @@ class TransportSubscription:
 
 
 class NngAdapter:
+    """NNG 实时消息后端适配器（跨进程 REALTIME，不支持可靠持久交付）。"""
+
     backend = "nng"
     capabilities = NNG_CAPABILITIES
 

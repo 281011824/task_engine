@@ -87,6 +87,12 @@ def discover_services(
             try:
                 obj = getattr(mod, attr_name)
             except Exception:
+                logger.debug(
+                    "registry: failed to inspect %s.%s, skip",
+                    module_info.name,
+                    attr_name,
+                    exc_info=True,
+                )
                 continue
             if (
                 inspect.isclass(obj)

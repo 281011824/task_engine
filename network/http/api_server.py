@@ -87,6 +87,9 @@ from task_engine.core.process_service import ProcessService
 from task_engine.core.security.secrets import (
     SecretError,
     parse_token_ring,
+    record_rotation_attempt,
+    record_rotation_failure,
+    record_rotation_success,
 )
 from task_engine.network.http.api_handler import APIHandler
 from task_engine.network.http.bounded_server import BoundedThreadingHTTPServer
@@ -326,10 +329,17 @@ class APIServer:
         self._preload_modules = preload_modules or ["task_engine.tasks"]
         self._task_manager = task_manager  # 可选 — 运行时任务状态管理
         # 🔒 鉴权 token：支持换行分隔的多 token ring（轮换灰度）；空 = 开发态兼容
+        ring_active = isinstance(auth_token, str) and bool(auth_token.strip())
+        if ring_active:
+            record_rotation_attempt()
         try:
             self._auth_tokens = parse_token_ring(auth_token)
         except SecretError as exc:
+            if ring_active:
+                record_rotation_failure()
             raise ValueError(str(exc)) from exc
+        if ring_active:
+            record_rotation_success()
         self._auth_token = auth_token
         # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计；None = 未启用（显式告警）
         self._security = security
@@ -706,6 +716,9 @@ class APIServer:
         try:
             mod = importlib.import_module(mod_name)
         except ImportError:
+            logger.debug(
+                "api: cannot import task module %s for %s", mod_name, class_path
+            )
             return None
         cls = getattr(mod, cls_name, None)
         # 🔒 H-1：仅允许显式声明 remote_invocable=True 的子类被 API 实例化/执行

@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 
 
 class Schedule:
+    """内置周期调度枚举（每分钟/5 分钟/每小时/每日等）。"""
+
     EVERY_MINUTE = "every_minute"
     EVERY_5_MINUTES = "every_5_minutes"
     HOURLY = "hourly"
@@ -36,6 +38,8 @@ class Schedule:
 
 
 class MisfirePolicy:
+    """错失窗口处理策略：合并到最新、跳过或回补。"""
+
     COLLAPSE = "collapse_to_latest"
     SKIP = "skip"
     BACKFILL = "backfill"
@@ -43,6 +47,8 @@ class MisfirePolicy:
 
 @dataclass(frozen=True)
 class TimedParams(TaskParams):
+    """周期任务参数：schedule、自定义时分与错失策略。"""
+
     schedule: str = Schedule.EVERY_MINUTE
     custom_hour: int = 0
     custom_minute: int = 0

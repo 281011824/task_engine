@@ -32,6 +32,8 @@ STATUS_FORBIDDEN = 403
 
 @dataclass(frozen=True)
 class SecurityDecision:
+    """鉴权/RBAC/审批统一判决结果；status 用于映射 401/403。"""
+
     allowed: bool
     status: int
     reason: str
@@ -206,6 +208,25 @@ class SecurityGate:
         return self._audit.record(
             actor=principal.subject,
             roles=tuple(principal.roles),
+            action=action,
+            target=target,
+            outcome=outcome,
+            detail=detail,
+        )
+
+    def record_system_event(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target: str,
+        outcome: str,
+        detail: dict[str, Any],
+    ) -> dict[str, Any]:
+        """记录系统自身事件（如 secret 轮换），不含请求主体与 secret 值。"""
+        return self._audit.record(
+            actor=actor,
+            roles=(),
             action=action,
             target=target,
             outcome=outcome,

@@ -180,6 +180,7 @@ class NngConsumerTask(ThreadService):
             # recv_timeout 在 __init__ 里已设置，这里直接 recv() 即可
             raw = self._sock.recv()
         except (_TIMEOUT_EXCEPTION, TimeoutError, OSError):
+            self.logger.debug("nng_consumer: recv timeout/idle")
             return  # 超时正常（pynng.Timeout 或 TimeoutError 都捕获）
         except Exception as exc:
             self.logger.error("nng_consumer: recv failed: %s", exc)

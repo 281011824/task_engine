@@ -8,6 +8,8 @@ from task_engine import ThreadService
 
 
 class HelloWorldTask(ThreadService):
+    """示例任务：可远程调用，返回 greeting 供 API/CLI/演示使用。"""
+
     name = "hello_world"
     remote_invocable = True
 

@@ -56,6 +56,8 @@ class RouteRegistry:
 
 @dataclass
 class ExtensionContext:
+    """扩展启动上下文：CLI 参数、事件总线与扩展路由注册表。"""
+
     args: argparse.Namespace
     event_bus: EventBus
     routes: RouteRegistry

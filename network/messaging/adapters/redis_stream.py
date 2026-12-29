@@ -314,6 +314,8 @@ class RedisStreamSubscription:
 
 
 class RedisStreamAdapter:
+    """Redis Stream 后端适配器（RELIABLE 持久交付、消费组与死信）。"""
+
     backend = "redis"
     capabilities = REDIS_CAPABILITIES
 
@@ -472,6 +474,7 @@ class RedisStreamAdapter:
         try:
             return (int(parts[0]), int(parts[1]))
         except ValueError:
+            log.debug("redis_stream: invalid stream id %r", value)
             return None
 
     def _safe_trim_boundary(self, stream: str) -> str:

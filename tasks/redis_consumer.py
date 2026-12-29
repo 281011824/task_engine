@@ -169,6 +169,21 @@ class RedisConsumerTask(ThreadService):
             return
 
         # 持久 inbox：显式路径才启用；启用失败必须 fail-closed，不允许静默退化成无去重
+        self._init_journal(
+            journal=journal,
+            journal_path=journal_path,
+            journal_group_commit_ms=journal_group_commit_ms,
+        )
+        self._connect_redis(redis_url)
+
+    def _init_journal(
+        self,
+        *,
+        journal: DeliveryJournal | None,
+        journal_path: str | Path | None,
+        journal_group_commit_ms: float,
+    ) -> None:
+        """初始化去重台账：共享/显式路径/禁用三态，打开失败 fail-closed。"""
         if journal is not None and journal_path is not None:
             raise ValueError(
                 "redis_consumer: pass either journal or journal_path, not both"
@@ -205,6 +220,8 @@ class RedisConsumerTask(ThreadService):
                 journal_group_commit_ms,
             )
 
+    def _connect_redis(self, redis_url: str) -> None:
+        """连接 Redis 并做 Stream/回收能力预检；失败记录 init_error 并关闭自建台账。"""
         # 连接 — decode_responses=True 让 xreadgroup 返回 str 而非 bytes
         try:
             self._redis = redis.Redis.from_url(

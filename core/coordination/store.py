@@ -915,6 +915,10 @@ class RedisDesiredStateStore(DesiredStateStore):
                         try:
                             event = json.loads(msg["data"])
                         except (TypeError, ValueError):
+                            logger.debug(
+                                "coord: invalid event payload ignored on %s",
+                                self._events_channel,
+                            )
                             continue
                         with self._sub_lock:
                             subs = list(self._subscribers)

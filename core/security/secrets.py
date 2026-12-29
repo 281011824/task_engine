@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
@@ -217,6 +218,106 @@ def token_matches(candidate: str, ring: Sequence[str]) -> bool:
     return matched
 
 
+class SecretRotationMetrics:
+    """进程内轮换观测计数（只计数，不带任何 token/secret 标签，杜绝明文泄漏）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._attempts = 0
+        self._success = 0
+        self._failures = 0
+        self._old_token_rejections = 0
+
+    def record_attempt(self) -> None:
+        with self._lock:
+            self._attempts += 1
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._success += 1
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failures += 1
+
+    def record_old_token_rejection(self) -> None:
+        with self._lock:
+            self._old_token_rejections += 1
+
+    def reset(self) -> None:
+        with self._lock:
+            self._attempts = 0
+            self._success = 0
+            self._failures = 0
+            self._old_token_rejections = 0
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "attempts": self._attempts,
+                "success": self._success,
+                "failures": self._failures,
+                "old_token_rejections": self._old_token_rejections,
+            }
+
+    def prometheus(self) -> str:
+        snap = self.snapshot()
+        return "\n".join(
+            (
+                "# HELP task_secret_rotation_attempts_total Secret resolution/ring activation attempts",
+                "# TYPE task_secret_rotation_attempts_total counter",
+                f"task_secret_rotation_attempts_total {snap['attempts']}",
+                "# HELP task_secret_rotation_success_total Successful secret resolution/ring activation",
+                "# TYPE task_secret_rotation_success_total counter",
+                f"task_secret_rotation_success_total {snap['success']}",
+                "# HELP task_secret_rotation_failures_total Failed secret resolution/ring activation",
+                "# TYPE task_secret_rotation_failures_total counter",
+                f"task_secret_rotation_failures_total {snap['failures']}",
+                "# HELP task_auth_old_token_rejected_total Requests rejected with 401 by token ring membership",
+                "# TYPE task_auth_old_token_rejected_total counter",
+                f"task_auth_old_token_rejected_total {snap['old_token_rejections']}",
+            )
+        )
+
+
+_ROTATION_METRICS = SecretRotationMetrics()
+
+
+def record_rotation_attempt() -> None:
+    """累计一次 secret 解析/ring 激活尝试。"""
+    _ROTATION_METRICS.record_attempt()
+
+
+def record_rotation_success() -> None:
+    """累计一次 secret 解析/ring 激活成功。"""
+    _ROTATION_METRICS.record_success()
+
+
+def record_rotation_failure() -> None:
+    """累计一次 secret 解析/ring 激活失败（fail-closed）。"""
+    _ROTATION_METRICS.record_failure()
+
+
+def record_old_token_rejection() -> None:
+    """累计一次因 token 不在当前 ring 而返回 401 的拒绝（含退役旧 token）。"""
+    _ROTATION_METRICS.record_old_token_rejection()
+
+
+def reset_rotation_metrics() -> None:
+    """重置进程内轮换计数（仅测试/诊断使用）。"""
+    _ROTATION_METRICS.reset()
+
+
+def rotation_metrics_snapshot() -> dict[str, int]:
+    """返回轮换计数快照（attempts/success/failures/old_token_rejections）。"""
+    return _ROTATION_METRICS.snapshot()
+
+
+def rotation_metrics_prometheus() -> str:
+    """渲染无 label 的 Prometheus 轮换指标文本，不包含任何明文。"""
+    return _ROTATION_METRICS.prometheus()
+
+
 __all__ = [
     "EnvSecretProvider",
     "FileSecretProvider",
@@ -224,7 +325,15 @@ __all__ = [
     "SecretError",
     "SecretProvider",
     "SecretResolver",
+    "SecretRotationMetrics",
     "parse_token_ring",
+    "record_old_token_rejection",
+    "record_rotation_attempt",
+    "record_rotation_failure",
+    "record_rotation_success",
+    "reset_rotation_metrics",
     "resolve_secret_fields",
+    "rotation_metrics_prometheus",
+    "rotation_metrics_snapshot",
     "token_matches",
 ]

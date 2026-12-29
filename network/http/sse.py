@@ -6,8 +6,8 @@ import json
 from typing import Any
 
 
-def start(handler) -> bool:
-    """发送 SSE 响应头，之后由调用方循环写帧。"""
+def start(handler: Any) -> bool:
+    """发送 SSE 响应头，之后由调用方循环写帧；连接中断返回 False。"""
     try:
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -27,8 +27,12 @@ def start(handler) -> bool:
 
 
 def send(
-    handler, event: str, data: dict[str, Any], event_id: int | None = None
+    handler: Any,
+    event: str,
+    data: dict[str, Any],
+    event_id: int | None = None,
 ) -> bool:
+    """写入一帧 SSE 事件；写失败/断连返回 False。"""
     lines = []
     if event_id is not None:
         lines.append(f"id: {event_id}")
@@ -37,11 +41,12 @@ def send(
     return _write(handler, ("\n".join(lines) + "\n\n").encode("utf-8"))
 
 
-def ping(handler) -> bool:
+def ping(handler: Any) -> bool:
+    """写入 SSE 注释心跳帧；连接不可写返回 False。"""
     return _write(handler, b": ping\n\n")
 
 
-def _write(handler, frame: bytes) -> bool:
+def _write(handler: Any, frame: bytes) -> bool:
     try:
         handler.wfile.write(frame)
         handler.wfile.flush()

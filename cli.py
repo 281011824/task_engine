@@ -1038,7 +1038,8 @@ _DEPRECATED_CMDS = frozenset(["new-project", "new_project"])
 _NO_HEALTH_CHECK = frozenset(["stop"])
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    """构造 CLI 参数解析器；帮助文本与历史入口保持完全一致。"""
     parser = argparse.ArgumentParser(
         prog="task_engine.cli",
         description="task_engine 本地 CLI — 简洁的任务控制命令行",
@@ -1117,9 +1118,15 @@ def main(argv: list[str] | None = None) -> int:
         help="对任务的操作：start/stop/pause/resume/terminate/disable/delete/"
         "enable/once/restart/watch/status/history",
     )
+    return parser
 
-    args, unknown = parser.parse_known_args(argv)
 
+def _dispatch_pre_client(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    unknown: list[str],
+) -> int | None:
+    """处理无需已运行引擎的本地命令；返回退出码，None 表示继续客户端流程。"""
     # --- create：生成 project / module / task 三类资源（起引擎前也能用） ---
     if args.arg1 in _SCAFFOLD_CMDS:
         from task_engine.scaffold.cli import create_main
@@ -1156,6 +1163,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.arg1 is None:
         parser.print_help()
         return 0
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 主入口：解析参数并分发本地/全局/单任务命令，返回进程退出码。"""
+    parser = _build_parser()
+    args, unknown = parser.parse_known_args(argv)
+    early = _dispatch_pre_client(parser, args, unknown)
+    if early is not None:
+        return early
 
     client = EngineClient(args.health_url, args.api_url)
 

@@ -168,6 +168,7 @@ def _read_pid_file(port: int) -> int | None:
     try:
         raw = path.read_text(encoding="utf-8").strip()
     except OSError:
+        log.debug("pid file not readable for port %s: %s", port, path)
         return None
     return int(raw) if raw.isdigit() else None
 
@@ -183,6 +184,7 @@ def _port_owner_pids(port: int) -> list[int] | None:
             check=False,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
+        log.debug("fuser unavailable/timeout while probing port %s", port)
         return None
     if result.returncode != 0:
         return []
@@ -296,7 +298,7 @@ def _prepare_ports(http_port: int, api_port: int, *, daemon: bool, once: bool) -
                     r.stdout.strip(),
                 )
         except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
+            log.debug("fuser unavailable/timeout while checking port %s", p)
     return 0
 
 
@@ -448,6 +450,17 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
         state.panel_cfg = config_store.panel_settings()
         state.external_cfg = config_store.external_settings()
     except ConfigError as exc:
+        reason = type(exc.__cause__).__name__ if exc.__cause__ else type(exc).__name__
+        _record_secret_rotation_audit(
+            state,
+            target="/security/engine_config",
+            outcome="denied",
+            detail={
+                "scope": "engine_config",
+                "result": "failure",
+                "reason": reason,
+            },
+        )
         log.error("配置校验失败，拒绝启动：%s", exc)
         return 2
     log.info(
@@ -470,6 +483,16 @@ def _prepare_config_and_modes(state: _EngineState) -> int:
         try:
             _load_rbac_principals(Path(state.rbac_config))
         except RuntimeError as exc:
+            _record_secret_rotation_audit(
+                state,
+                target="/security/rbac_tokens",
+                outcome="denied",
+                detail={
+                    "scope": "rbac_tokens",
+                    "result": "failure",
+                    "reason": type(exc).__name__,
+                },
+            )
             log.error("安全配置拒绝启动：%s", exc)
             return 2
     configured_token = str(loaded_engine.get("server", {}).get("auth_token", ""))
@@ -1204,10 +1227,70 @@ def _engine_metrics(state: _EngineState) -> str:
             continue
         if isinstance(extra, str) and extra.strip():
             lines.append(extra.strip())
+    if state.health is not None or state.api is not None:
+        from task_engine.core.security.secrets import rotation_metrics_prometheus
+
+        lines.append(rotation_metrics_prometheus())
     return "\n".join(lines)
 
 
+def _record_secret_rotation_audit(
+    state: _EngineState,
+    *,
+    target: str,
+    outcome: str,
+    detail: dict[str, Any],
+) -> None:
+    """写 secret 轮换审计事件（仅当安全审计启用/配置了 RBAC 时；detail 不含 secret）。"""
+    if state.security_gate is not None:
+        state.security_gate.record_system_event(
+            actor="system",
+            action="secret:rotation",
+            target=target,
+            outcome=outcome,
+            detail=detail,
+        )
+        return
+    if not state.rbac_config:
+        return
+    audit_path = (state.audit_log or "").strip()
+    if not audit_path:
+        return
+    from task_engine.core.security import AuditLog
+
+    audit = AuditLog(audit_path)
+    try:
+        audit.record(
+            actor="system",
+            roles=(),
+            action="secret:rotation",
+            target=target,
+            outcome=outcome,
+            detail=detail,
+        )
+    finally:
+        audit.close()
+
+
 def _load_rbac_principals(path: Path) -> dict[Any, Any]:
+    """解析 RBAC token 引用并记录轮换指标；失败原样抛出。"""
+    from task_engine.core.security.secrets import (
+        record_rotation_attempt,
+        record_rotation_failure,
+        record_rotation_success,
+    )
+
+    record_rotation_attempt()
+    try:
+        principals = _load_rbac_principals_impl(path)
+    except RuntimeError:
+        record_rotation_failure()
+        raise
+    record_rotation_success()
+    return principals
+
+
+def _load_rbac_principals_impl(path: Path) -> dict[Any, Any]:
     """读取 RBAC 配置并解析 token 引用（env:/file:），返回 token→Principal。
 
     token 键可写 secret 引用以避免明文落盘；同一主体多个 token 可用于轮换灰度。
@@ -1283,12 +1366,37 @@ def _build_security_gate(state: _EngineState) -> Any:
     )
 
     path = Path(state.rbac_config).expanduser()
-    principals = _load_rbac_principals(path)
+    try:
+        principals = _load_rbac_principals(path)
+    except RuntimeError as exc:
+        _record_secret_rotation_audit(
+            state,
+            target="/security/rbac_tokens",
+            outcome="denied",
+            detail={
+                "scope": "rbac_tokens",
+                "result": "failure",
+                "reason": type(exc).__name__,
+            },
+        )
+        raise
 
     gate = SecurityGate(
         audit=AuditLog(state.audit_log),
         approvals=ApprovalStore(state.approvals_db),
         token_principals=principals,
+    )
+    gate.record_system_event(
+        actor="system",
+        action="secret:rotation",
+        target="/security/rbac_tokens",
+        outcome="allowed",
+        detail={
+            "scope": "rbac_tokens",
+            "result": "success",
+            "ring_size": len(principals),
+            "principal_count": len({p.subject for p in principals.values()}),
+        },
     )
     log.info(
         "RBAC enabled: %d principal(s), audit=%s, approvals=%s (high-risk needs 2-person approval)",
@@ -1625,7 +1733,7 @@ def _wait_for_stop(state: _EngineState) -> None:
             while not state.stop_flag["v"]:
                 time.sleep(0.5)
         except KeyboardInterrupt:
-            pass
+            log.debug("KeyboardInterrupt received while waiting for stop flag")
 
 
 def _shutdown(state: _EngineState) -> int:
@@ -1635,7 +1743,7 @@ def _shutdown(state: _EngineState) -> int:
         if state.pid_file is not None:
             state.pid_file.unlink(missing_ok=True)
     except Exception:
-        pass
+        log.warning("failed to remove pid file %s", state.pid_file, exc_info=True)
 
     log.info("Stopping services ...")
     _notify_systemd("STOPPING=1")

@@ -67,6 +67,8 @@ class TransportError(RuntimeError):
 
 @dataclass
 class TransportStats:
+    """发布/订阅传输层计数与最近错误快照。"""
+
     published: int = 0
     received: int = 0
     bytes_out: int = 0

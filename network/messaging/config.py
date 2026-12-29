@@ -22,6 +22,7 @@ from task_engine.network.messaging.policy import (
 
 
 def read_config(path: str | Path) -> dict[str, Any]:
+    """读取并解析消息总线 JSON 配置；文件/JSON 非法时显式抛错。"""
     config_path = Path(path)
     with config_path.open(encoding="utf-8") as handle:
         raw = json.load(handle)
@@ -71,9 +72,10 @@ def _selection(policy: ChannelPolicy, requested: Backend) -> Backend:
     return requested
 
 
-def create_bus(
-    raw: dict[str, Any], *, adapters: dict[str, Any] | None = None
-) -> MessageBus:
+def _parse_channel_policies(
+    raw: dict[str, Any],
+) -> tuple[list[ChannelPolicy], dict[str, str], set[Backend]]:
+    """解析通道策略、后端覆盖与最终选中的后端集合（关键通道强制 RELIABLE）。"""
     policies: list[ChannelPolicy] = []
     overrides: dict[str, str] = {}
     selected: set[Backend] = set()
@@ -92,54 +94,73 @@ def create_bus(
         policies.append(policy)
         overrides[policy.topic] = requested.value
         selected.add(_selection(policy, requested))
+    return policies, overrides, selected
 
+
+def _build_default_adapters(
+    raw: dict[str, Any],
+    selected: set[Backend],
+    protocol: str,
+    protocol_overrides: dict[str, str],
+) -> dict[str, Any]:
+    """按所选后端创建默认适配器；任一失败时关闭已建适配器并原样上抛。"""
+    available: dict[str, Any] = {}
+    try:
+        if Backend.NNG in selected:
+            settings = raw.get("nng", {})
+            if not isinstance(settings, dict):
+                raise ValueError("nng settings must be an object")
+            available[Backend.NNG.value] = NngAdapter(
+                pub_address=str(settings.get("pub_address", "")),
+                sub_address=str(settings.get("sub_address", "")),
+                protocol=protocol,
+                protocol_overrides=protocol_overrides,
+            )
+        if Backend.REDIS in selected:
+            settings = raw.get("redis", {})
+            if not isinstance(settings, dict):
+                raise ValueError("redis settings must be an object")
+            options = {
+                key: settings[key]
+                for key in (
+                    "url",
+                    "stream_prefix",
+                    "group",
+                    "consumer_name",
+                    "maxlen",
+                    "dead_letter_maxlen",
+                    "max_delivery",
+                    "claim_min_idle_ms",
+                    "claim_interval",
+                )
+                if key in settings
+            }
+            options["protocol"] = protocol
+            options["protocol_overrides"] = protocol_overrides
+            available[Backend.REDIS.value] = RedisStreamAdapter(**options)
+        if Backend.LOCAL in selected:
+            available[Backend.LOCAL.value] = LocalAdapter(
+                protocol=protocol,
+                protocol_overrides=protocol_overrides,
+            )
+    except Exception:
+        for adapter in available.values():
+            adapter.close()
+        raise
+    return available
+
+
+def create_bus(
+    raw: dict[str, Any], *, adapters: dict[str, Any] | None = None
+) -> MessageBus:
+    """根据配置创建总线：校验关键通道强制 RELIABLE 并装配后端适配器。"""
+    policies, overrides, selected = _parse_channel_policies(raw)
     available = dict(adapters or {})
     protocol, protocol_overrides = normalize_protocol_options(
         raw.get("protocol", "json"), raw.get("protocol_overrides")
     )
     if adapters is None:
-        try:
-            if Backend.NNG in selected:
-                settings = raw.get("nng", {})
-                if not isinstance(settings, dict):
-                    raise ValueError("nng settings must be an object")
-                available[Backend.NNG.value] = NngAdapter(
-                    pub_address=str(settings.get("pub_address", "")),
-                    sub_address=str(settings.get("sub_address", "")),
-                    protocol=protocol,
-                    protocol_overrides=protocol_overrides,
-                )
-            if Backend.REDIS in selected:
-                settings = raw.get("redis", {})
-                if not isinstance(settings, dict):
-                    raise ValueError("redis settings must be an object")
-                options = {
-                    key: settings[key]
-                    for key in (
-                        "url",
-                        "stream_prefix",
-                        "group",
-                        "consumer_name",
-                        "maxlen",
-                        "dead_letter_maxlen",
-                        "max_delivery",
-                        "claim_min_idle_ms",
-                        "claim_interval",
-                    )
-                    if key in settings
-                }
-                options["protocol"] = protocol
-                options["protocol_overrides"] = protocol_overrides
-                available[Backend.REDIS.value] = RedisStreamAdapter(**options)
-            if Backend.LOCAL in selected:
-                available[Backend.LOCAL.value] = LocalAdapter(
-                    protocol=protocol,
-                    protocol_overrides=protocol_overrides,
-                )
-        except Exception:
-            for adapter in available.values():
-                adapter.close()
-            raise
+        available = _build_default_adapters(raw, selected, protocol, protocol_overrides)
     missing = [item.value for item in selected if item.value not in available]
     if missing:
         raise RouteUnavailable(f"以下所选通路未配置：{sorted(missing)}")
@@ -147,6 +168,7 @@ def create_bus(
 
 
 def load_bus(path: str | Path) -> MessageBus:
+    """从 JSON 配置文件加载并创建消息总线。"""
     return create_bus(read_config(path))
 
 

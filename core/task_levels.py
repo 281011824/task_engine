@@ -18,6 +18,7 @@ LEVEL_PRIORITY: dict[str, int] = {
 
 
 def normalize_level(level: object) -> str:
+    """归一化任务优先级名称；非字符串或未知级别显式抛 ValueError。"""
     if not isinstance(level, str):
         raise ValueError("level must be a string")
     normalized = level.strip().lower()
@@ -29,6 +30,7 @@ def normalize_level(level: object) -> str:
 
 
 def priority_for_level(level: object) -> int:
+    """把级别名或合法输入映射为数值优先级；非法输入抛 ValueError。"""
     return LEVEL_PRIORITY[normalize_level(level)]
 
 

@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import errno
 import importlib
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 _fcntl_module: Any | None
 try:
     import fcntl as _fcntl_module
 except ImportError:  # pragma: no cover - Windows 开发机
+    logger.debug("platform_locks: fcntl unavailable on this platform")
     _fcntl_module = None
 
 _fcntl: Any | None = _fcntl_module
@@ -29,6 +33,7 @@ def _load_msvcrt() -> Any | None:
     try:
         return importlib.import_module("msvcrt")
     except ImportError:  # pragma: no cover - 非标准 Windows Python
+        logger.debug("platform_locks: msvcrt unavailable on this Windows Python")
         return None
 
 

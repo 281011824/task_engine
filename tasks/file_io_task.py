@@ -86,6 +86,7 @@ class FileIOTask(ThreadService):
         try:
             size = self._log_file.stat().st_size
         except FileNotFoundError:
+            self.logger.debug("file_io: log file not created yet, skip rotation")
             return
         if size >= self._max_bytes:
             rotated = self._log_file.with_suffix(".log.1")

@@ -44,16 +44,22 @@ def delivery_sla(guarantee: Guarantee) -> dict[str, Any]:
 
 
 class Guarantee(str, Enum):
+    """通道交付语义：实时（尽力而为）或可靠（持久）。"""
+
     REALTIME = "realtime"
     RELIABLE = "reliable"
 
 
 class Scope(str, Enum):
+    """通道作用域：进程内或跨进程。"""
+
     IN_PROCESS = "in_process"
     CROSS_PROCESS = "cross_process"
 
 
 class Backend(str, Enum):
+    """消息后端选择：auto/nng/redis/local。"""
+
     AUTO = "auto"
     NNG = "nng"
     REDIS = "redis"
@@ -62,6 +68,8 @@ class Backend(str, Enum):
 
 @dataclass(frozen=True)
 class ChannelPolicy:
+    """单 topic 的交付语义、作用域与后端策略声明。"""
+
     topic: str
     guarantee: Guarantee = Guarantee.REALTIME
     scope: Scope = Scope.CROSS_PROCESS
@@ -88,6 +96,8 @@ class ChannelPolicy:
 
 @dataclass(frozen=True)
 class Capabilities:
+    """消息后端能力声明：是否支持实时/可靠/跨进程。"""
+
     realtime: bool
     reliable: bool
     cross_process: bool

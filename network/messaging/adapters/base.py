@@ -11,6 +11,8 @@ from task_engine.network.messaging.policy import Capabilities, ChannelPolicy
 
 
 class Adapter(Protocol):
+    """消息总线后端适配器协议：声明能力、发布/订阅与统计接口。"""
+
     backend: str
     capabilities: Capabilities
 

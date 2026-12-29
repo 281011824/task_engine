@@ -28,6 +28,8 @@ from task_engine.network.messaging.policy import (
 
 @dataclass(frozen=True)
 class RouteDecision:
+    """路由判决：请求后端与实际选中后端及策略快照。"""
+
     policy: ChannelPolicy
     requested: Backend
     selected: Backend
@@ -44,6 +46,8 @@ class RouteDecision:
 
 
 class Router:
+    """按策略与能力把 topic 路由到 NNG/Redis/local 后端。"""
+
     def __init__(
         self,
         policies: Iterable[ChannelPolicy],

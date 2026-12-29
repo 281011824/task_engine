@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from task_engine.core.storage_guard import open_guarded_sqlite
+
+logger = logging.getLogger(__name__)
 
 _ENV_VAR = "TASK_ENGINE_HISTORY_DB"
 _OFF_VALUES = {"", "0", "off", "none", "false"}
@@ -177,6 +180,7 @@ class RunHistoryStore:
         try:
             return json.loads(row["result_json"])
         except json.JSONDecodeError:
+            logger.debug("history: invalid result_json for service=%s", service)
             return None
 
     def stats(self, service: str | None = None) -> dict[str, Any]:

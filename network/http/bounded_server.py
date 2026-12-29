@@ -169,7 +169,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         try:
             request.sendall(head + body)
         except OSError:
-            pass
+            logger.debug("bounded_server: client disconnected before overload reply")
         finally:
             self.shutdown_request(request)
 

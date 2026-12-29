@@ -244,6 +244,7 @@ class NngControlTask(ThreadService):
         try:
             raw = self._rep.recv()  # 阻塞最多 recv_timeout_ms（默认 500ms）
         except (_TIMEOUT_EXCEPTION, TimeoutError):
+            logger.debug("nng_control: recv timeout/idle")
             return  # 正常 —— 超时表示空闲
         except Exception as exc:
             logger.error("nng_control REP recv failed: %s", exc)

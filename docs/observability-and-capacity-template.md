@@ -58,6 +58,15 @@
 
 其他基础指标（部署清单 4.3 使用）：`task_run_total{name}`、`task_errors_total{name}`、`task_paused_gauge{name}`、`task_worker_count`、`task_health_requests_rejected_total`。
 
+Secret 轮换观测指标（Q-P3-01，部署清单 4.3/6.22，无 label、不含明文）：
+
+| 指标 | 类型 | 来源 | 说明 |
+|---|---|---|---|
+| `task_secret_rotation_attempts_total` | counter | `core/security/secrets.py` 经 `run.py::_engine_metrics` | 配置/RBAC token/鉴权 ring 解析激活尝试次数 |
+| `task_secret_rotation_success_total` | counter | 同上 | 解析激活成功次数 |
+| `task_secret_rotation_failures_total` | counter | 同上 | 解析激活失败次数（fail-closed） |
+| `task_auth_old_token_rejected_total` | counter | `network/http/api_handler.py`、`health.py` 经 `_engine_metrics` | token 不在当前 ring 时返回 401 的拒绝次数（含退役旧 token） |
+
 ### 2.1 明确缺口（不得模糊描述为“已覆盖”）
 
 - **真实 Grafana/Prometheus 看板未部署/未入库**：当前仅提供 Prometheus 抓取与告警模板，真实看板部署、数据源连通和告警路由归 M12 `BLOCKED-EXTERNAL`。

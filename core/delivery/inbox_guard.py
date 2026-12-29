@@ -46,6 +46,8 @@ def snapshot(result: Any) -> Any:
 
 
 class InboxGuard:
+    """消息消费侧去重守卫：基于台账 begin/complete 租约避免重复副作用。"""
+
     def __init__(
         self, journal: DeliveryJournal | None, *, lease_seconds: float = 300.0
     ) -> None:

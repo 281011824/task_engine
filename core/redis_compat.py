@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 REDIS_BASELINE = (7, 2)
 REDIS_FALLBACK_FLOOR = (6, 0)
 
@@ -18,6 +22,7 @@ def parse_redis_version(version: str) -> tuple[int, int] | None:
     try:
         return int(parts[0]), int(parts[1])
     except ValueError:
+        logger.debug("redis_compat: unparsable version %r", version)
         return None
 
 

@@ -26,6 +26,10 @@ from task_engine.core.external import ExternalTaskRegistry
 from task_engine.core.security.secrets import (
     SecretError,
     parse_token_ring,
+    record_old_token_rejection,
+    record_rotation_attempt,
+    record_rotation_failure,
+    record_rotation_success,
     token_matches,
 )
 from task_engine.network.http.bounded_server import BoundedThreadingHTTPServer
@@ -173,7 +177,10 @@ def _make_health_handler(server_ref: HealthServer) -> type[BaseHTTPRequestHandle
                 auth = self.headers.get("Authorization", "")
                 bearer = auth[7:] if auth.startswith("Bearer ") else ""
                 x_auth = self.headers.get("X-Auth-Token", "")
-                return token_matches(bearer, ring) or token_matches(x_auth, ring)
+                ok = token_matches(bearer, ring) or token_matches(x_auth, ring)
+                if not ok:
+                    record_old_token_rejection()
+                return ok
             return server_ref._bind_is_loopback
 
         def do_GET(self) -> None:  # noqa: N802
@@ -275,10 +282,17 @@ class HealthServer:
             else float(total_request_timeout_seconds)
         )
         # 🔒 只读鉴权 token（支持换行分隔的多 token ring；空串 = 开发态）
+        ring_active = isinstance(auth_token, str) and bool(auth_token.strip())
+        if ring_active:
+            record_rotation_attempt()
         try:
             self._auth_tokens = parse_token_ring(auth_token)
         except SecretError as exc:
+            if ring_active:
+                record_rotation_failure()
             raise ValueError(str(exc)) from exc
+        if ring_active:
+            record_rotation_success()
         self._auth_token = auth_token
         # 🆕 额外指标提供者（队列 / Worker / 外部任务），返回已格式化的 exposition 片段
         self._metrics_provider = metrics_provider

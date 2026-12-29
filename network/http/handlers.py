@@ -61,6 +61,7 @@ def handle_panel(server: Any, handler: Any) -> None:
 def handle_create_service_coord(
     server: Any, handler: Any, payload: dict[str, Any]
 ) -> None:
+    """协调模式注册 service：校验参数并写 DesiredState（重名/异常映射明确 HTTP 码）。"""
     task_name, class_path, file_path, class_name, version = server._resolve_task_spec(
         payload
     )

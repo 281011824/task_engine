@@ -28,7 +28,15 @@ from pathlib import Path
 from typing import Any
 
 from task_engine.core.security.redaction import REDACTED, redact
-from task_engine.core.security.secrets import SecretError, resolve_secret_fields
+from task_engine.core.security.secrets import (
+    SECRET_FIELDS,
+    SecretError,
+    SecretResolver,
+    record_rotation_attempt,
+    record_rotation_failure,
+    record_rotation_success,
+    resolve_secret_fields,
+)
 
 log = logging.getLogger(__name__)
 
@@ -466,10 +474,21 @@ class ConfigStore:
                         values[key], expected, f"{path}:{section}.{key}"
                     )
         if resolve_secrets:
+            has_ref = any(
+                isinstance(result.get(section), dict)
+                and SecretResolver.is_reference(result[section].get(key))
+                for section, key in SECRET_FIELDS
+            )
+            if has_ref:
+                record_rotation_attempt()
             try:
                 result = resolve_secret_fields(result, base_dir=self._root)
             except SecretError as exc:
+                if has_ref:
+                    record_rotation_failure()
                 raise ConfigError(f"{path}: {exc}") from exc
+            if has_ref:
+                record_rotation_success()
         return result
 
     def parser_defaults(self) -> dict[str, Any]:

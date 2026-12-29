@@ -206,6 +206,7 @@ def _child_main(
             {"type": "ready", "pid": os.getpid(), "name": getattr(svc, "name", "")}
         )
     except Exception:
+        logger.debug("process_service child: parent pipe closed before ready, exiting")
         return
 
     consecutive_errors = 0

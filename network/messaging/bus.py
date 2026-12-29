@@ -24,6 +24,8 @@ from task_engine.network.messaging.router import Router
 
 
 class MessageBus:
+    """按 ChannelPolicy 路由发布/订阅的消息总线门面。"""
+
     def __init__(
         self,
         policies: Iterable[ChannelPolicy],

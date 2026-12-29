@@ -19,10 +19,10 @@
 
 | 模块 | 名称 | 代码/资产边界 | 模块目标 | 当前状态 |
 |---|---|---|---|---|
-| M01 | 核心运行时 | `core/`（base、job_queue、worker、process_service、external、history、storage_guard、hot_registry、delivery、scheduling、coordination）、`run.py` | 执行内核与持久化不变量稳定、可维护、类型完整 | 主路径稳定；R12-P2-1 大函数残余 + M-01 |
-| M02 | HTTP 控制面与鉴权 | `network/http/`、`core/security/`、`config/rbac*.json` | 21 端点契约稳定、安全默认最小权限、Secret 可轮换 | BATCH-41 完成 Handler 拆分/默认值；残余 handle_run_once 拆分、Q-P3-01 |
-| M03 | 消息与协议 | `network/messaging/`、`network/pubsub.py`、`messages/`、`tasks/redis_consumer.py`、`tasks/nng_consumer.py` | 双轨协议、可靠链路与 NNG 边界语义清晰 | M-P2-02 待复核；真实 Redis 7.2/NNG 现场属 M12 |
-| M04 | 任务与调度 | `tasks/`（除消费者外）、`core/scheduling/`、`core/delivery/` | 定时窗口/文件任务/外部任务生命周期可测、确定性 | 主路径稳定；timed_task/consumer 大函数拆分 |
+| M01 | 核心运行时 | `core/`（base、job_queue、worker、process_service、external、history、storage_guard、hot_registry、delivery、scheduling、coordination）、`run.py` | 执行内核与持久化不变量稳定、可维护、类型完整 | BATCH-48 完成公共导出 API 231/231 契约、静默异常分级（运行时 AST 裸静默 0）与 `cli.main` 拆分；M01 ~90%，剩余类内方法文档边界与 M12 外部证据 |
+| M02 | HTTP 控制面与鉴权 | `network/http/`、`core/security/`、`config/rbac*.json` | 21 端点契约稳定、安全默认最小权限、Secret 可轮换 | BATCH-47 完成 21 端点契约矩阵 + Q-P3-01 滚动重启 SOP/指标/审计；真实密钥注入/集群滚动归 M12 |
+| M03 | 消息与协议 | `network/messaging/`、`network/pubsub.py`、`messages/`、`tasks/redis_consumer.py`、`tasks/nng_consumer.py` | 双轨协议、可靠链路与 NNG 边界语义清晰 | BATCH-48 补齐公共 API 契约、拆 `create_bus`、静默分支显式日志；M03 ~90%，真实 Redis 7.2/NNG 现场属 M12 |
+| M04 | 任务与调度 | `tasks/`（除消费者外）、`core/scheduling/`、`core/delivery/` | 定时窗口/文件任务/外部任务生命周期可测、确定性 | BATCH-48 拆 `RedisConsumerTask.__init__`、补齐任务公共类 docstring/异常日志；M04 ~91%，真实 4h/混合负载属 M12 |
 | M05 | 配置与脚手架 | `config/`、`scaffold/` | 配置 fail-loud、模板最小权限、脚手架可复现 | BATCH-41 生产/K8s 默认 false；模板与文档同步属 M11 |
 | M06 | 业务交易域 | `business/trading/`、`core/delivery/journal.py` 关联契约 | 金融语义边界、幂等/outbox/订单流安全保留可审计 | 代码已落地；业务签核属 M12 |
 | M07 | 发布与证据治理 | `scripts/freeze_artifact.py`、`sign_artifact.py`、`generate_sbom.py`、`dependency_lock.py`、`drill/evidence_manifest.py`、`drill/go_readiness.py`、新增 `release_check.py` | 发布前检查单命令化、制品/证据绑定当前 HEAD、路径唯一化 | **本轮新增 release_check 与统一路径**；重冻结属 M12 |
@@ -39,14 +39,14 @@
 - **范围**：`scripts/deploy/rollout_rollback.py::validate_manifest`（505 行）、`run.py::main`（374 行）、`network/http/health.py::HealthServer.__init__`（220 行）、`core/worker.py::_worker_main`（206 行）、`core/coordination/leader.py::_reconcile_one`（170 行）、`tasks/timed_task.py::run_once`（145 行）、`network/http/handlers.py::handle_run_once`（248 行）
 - **动作**：先补/锁定特征化测试，再逐个提取参数对象与纯函数；每次只拆一个函数，保持行为/错误文案/响应 schema 不变；yield 复杂度趋势（目标 ≤150 行/≤12 近似分支，趋势目标不替代测试）。
 - **验收**：定向测试 + 全量 `quality_gate.py` 0 skipped；Ruff/mypy 0；无行为回归（端点契约/golden 不变）。
-- **状态**：`CLOSED-PENDING-REVIEW`（本地完成；BATCH-41 已拆 `api_server`；BATCH-44 已拆 `network/http/handlers.py::handle_run_once`、`tasks/timed_task.py::run_once`、`core/coordination/leader.py::_reconcile_one`，`scripts/deploy/rollout_rollback.py::validate_manifest` 随 M08 完成；BATCH-46 已拆 `run.py::main` 374→23、`core/worker.py::_worker_main` 202→11、`HealthServer.__init__` 242→82、`_start_http` 206→57、`_discover_and_build` 133→13、`_should_execute` 128→38，并新增 `tests/test_run_main_worker.py` 7 例；`run_engine` 140 行纯编排复核保留；非本任务函数 `cli.main` 140、`_post_service_control` 104、`execute_rollout` 178 登记下一轮）
+- **状态**：`CLOSED-PENDING-REVIEW`（本地完成；BATCH-41 已拆 `api_server`；BATCH-44 已拆 `network/http/handlers.py::handle_run_once`、`tasks/timed_task.py::run_once`、`core/coordination/leader.py::_reconcile_one`，`scripts/deploy/rollout_rollback.py::validate_manifest` 随 M08 完成；BATCH-46 已拆 `run.py::main` 374→23、`core/worker.py::_worker_main` 202→11、`HealthServer.__init__` 242→82、`_start_http` 206→57、`_discover_and_build` 133→13、`_should_execute` 128→38，并新增 `tests/test_run_main_worker.py` 7 例；BATCH-47 已拆 `_post_service_control` 104→15 行并保持响应语义；BATCH-48 已拆 `cli.main` 140→29 行（并完成 M-01 公共导出 231/231 契约与 23 处静默异常显式分级）；`run_engine` 140 行纯编排复核保留；非本任务剩余长函数 `execute_rollout` 178 登记下一轮）
 
 ### M02-T1 HTTP 端点契约补强
 - **台账来源**：R12-P1-1 残余、NO-GO 报告阶段 2.1
 - **范围**：`network/http/`、`tests/test_api_contract.py`
 - **动作**：在现有契约测试上补齐 21 端点状态码/响应 schema/鉴权/RBAC/审批/审计/request-id/限流矩阵；锁定行为后再继续拆分 `handlers.py`。
 - **验收**：契约测试逐端点覆盖；`test_security_api_gate.py`、`test_http_peak_slo.py`、`test_panel.py`、`test_observability.py` 全绿。
-- **状态**：PARTIAL（BATCH-41 补 6 项基础契约；BATCH-44 回归锁定 23 例 API/安全/服务用例，并完成 `handle_run_once` 拆分；21 端点逐项状态码/RBAC/审计矩阵仍未全量补齐）
+- **状态**：`CLOSED-PENDING-REVIEW`（BATCH-41 补 6 项基础契约；BATCH-44 回归锁定 23 例 API/安全/服务用例，并完成 `handle_run_once` 拆分；BATCH-47 新增 `docs/API_CONTRACT_MATRIX.md` 与 `tests/test_api_endpoint_matrix.py` 逐端点覆盖 21 端点状态码/RBAC/审批/审计/request-id/限流/schema，补齐 `/history`、`/run/{task_id}`、`/workers`、`/task-types`、`/tasks/{id}` 与协调分支；全量门禁 1116 passed / 0 skipped / 263 文件；详见 guidance §6.44）
 
 ### M07-T1 发布检查单命令 + 证据路径统一（REL-AUTO-01 / G3-EVIDENCE）
 - **台账来源**：豆包审核 S1-2/S1-5、BATCH40 横向建议 1
@@ -80,8 +80,8 @@
 
 | 任务 | 模块 | 内容 | 验收 | 状态 |
 |---|---|---|---|---|
-| `Q-P3-01` | M02 | Secret 轮换自动化/SIGHUP 热重载或明确滚动重启 SOP + 轮换指标/审计 | 轮换可观测、失败显式；测试覆盖失败路径 | OPEN（BATCH-44 未实现） |
-| `M-01` | M01/M02/M03/M04 | 公共 API docstring/类型覆盖、死代码清理 | 公开契约有类型/docstring；行为不变；门禁通过 | PARTIAL（公共 API 全量清理未做） |
+| `Q-P3-01` | M02 | Secret 轮换自动化/SIGHUP 热重载或明确滚动重启 SOP + 轮换指标/审计 | 轮换可观测、失败显式；测试覆盖失败路径 | `CLOSED-PENDING-REVIEW`（BATCH-47 本地完成：`docs/SECRET_RELOAD_ADR.md` 滚动重启 SOP、4 个无 label 轮换/旧 token 拒绝指标、`secret:rotation`/`auth:reject` 审计、6 例无明文失败测试；真实密钥注入/集群滚动/90 天轮换归 M12） |
+| `M-01` | M01/M02/M03/M04 | 公共 API docstring/类型覆盖、死代码清理 | 公开契约有类型/docstring；行为不变；门禁通过 | `CLOSED-PENDING-REVIEW`（BATCH-48 公共导出模块级 API 231/231 docstring+类型 100%，`docs/public-api-audit.md`；类内方法/死代码边界记录，全量 1121 passed / 264 文件） |
 | `M-03` | M07/M10 | 依赖/SBOM 自动安全巡检与升级节奏、跨平台评估 | 巡检节奏与升级/回滚流程文档化、可执行 | CLOSED-PENDING-REVIEW（本地文档 `docs/dependency-governance.md`；真实 CI 定时巡检证据归 M12） |
 | `M-04` | M08/M09 | 混沌/AZ/网络分区/时钟/磁盘满演练常态化与容量看板 | 季度演练计划 + 可复核证据模板/看板 | PARTIAL（`docs/drill-cadence.md` + `scripts/capacity_report.py` 本地交付；真实演练/看板部署归 M12） |
 | `M-05` | M09 | 结构化观测与容量规划模板 | 统一字段/脱敏审计/容量模板评审通过 | CLOSED-PENDING-REVIEW（`docs/observability-and-capacity-template.md`；人工评审栏留空） |
@@ -125,6 +125,8 @@
 | M10-T1 | M10 | `quality_gate.py` skip 分类/缺失依赖清单/显式 `--allow-optional-skips`；Windows job `type_gate.py --production`；门禁策略自测 | CLOSED-PENDING-REVIEW |
 | M11-T1 | M11 | `docs/review-queue.md`、`docs/BATCH44_STEPWISE_RECORD.md`、guidance §0.2 快照/§6.40 | CLOSED-PENDING-REVIEW |
 | M01-T1（本地完成） | M01/M02/M04 | BATCH-44 拆分 `handle_run_once`/`run_once`/`_reconcile_one` 等；BATCH-46 拆分 `run.main`、`_worker_main`、`HealthServer.__init__`、`_start_http`、`_discover_and_build`、`_should_execute` 并补 7 个特征测试；全量门禁 1084 passed / 0 skipped | CLOSED-PENDING-REVIEW |
+| M02-T1/Q-P3-01（本地完成） | M02/M11 | BATCH-47 新增 `docs/API_CONTRACT_MATRIX.md`、`tests/test_api_endpoint_matrix.py`、`docs/SECRET_RELOAD_ADR.md`、`tests/test_secret_rotation_q_p3_01.py`；`_post_service_control` 104→15；轮换指标/审计；全量门禁 1116 passed / 0 skipped / 263 文件 | CLOSED-PENDING-REVIEW（真实轮换/CI 归 M12） |
+| M01/M03/M04 收口（本地完成） | M01/M03/M04/M10 | BATCH-48 新增 `docs/public-api-audit.md`、`docs/exception-audit.md`、`tests/test_m01_m03_m04_quality_contracts.py`（5 例）；公共导出 231/231 契约；23 处裸静默显式分级（运行时 AST 0）；拆 `cli.main` 140→29、`RedisConsumerTask.__init__` 137→76、`create_bus` 73→15；全量门禁 1121 passed / 0 skipped / 264 文件 | CLOSED-PENDING-REVIEW（M01~90%/M03~90%/M04~91%；bandit 环境缺失待补，真实 CI/外部证据归 M12） |
 | M09-M04/M-05 | M09/M08 | `docs/observability-and-capacity-template.md`、`docs/drill-cadence.md`、`scripts/capacity_report.py` + `tests/test_capacity_report.py`（8 例） | CLOSED-PENDING-REVIEW（真实演练/看板归 M12） |
 | M07-M03 | M07/M10 | `docs/dependency-governance.md`；CI 纳入 doctor 冒烟 | CLOSED-PENDING-REVIEW（真实巡检证据归 M12） |
 | M12 | M12 | `docs/external-evidence-plan.md` E1–E9 计划与空白检查单（未执行、未伪造） | BLOCKED-EXTERNAL |

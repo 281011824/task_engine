@@ -73,17 +73,17 @@
   <main class="doc-page">
     <header class="doc-title" id="top">
       <h1>任务引擎模块化拆分与完成度报告</h1>
-      <p class="doc-subtitle">基于 2026-12-29 台账与 BATCH-42 模块任务看板的 12 模块细化盘点</p>
+      <p class="doc-subtitle">基于 2026-12-29 台账（BATCH-48）与模块任务看板的 12 模块细化盘点</p>
     </header>
 
     <section class="doc-block" id="context">
       <h2>从台账到模块：为什么现在要拆分</h2>
-      <p>截至 2026 年 12 月 29 日，任务引擎的主路径、可靠投递、协调控制、安全审计与发布工具已完成多批整改，代码质量门禁整体可控，但台账结论仍是 <strong>NO-GO</strong>。继续在单个缺陷上反复修补，无法缩短到正式生产交付的距离，因为真正的阻断点已经分散在运行时、控制面、消息链路、部署运维、发布治理和外部取证等多个模块。</p>
-      <p>本报告把现有任务引擎与配套设施拆成 <strong>12 个模块（M01–M12）</strong>，再把每个模块继续拆成可独立验收的子模块任务。M01–M11 是内部可实施的工程模块，M12 是外部取证与人工签核轨道。模块之间按 Wave 1 至 Wave 4 推进：先关闭内部代码收口，再补 P3 能力，随后完成外部真实取证，最后由责任人独立签核。</p>
+      <p>截至 2026 年 12 月 29 日，任务引擎已完成 BATCH-41 至 BATCH-48 的内部整改：Handler/路由与大函数拆分、21 端点契约矩阵、有界并发与限速、Secret 滚动重启轮换 SOP/指标/审计、M-01 公共导出 API 100% docstring/类型、运行时异常静默分支清零、稳定观测/容量模板、测试门禁与台账治理均已落地本地验证与受控 Redis 全量门禁（<strong>1121 passed / 0 skipped / 264 文件</strong>）。但台账结论仍是 <strong>NO-GO</strong>：内部代码收口已基本完成，M01/M03/M04 均达到约 90%，真正的阻断点集中在 M12 外部证据链与独立签核，同时 bandit 扫描与 M01 类内方法文档仍按边界登记。</p>
+      <p>本报告把现有任务引擎与配套设施拆成 <strong>12 个模块（M01–M12）</strong>，再把每个模块继续拆成可独立验收的子模块任务。M01–M11 是内部可实施的工程模块，M12 是外部取证与人工签核轨道。模块之间按 Wave 1 至 Wave 4 推进：Wave 1 内部代码收口已全部转待复核，Wave 2 P3 能力基本收口（仅 M-01 待 BATCH-48），随后完成外部真实取证，最后由责任人独立签核。</p>
 
       <div class="doc-callout">
         <strong>核心判断</strong>
-        <p>当前不是某个未关闭的单点代码缺陷直接阻断放行，而是 <strong>M12 外部证据链与独立签核未闭环</strong>。内部开发工作量完成度约 77%，但真实 CI、真实集群、掉电/WORM、NNG 现场、真实 Redis 7.2、4 小时 soak 与责任人签字均未完成，因此不能把本地代码进展等同于可交付。</p>
+        <p>当前不是某个未关闭的单点代码缺陷直接阻断放行，而是 <strong>M12 外部证据链与独立签核未闭环</strong>。内部开发工作量完成度约 85%，M01/M03/M04 经 BATCH-48 收口后接近 90%；但真实 CI、真实集群、掉电/WORM、NNG 现场、真实 Redis 7.2、4 小时 soak 与责任人签字均未完成；当前 HEAD <code>88b88a9</code> 且 BATCH-47/48 改动未提交，制品仍绑定旧提交 <code>3091a78</code>，因此不能把本地代码进展等同于可交付。</p>
       </div>
 
       <div class="doc-note">
@@ -98,13 +98,13 @@
         </div>
         <div class="doc-metric">
           <span>内部开发完成度（估）</span>
-          <strong>~77%</strong>
+          <strong>~85%</strong>
           <small>M01–M11 平均，非生产准入度</small>
         </div>
         <div class="doc-metric">
           <span>Wave 1 已转待复核</span>
-          <strong>2 / 6</strong>
-          <small>doctor 与 release_check 本轮完成</small>
+          <strong>6 / 6</strong>
+          <small>M01/M02/M07/M09/M10/M11-T1 本地完成</small>
         </div>
         <div class="doc-metric">
           <span>真实外部证据闭环</span>
@@ -166,13 +166,13 @@ flowchart TB
               <td>Wave 1</td>
               <td>内部可执行代码收口：拆大函数、补端点契约、发布检查、自检、测试工程、台账同步</td>
               <td>M01-T1、M02-T1、M07-T1、M09-T1、M10-T1、M11-T1</td>
-              <td><span class="status partial">2 项待复核，2 项部分完成，2 项未开始</span></td>
+              <td><span class="status done">6 项均已本地完成并转 CLOSED-PENDING-REVIEW（待人工复核）</span></td>
             </tr>
             <tr>
               <td>Wave 2</td>
               <td>P3 内部能力：Secret 轮换、公共 API、依赖节奏、演练常态化、观测模板</td>
               <td>Q-P3-01、M-01、M-03、M-04、M-05</td>
-              <td><span class="status open">5 项未开始</span></td>
+              <td><span class="status done">Q-P3-01/M-01/M-03/M-05 已转待复核；M-04 本地演练/容量报告已交付（真实 4h 归 M12）</span></td>
             </tr>
             <tr>
               <td>Wave 3</td>
@@ -194,7 +194,7 @@ flowchart TB
 
     <section class="doc-block" id="overview">
       <h2>12 个模块完成度总览</h2>
-      <p>下图按开发工作量估算展示各模块当前完成度。M05 配置与脚手架、M03 消息协议、M04 任务调度处于较高完成度；M09 运维自检与 M11 文档治理仍有明显的 P3/复核尾巴；M12 外部闭环仅完成本地材料准备与干跑，真实现场证据为零。</p>
+      <p>下图按开发工作量估算展示各模块当前完成度。BATCH-41 至 BATCH-48 后，M02 控制面、M04 任务调度、M01 核心运行时、M03 消息协议、M05 配置与模板及 M10 测试门禁均已接近或达到约 90%；M08/M09 受外部集群与真实演练约束，M11 仍有复核队列与重冻结尾巴；M12 外部闭环仅完成本地材料准备与干跑，真实现场证据为零。</p>
 
       <div class="chart-frame">
         <p class="chart-heading">各模块开发完成度（估算，%）</p>
@@ -203,17 +203,17 @@ flowchart TB
       </div>
       <script type="application/json" id="module-progress-data">
         [
+          {"module": "M02 HTTP 控制面与鉴权", "score": 92, "layer": "内部"},
+          {"module": "M04 任务与调度", "score": 91, "layer": "内部"},
+          {"module": "M01 核心运行时", "score": 90, "layer": "内部"},
+          {"module": "M03 消息与协议", "score": 90, "layer": "内部"},
           {"module": "M05 配置与脚手架", "score": 90, "layer": "内部"},
-          {"module": "M03 消息与协议", "score": 85, "layer": "内部"},
-          {"module": "M04 任务与调度", "score": 85, "layer": "内部"},
-          {"module": "M02 HTTP 控制面与鉴权", "score": 80, "layer": "内部"},
+          {"module": "M10 质量门禁与测试工程", "score": 85, "layer": "内部"},
+          {"module": "M07 发布与证据治理", "score": 82, "layer": "内部"},
           {"module": "M06 业务交易域", "score": 80, "layer": "内部"},
-          {"module": "M07 发布与证据治理", "score": 80, "layer": "内部"},
-          {"module": "M01 核心运行时", "score": 75, "layer": "内部"},
-          {"module": "M10 质量门禁与测试工程", "score": 75, "layer": "内部"},
-          {"module": "M08 部署与安全默认值", "score": 70, "layer": "内部"},
-          {"module": "M11 文档与台账治理", "score": 65, "layer": "内部"},
-          {"module": "M09 运维自检与可观测性", "score": 60, "layer": "内部"},
+          {"module": "M11 文档与台账治理", "score": 80, "layer": "内部"},
+          {"module": "M08 部署与安全默认值", "score": 75, "layer": "内部"},
+          {"module": "M09 运维自检与可观测性", "score": 75, "layer": "内部"},
           {"module": "M12 外部取证与人工签核", "score": 5, "layer": "外部"}
         ]
       </script>
@@ -234,42 +234,42 @@ flowchart TB
             <tr>
               <td>M01</td>
               <td>核心运行时</td>
-              <td class="num">~75%</td>
-              <td>Wave 1</td>
-              <td><span class="status partial">进行中</span></td>
-              <td>大函数拆分、公共 API 文档与类型、宽泛异常分级</td>
+              <td class="num">~90%</td>
+              <td>Wave 1/2</td>
+              <td><span class="status done">本地收口待复核</span></td>
+              <td>公共导出 API 100% docstring/类型、运行时 AST 裸静默 0、cli.main 拆分完成；类内方法文档与 M12 外部证据按边界登记</td>
             </tr>
             <tr>
               <td>M02</td>
               <td>HTTP 控制面与鉴权</td>
-              <td class="num">~80%</td>
-              <td>Wave 1</td>
-              <td><span class="status partial">部分完成</span></td>
-              <td>21 端点契约矩阵、handle_run_once 拆分、Secret 热重载/轮换指标</td>
+              <td class="num">~92%</td>
+              <td>Wave 1/2</td>
+              <td><span class="status done">本地收口待复核</span></td>
+              <td>21 端点契约与 Q-P3-01 已落地；真实密钥注入/集群滚动/Windows deadline 复验归 M12</td>
             </tr>
             <tr>
               <td>M03</td>
               <td>消息与协议</td>
-              <td class="num">~85%</td>
-              <td>Wave 1</td>
-              <td><span class="status done">代码待复核</span></td>
-              <td>真实 Redis 7.2 接管与重启、NNG 现场核查、公共 API 文档</td>
+              <td class="num">~90%</td>
+              <td>Wave 1/2/3</td>
+              <td><span class="status done">本地收口待复核</span></td>
+              <td>公共 API 契约补齐、create_bus 拆分与异常分级完成；真实 Redis 7.2 接管/重启与 NNG 现场核查归 M12</td>
             </tr>
             <tr>
               <td>M04</td>
               <td>任务与调度</td>
-              <td class="num">~85%</td>
-              <td>Wave 1</td>
-              <td><span class="status done">主路径稳定</span></td>
-              <td>timed_task 拆分、公共 API 文档、4h soak 与混合负载</td>
+              <td class="num">~91%</td>
+              <td>Wave 1/2/3</td>
+              <td><span class="status done">本地收口待复核</span></td>
+              <td>redis_consumer 拆分、公共 API 契约与显式异常处理完成；真实 4h soak 与混合负载归 M12</td>
             </tr>
             <tr>
               <td>M05</td>
               <td>配置与脚手架</td>
               <td class="num">~90%</td>
-              <td>Wave 1</td>
+              <td>Wave 1/2</td>
               <td><span class="status done">基本收口</span></td>
-              <td>模板与文档同步、真实模板渲染/集群干跑</td>
+              <td>真实模板渲染/集群干跑、真实密钥注入与 90 天轮换留证</td>
             </tr>
             <tr>
               <td>M06</td>
@@ -282,42 +282,42 @@ flowchart TB
             <tr>
               <td>M07</td>
               <td>发布与证据治理</td>
-              <td class="num">~80%</td>
-              <td>Wave 1</td>
+              <td class="num">~82%</td>
+              <td>Wave 1/3</td>
               <td><span class="status partial">工具就绪</span></td>
-              <td>旧制品未重冻结、证据清单未刷新、发布检查接入 CI</td>
+              <td>当前 HEAD 未重冻结、旧制品/证据清单未刷新、发布检查接入 CI</td>
             </tr>
             <tr>
               <td>M08</td>
               <td>部署与安全默认值</td>
-              <td class="num">~70%</td>
+              <td class="num">~75%</td>
               <td>Wave 1/3</td>
-              <td><span class="status partial">模板完成</span></td>
-              <td>validate_manifest 拆分、真实集群/掉电/WORM/NNG 现场证据</td>
+              <td><span class="status partial">模板与脚本收口</span></td>
+              <td>真实集群/掉电/WORM/NNG 现场证据与独立签字</td>
             </tr>
             <tr>
               <td>M09</td>
               <td>运维自检与可观测性</td>
-              <td class="num">~60%</td>
-              <td>Wave 1/2</td>
-              <td><span class="status partial">进行中</span></td>
-              <td>观测/容量模板、promtool 与告警真实触发、容量看板</td>
+              <td class="num">~75%</td>
+              <td>Wave 1/2/3</td>
+              <td><span class="status partial">本地工具与模板完成</span></td>
+              <td>promtool 与告警真实触发、容量看板部署、真实 4h soak</td>
             </tr>
             <tr>
               <td>M10</td>
               <td>质量门禁与测试工程</td>
-              <td class="num">~75%</td>
-              <td>Wave 1</td>
-              <td><span class="status partial">进行中</span></td>
-              <td>依赖 skip 口径、Windows 类型门禁、bandit、真实 CI</td>
+              <td class="num">~85%</td>
+              <td>Wave 1/3</td>
+              <td><span class="status partial">本地门禁收口</span></td>
+              <td>异常分级与 bandit、Windows 真实 Runner、同 commit 真实 CI</td>
             </tr>
             <tr>
               <td>M11</td>
               <td>文档与台账治理</td>
-              <td class="num">~65%</td>
+              <td class="num">~80%</td>
               <td>Wave 1/4</td>
-              <td><span class="status partial">进行中</span></td>
-              <td>台账漂移、CLOSED-PENDING-REVIEW 复核队列、发布冻结记录</td>
+              <td><span class="status partial">本地台账同步</span></td>
+              <td>CLOSED-PENDING-REVIEW 独立复核、发布重冻结记录与一致性自动校验</td>
             </tr>
             <tr>
               <td>M12</td>
@@ -335,8 +335,8 @@ flowchart TB
 
     <section class="doc-block module-section" id="m01">
       <h2>M01 核心运行时</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~75%</span><span><strong>阶段</strong> Wave 1</span><span><strong>状态</strong> <span class="status partial">进行中</span></span></p>
-      <p>执行内核、持久化队列、进程服务、协调选主与运行入口整体稳定，单机恢复与至少一次交付语义已有测试保护。剩余工作集中在可维护性拆解、公共契约补齐和异常治理。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~90%</span><span><strong>阶段</strong> Wave 1/2</span><span><strong>状态</strong> <span class="status done">本地收口待复核</span></span></p>
+      <p>执行内核、持久化队列、进程服务、协调选主与运行入口整体稳定；BATCH-44/46/47 已完成主要大函数拆分，BATCH-48 进一步拆 <code>cli.main</code> 140→29 行、补齐公共导出 API 231/231 docstring/类型、将运行时 AST 裸静默异常降为 0 并建立 <code>docs/exception-audit.md</code> 与 <code>docs/public-api-audit.md</code>。剩余为人工复核、类内方法文档边界与 M12 外部证据。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -350,44 +350,44 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M01.1 运行入口装配</td>
-              <td><code>run.py::main</code>（374 行）承担预解析、配置默认值合并、扩展注册、CLI 参数与启动编排，行为测试覆盖但单函数体量过大。</td>
-              <td>按 R12-P2-1 拆为参数解析、配置合并、启动编排等小函数；先补 CLI 特征测试再搬迁。</td>
+              <td><code>run.py::main</code> 已于 BATCH-46 从 374→23 行；BATCH-48 将 <code>cli.main</code> 140→29 行，拆出 <code>_build_parser</code>（81 行）与 <code>_dispatch_pre_client</code>（43 行），并新增 help/废弃命令回归。</td>
+              <td>人工复核；保持 CLI 行为与帮助文本不变。</td>
               <td>CLI 行为不变；定向/全量门禁通过；<code>main</code> 行数显著下降。</td>
             </tr>
             <tr>
               <td class="subtask-id">M01.2 工作进程主干</td>
-              <td><code>core/worker.py::_worker_main</code>（206 行），已接入 inflight 公平、per-job 硬超时与协作取消（F-06）。</td>
-              <td>拆初始化、消息循环、超时看护；阻塞线程无法强杀的边界写入手册并由测试覆盖协作取消。</td>
-              <td><code>test_job_runner_timeout.py</code> 等全绿；超时失败可见且租约不悬挂。</td>
+              <td><code>core/worker.py::_worker_main</code> 已于 BATCH-46 从 202→11 行，拆初始化、消息循环与超时看护 helper；已接入 inflight 公平、per-job 硬超时与协作取消（F-06）。</td>
+              <td>阻塞线程无法强杀的边界写入手册并由测试覆盖协作取消；<code>test_run_main_worker.py</code> 特征测试待复核。</td>
+              <td><code>test_job_runner_timeout.py</code>/<code>test_run_main_worker.py</code> 全绿；超时失败可见且租约不悬挂。</td>
             </tr>
             <tr>
               <td class="subtask-id">M01.3 协调与选主</td>
-              <td><code>core/coordination/leader.py::_reconcile_one</code>（170 行）、agent/leader fencing、失联停本地逻辑；HA 用例已覆盖。</td>
-              <td>拆 <code>_reconcile_one</code>；真实集群多 AZ、网络分区与时钟漂移现场取证归 M12。</td>
+              <td><code>core/coordination/leader.py::_reconcile_one</code> 已于 BATCH-44 拆分并锁定特征回归；agent/leader fencing、失联停本地逻辑与 HA 用例已覆盖。</td>
+              <td>真实集群多 AZ、网络分区与时钟漂移现场取证归 M12。</td>
               <td><code>test_coordination*.py</code> 全绿；真实集群证据归档。</td>
             </tr>
             <tr>
               <td class="subtask-id">M01.4 持久化与生命周期</td>
               <td>JobQueue SQLite FULL/WAL、租约恢复、终态归档、RunHistoryStore 关闭缓存修复、StorageGuard 单写者锁已完成。</td>
-              <td>M-01：公共 API docstring/类型与死代码清理；跨平台与 Windows 验证配合 M10/M12。</td>
-              <td>公开契约有类型/docstring；core/生产 mypy 0。</td>
+              <td>BATCH-48 完成 M-01：公共导出模块级 API 231/231（100%）docstring+完整类型，补 <code>network/http/sse.py</code> 类型；<code>py.typed</code> 沿用边界记录；见 <code>docs/public-api-audit.md</code>。</td>
+              <td>公开契约有类型/docstring；core/生产 mypy 0；契约回归测试通过。</td>
             </tr>
             <tr>
               <td class="subtask-id">M01.5 异常与不变量</td>
               <td>生产 <code>assert</code> 已全部替换为显式 guard，<code>python -O</code> 保护测试通过；R12 统计仍有 84 处仅 pass/continue/return 的静默分支。</td>
-              <td>按边界响应记录、领域错误、清理路径 debug 日志三类逐点分级收口，禁止无痕迹吞错。</td>
-              <td>静默分支清零或有理由注释；失败路径测试覆盖异常类型与日志。</td>
+              <td>BATCH-48 已分级处理 23 处原裸静默（<code>debug</code>/<code>warning</code> 日志，行为不变），覆盖 core/network/tasks/run.py/cli.py 的 AST 裸静默为 0；<code>contextlib.suppress</code> 仅保留幂等清理并注释；见 <code>docs/exception-audit.md</code>。</td>
+              <td>静默分支清零或有理由注释；AST 回归测试持续拦截；失败路径行为测试通过。</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 3：M01 核心运行时内部细分。</strong><span>来源：R12 审核报告、P0/P1 修复记录、BATCH-42 看板。</span></p>
+      <p class="figure-caption"><strong>表 3：M01 核心运行时内部细分。</strong><span>来源：R12 审核报告、P0/P1 修复记录、BATCH-44/46/47/48 记录与 BATCH-42 看板。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m02">
       <h2>M02 HTTP 控制面与鉴权</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~80%</span><span><strong>阶段</strong> Wave 1/2</span><span><strong>状态</strong> <span class="status partial">部分完成</span></span></p>
-      <p>巨型嵌套 Handler 已在 BATCH-41 完成拆分，有界并发、限速、总请求 deadline 与最小权限模板已落地。当前主要缺口是端点契约的完整矩阵和 Secret 轮换类 P3 能力。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~92%</span><span><strong>阶段</strong> Wave 1/2</span><span><strong>状态</strong> <span class="status done">本地收口待复核</span></span></p>
+      <p>巨型嵌套 Handler 已在 BATCH-41 完成拆分；BATCH-47 补齐 21 端点契约矩阵、拆分 <code>_post_service_control</code> 并落地 Q-P3-01（滚动重启 SOP、4 个无 label 轮换/旧 token 拒绝指标、<code>secret:rotation</code>/<code>auth:reject</code> 审计）。有界并发、限速、总请求 deadline 与最小权限模板已落地；剩余真实密钥注入、集群滚动与 Windows deadline 复验归 M12。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -401,21 +401,21 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M02.1 Handler 与路由表</td>
-              <td>BATCH-41 抽离模块级 <code>APIHandler</code> 与 <code>api_routes.py</code>，<code>api_server.py</code> 2556→1726 行，<code>__init__</code> 145 行，无嵌套 <code>_Handler</code>。</td>
-              <td>人工复核；将路由表、鉴权→RBAC→审批→审计顺序固化为长期契约测试。</td>
-              <td>无嵌套类；<code>test_api_contract.py</code> 通过；安全/峰值测试全绿。</td>
+              <td>BATCH-41 抽离模块级 <code>APIHandler</code> 与 <code>api_routes.py</code>，<code>api_server.py</code> 2556→1726 行，<code>__init__</code> 145 行，无嵌套 <code>_Handler</code>；BATCH-47 拆分 <code>_post_service_control</code> 104→15 行并新增 21 端点矩阵契约测试。</td>
+              <td>人工复核；路由表与鉴权→RBAC→审批→审计顺序已固化在 <code>docs/API_CONTRACT_MATRIX.md</code> 与 <code>tests/test_api_endpoint_matrix.py</code>，需评审确认长期维护责任。</td>
+              <td>无嵌套类；<code>test_api_contract.py</code>/<code>test_api_endpoint_matrix.py</code> 通过；安全/峰值测试全绿。</td>
             </tr>
             <tr>
               <td class="subtask-id">M02.2 端点契约矩阵</td>
-              <td>现有契约测试覆盖公开根端点、404、401、路由分发、非法 <code>class_path</code> 与多实例隔离等基础路径。</td>
-              <td>21 端点逐项补齐状态码/JSON schema/鉴权/RBAC/审批/审计/request-id/限流矩阵。</td>
-              <td>21 端点逐项有特征化用例；重构前后行为一致。</td>
+              <td>BATCH-47 新增 <code>docs/API_CONTRACT_MATRIX.md</code>（E01–E21 方法/路径/鉴权/RBAC/审批/审计/限流/成功码与 schema/错误码/测试映射 + 辅助端点附录）与 <code>tests/test_api_endpoint_matrix.py</code>，逐项覆盖 21 端点及 401/403/404/400/409/429/503、request-id 回显、审批、审计、协调分支。</td>
+              <td>人工复核矩阵与接口演进同步机制；扩展端点（panel/config/external/messaging）由附录与既有回归覆盖。</td>
+              <td>21 端点逐项有特征化用例；重构前后行为一致；全量 1121 passed / 0 skipped。</td>
             </tr>
             <tr>
               <td class="subtask-id">M02.3 业务处理拆分</td>
-              <td><code>handlers.handle_run_once</code>（248 行）集中参数校验、调度与错误响应。</td>
-              <td>拆参数校验、任务定位、提交流程、错误映射；保持响应码与错误文案不变。</td>
-              <td>API/安全/面板测试全绿；函数复杂度下降。</td>
+              <td><code>handlers.handle_run_once</code> 已于 BATCH-44 拆分；BATCH-47 将 <code>api_handler._post_service_control</code> 104→15 行，拆为协调/本地 pause/resume/terminate helper，响应码与文案不变。</td>
+              <td>人工复核；其余长函数 <code>cli.main</code>/<code>execute_rollout</code> 不在 M02 范围，已登记后续。</td>
+              <td>API/安全/面板/协调分支测试全绿；函数复杂度下降。</td>
             </tr>
             <tr>
               <td class="subtask-id">M02.4 有界并发与超时</td>
@@ -425,26 +425,26 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M02.5 鉴权、审计与轮换</td>
-              <td>RBAC 层级、双人审批、审计哈希链、<code>env:</code>/<code>file:</code> Secret、双 token ring、生产/K8s 默认 <code>allow_engine_control=false</code> 已完成。</td>
-              <td>Q-P3-01：SIGHUP 热重载或明确滚动重启 SOP、轮换指标与审计；真实密钥注入/轮换演练归 M12。</td>
-              <td>轮换可观测、失败显式；SOP 与失败路径测试通过。</td>
+              <td>RBAC 层级、双人审批、审计哈希链、<code>env:</code>/<code>file:</code> Secret、双 token ring、生产/K8s 默认 <code>allow_engine_control=false</code> 已完成；BATCH-47 落地 Q-P3-01：<code>docs/SECRET_RELOAD_ADR.md</code> 滚动重启 SOP（明确拒绝无界 SIGHUP 热加载）、4 个无 label 指标（attempts/success/failures/old_token_rejected）、<code>secret:rotation</code> allowed/denied 与旧 token <code>auth:reject</code> 审计，6 例无明文失败路径测试。</td>
+              <td>人工复核；真实密钥注入、集群滚动与 90 天轮换留证归 M12。</td>
+              <td>轮换可观测、失败显式且无明文；SOP 与失败路径测试通过。</td>
             </tr>
             <tr>
               <td class="subtask-id">M02.6 健康与指标端点</td>
-              <td><code>/health</code>、<code>/status</code>、<code>/ready</code>、<code>/metrics</code> 已实现，<code>/ready</code> 聚合服务存活、Redis/NNG 与 JobRunner。</td>
-              <td>与 M09 的 M-05 结构化观测模板、字段/脱敏审计联动。</td>
-              <td><code>/ready</code> 200 且五项为 true；观测模板评审通过。</td>
+              <td><code>/health</code>、<code>/status</code>、<code>/ready</code>、<code>/metrics</code> 已实现，<code>/ready</code> 聚合服务存活、Redis/NNG 与 JobRunner；BATCH-47 在存在 health/api 资源时输出轮换指标族（空 state 保持空串），实机恢复后 <code>/ready</code> 200 五项 true。</td>
+              <td>与 M09 的 M-05 结构化观测模板联动已覆盖指标字典（含轮换指标）；待人工评审现场观测。</td>
+              <td><code>/ready</code> 200 且五项为 true；<code>/metrics</code> 含 4 个轮换指标；观测模板评审通过。</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 4：M02 HTTP 控制面与鉴权内部细分。</strong><span>来源：BATCH-41 收口记录、R12 报告、BATCH40 路线图。</span></p>
+      <p class="figure-caption"><strong>表 4：M02 HTTP 控制面与鉴权内部细分。</strong><span>来源：BATCH-41 收口记录、BATCH-44/47 记录、R12 报告、BATCH40 路线图。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m03">
       <h2>M03 消息与协议</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~85%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status done">代码待复核</span></span></p>
-      <p>总线路由、Redis Stream 可靠链路、NNG 消费者、InboxGuard 去重与 ProtoBuf 双轨兼容已具备完整实现，本地真实组件演练通过。剩余风险主要来自真实 Redis 7.2 环境与 NNG 网络边界取证。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~90%</span><span><strong>阶段</strong> Wave 1/2/3</span><span><strong>状态</strong> <span class="status done">本地收口待复核</span></span></p>
+      <p>总线路由、Redis Stream 可靠链路、NNG 消费者、InboxGuard 去重与 ProtoBuf 双轨兼容已具备完整实现，本地真实组件演练通过；BATCH-48 补齐消息/协议公共 API docstring/类型、拆分 <code>create_bus</code> 73→15 行并消除 <code>_stream_id_key</code> 裸静默。剩余风险主要来自真实 Redis 7.2 环境与 NNG 网络边界取证。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -458,8 +458,8 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M03.1 总线与路由</td>
-              <td><code>Router</code>/<code>create_bus</code> 对关键业务强制 RELIABLE+Redis，降级即 <code>CapabilityError</code>，<code>RouteDecision</code> 暴露 SLA。</td>
-              <td>M-01 公共 API docstring/类型；可靠与实时链路边界文档持续同步。</td>
+              <td><code>Router</code>/<code>create_bus</code> 对关键业务强制 RELIABLE+Redis，降级即 <code>CapabilityError</code>，<code>RouteDecision</code> 暴露 SLA；BATCH-48 已将 <code>create_bus</code> 73→15 行拆为策略解析与默认适配器构建 helper，公共 API 契约补齐。</td>
+              <td>人工复核；可靠与实时链路边界文档持续同步。</td>
               <td>降级拒绝测试通过；公开契约有类型与文档。</td>
             </tr>
             <tr>
@@ -482,20 +482,20 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M03.5 可靠交付语义</td>
-              <td>执行→结果快照落台账→结果 XADD→XACK 顺序、死信、InboxGuard 三态已有多组契约测试。</td>
-              <td>结合 R12 异常分级复查探针/清理/边界响应路径；业务幂等键确认归 M06/M12。</td>
-              <td>台账写失败不 ACK；失败路径有日志/明确异常。</td>
+              <td>执行→结果快照落台账→结果 XADD→XACK 顺序、死信、InboxGuard 三态已有多组契约测试；BATCH-48 将 <code>redis_stream._stream_id_key</code> 非法 ID 路径改为显式 debug 日志。</td>
+              <td>业务幂等键确认归 M06/M12；剩余探针/清理路径已纳入 <code>docs/exception-audit.md</code> 分级。</td>
+              <td>台账写失败不 ACK；失败路径有日志/明确异常；AST 裸静默 0。</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 5：M03 消息与协议内部细分。</strong><span>来源：BATCH-39 完成报告、M-P2-02 迁移文档、R12 报告与 P0/P1 修复记录。</span></p>
+      <p class="figure-caption"><strong>表 5：M03 消息与协议内部细分。</strong><span>来源：BATCH-39 完成报告、M-P2-02 迁移文档、BATCH-48 记录、R12 报告与 P0/P1 修复记录。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m04">
       <h2>M04 任务与调度</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~85%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status done">主路径稳定</span></span></p>
-      <p>定时窗口、内置任务、消费者任务与外部任务生命周期均已有较完整实现和回归测试。剩余工作以函数拆分、公共 API 补齐和真实长时运行验证为主。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~91%</span><span><strong>阶段</strong> Wave 1/2/3</span><span><strong>状态</strong> <span class="status done">本地收口待复核</span></span></p>
+      <p>定时窗口、内置任务、消费者任务与外部任务生命周期均已有较完整实现和回归测试；BATCH-44/46 已拆定时窗口长函数，BATCH-48 将 <code>RedisConsumerTask.__init__</code> 137→76 行（拆台账/连接 helper）、补齐公共类 docstring，并显式记录 NNG/文件任务超时与边界分支。剩余主要为真实长时运行与外部组件证据。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -509,20 +509,20 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M04.1 定时任务与窗口台账</td>
-              <td><code>timed_task.py</code>、<code>window_ledger.py</code> 支持 fire_id 持久化、DST、backfill、<code>execute_window</code>/<code>complete_window</code>/<code>fail_window</code>。</td>
-              <td><code>timed_task.run_once</code>（145 行）拆分；M-01 公共 API 文档与类型补全。</td>
+              <td><code>timed_task.py</code>、<code>window_ledger.py</code> 支持 fire_id 持久化、DST、backfill、<code>execute_window</code>/<code>complete_window</code>/<code>fail_window</code>；BATCH-44 已拆 <code>run_once</code>，BATCH-46 已拆 <code>_should_execute</code> 128→38 行；BATCH-48 补齐 <code>Schedule</code>/<code>MisfirePolicy</code>/<code>TimedParams</code> 公共 docstring。</td>
+              <td>人工复核；窗口边界继续由回归锁定。</td>
               <td>窗口/恢复回归全绿；复杂度下降。</td>
             </tr>
             <tr>
               <td class="subtask-id">M04.2 内置任务</td>
-              <td>async_io、long_running、file_io、network、weather 等任务；file_io 已统一平台锁/UTC/参数校验，network/weather 支持 RNG 注入。</td>
-              <td>M-01 公共接口 docstring/类型；Windows 文件锁与路径行为真实环境验证（M10/M12）。</td>
+              <td>async_io、long_running、file_io、network、weather 等任务；file_io 已统一平台锁/UTC/参数校验，network/weather 支持 RNG 注入；BATCH-48 补齐 <code>HelloWorldTask</code> docstring，并将 file_io 未创建日志轮转路径改为显式 debug 日志。</td>
+              <td>Windows 文件锁与路径行为真实环境验证（M10/M12）。</td>
               <td><code>test_file_io_task.py</code>/<code>test_quality_regressions.py</code> 通过。</td>
             </tr>
             <tr>
               <td class="subtask-id">M04.3 消费者任务</td>
-              <td><code>redis_consumer.py</code>（748 行）与 <code>nng_consumer.py</code> 实现三态 Inbox、死信与 ACK 规则。</td>
-              <td>大函数与重复路径可维护性整理；真实 Redis/NNG 端到端与重投证据归 M12。</td>
+              <td><code>redis_consumer.py</code> 与 <code>nng_consumer.py</code> 实现三态 Inbox、死信与 ACK 规则；BATCH-48 将 <code>RedisConsumerTask.__init__</code> 137→76 行（<code>_init_journal</code>/<code>_connect_redis</code>），NNG/控制超时分支显式 debug。</td>
+              <td>真实 Redis/NNG 端到端与重投证据归 M12。</td>
               <td>定向测试通过；真实组件证据归档。</td>
             </tr>
             <tr>
@@ -540,7 +540,7 @@ flowchart TB
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 6：M04 任务与调度内部细分。</strong><span>来源：执行计划 P3 任务表、BATCH-37/41 记录、R12 报告。</span></p>
+      <p class="figure-caption"><strong>表 6：M04 任务与调度内部细分。</strong><span>来源：执行计划 P3 任务表、BATCH-37/41/44/46/48 记录、R12 报告。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m05">
@@ -572,9 +572,9 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M05.3 Secret 引用与轮换底座</td>
-              <td><code>env:</code>/<code>file:</code> Provider、文件权限与空值/大小校验、双 token ring 恒时比较、本地轮换演练已完成。</td>
-              <td>Q-P3-01 热重载/轮换指标归 M02；真实密钥注入、滚动轮换与 90 天制度留证归 M12。</td>
-              <td>旧 token 失效可审计；真实轮换演练证据归档。</td>
+              <td><code>env:</code>/<code>file:</code> Provider、文件权限与空值/大小校验、双 token ring 恒时比较、本地轮换演练已完成；BATCH-47 在 <code>config/store.py</code> 对 secret 引用解析接入轮换尝试/成功/失败指标。</td>
+              <td>Q-P3-01 已在 M02 落地滚动重启 SOP/指标/审计（BATCH-47）；真实密钥注入、集群滚动与 90 天制度留证归 M12。</td>
+              <td>旧 token 失效可审计且无明文；真实轮换演练证据归档。</td>
             </tr>
             <tr>
               <td class="subtask-id">M05.4 脚手架与资源创建</td>
@@ -585,7 +585,7 @@ flowchart TB
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 7：M05 配置与脚手架内部细分。</strong><span>来源：BATCH-30/36/41 记录、BATCH-42 看板。</span></p>
+      <p class="figure-caption"><strong>表 7：M05 配置与脚手架内部细分。</strong><span>来源：BATCH-30/36/41/47 记录、BATCH-42 看板。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m06">
@@ -635,8 +635,8 @@ flowchart TB
 
     <section class="doc-block module-section" id="m07">
       <h2>M07 发布与证据治理</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~80%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status partial">工具就绪</span></span></p>
-      <p>依赖锁、SBOM、制品冻结、签名验签与证据清单工具齐全，本轮又补上单命令发布检查。但当前制品仍绑定旧提交 <code>3091a78</code>，证据清单仍绑定 <code>b8b7178</code>，尚未与当前代码基线对齐。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~82%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status partial">工具就绪</span></span></p>
+      <p>依赖锁、SBOM、制品冻结、签名验签、证据清单与单命令发布检查工具齐全；受控 Redis 全量门禁已稳定通过（当前 1121 passed / 0 skipped）。但当前 HEAD <code>88b88a9</code>（BATCH-47/48 工作树未提交）尚未重冻结，制品仍绑定旧提交 <code>3091a78</code>，证据清单仍绑定 <code>b8b7178</code>，与当前代码基线未对齐。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -651,7 +651,7 @@ flowchart TB
             <tr>
               <td class="subtask-id">M07.1 依赖锁与 SBOM</td>
               <td><code>requirements.lock</code> 锁定 21 个包精确版本与 sha256；CycloneDX SBOM 确定性生成与 <code>--check</code> 复算已完成。</td>
-              <td>M-03：基于锁/SBOM 的自动安全巡检与升级节奏、跨平台评估；真实 CI supply_chain 证据归 M12。</td>
+              <td>M-03 本地文档/升级巡检节奏已交付（<code>CLOSED-PENDING-REVIEW</code>）；真实 CI <code>supply_chain</code> 证据归 M12。</td>
               <td>依赖锁/SBOM 门禁通过；升级/回滚流程评审通过。</td>
             </tr>
             <tr>
@@ -662,32 +662,32 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M07.3 证据清单与路径统一</td>
-              <td><code>evidence_manifest.py</code> 已生成 17 文件清单并支持 <code>--verify</code>；本轮 <code>release_check</code> 默认路径统一到工作区根 <code>task_io_logs/</code>。</td>
+              <td><code>evidence_manifest.py</code> 已生成 17 文件清单并支持 <code>--verify</code>；<code>release_check</code> 默认路径已统一到工作区根 <code>task_io_logs/</code>，实跑确认 17 文件证据清单通过。</td>
               <td>G3-EVIDENCE：证据目录统一方案、manifest 入库与红灯语义升级；最终候选提交需重生成 manifest 并校验。</td>
               <td>证据与最终提交一致；<code>manifest --verify</code> 通过。</td>
             </tr>
             <tr>
               <td class="subtask-id">M07.4 发布前单命令检查</td>
-              <td>本轮新增 <code>release_check.py</code>：串联依赖锁、SBOM、制品、签名、证据、告警、模板、安全默认值与准入材料 9 步检查，失败聚合非零退出。</td>
-              <td>人工复核；接入 CI/发布流水线与部署文档；实跑已正确暴露 <code>artifact_verify</code> FAIL，需重冻结后复验。</td>
+              <td><code>release_check.py</code> 串联依赖锁、SBOM、制品、签名、证据、告警、模板、安全默认值与准入材料 9 步检查，失败聚合非零退出；<code>--skip-installed --skip-signature</code> 实跑仅 <code>artifact_verify</code> FAIL，其余检查通过。</td>
+              <td>人工复核；接入 CI/发布流水线与部署文档；需在授权后的目标提交重冻结/验签后复验。</td>
               <td>单命令输出与人工发布记录一致；测试 7 例通过。</td>
             </tr>
             <tr>
               <td class="subtask-id">M07.5 发布记录治理</td>
-              <td>BATCH-35 至 BATCH-41 的冻结/签名记录与质量收口记录已归档在 release 目录。</td>
-              <td>补 BATCH-42 收口记录；每次提交后重冻结/验真记录规范化；旧制品归档索引。</td>
+              <td>BATCH-35 至 BATCH-41 的冻结/签名记录与质量收口记录已归档在 release 目录；BATCH-42~47 的模块看板、回归/台账记录已在 docs 中同步。</td>
+              <td>补 BATCH-42~47 收口记录规范化；每次提交后重冻结/验真记录；旧制品归档索引；当前 HEAD 与工作树基线不一致需重冻结。</td>
               <td>提交/制品/证据/记录四者一致可追溯。</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 9：M07 发布与证据治理内部细分。</strong><span>来源：BATCH-33/38/41/42 记录与 <code>release_check.py</code> 实跑输出。</span></p>
+      <p class="figure-caption"><strong>表 9：M07 发布与证据治理内部细分。</strong><span>来源：BATCH-33/38/41/42/45/47 记录与 <code>release_check.py</code> 实跑输出。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m08">
       <h2>M08 部署与安全默认值</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~70%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status partial">模板完成</span></span></p>
-      <p>K8s StatefulSet 模板、滚动回滚脚本、systemd 加固与最小权限默认值已完成本地静态校验和干跑。真正的集群、掉电、WORM 与网络边界证据仍全部待外部执行。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~75%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status partial">模板与脚本收口</span></span></p>
+      <p>K8s StatefulSet 模板、滚动回滚脚本、systemd 加固与最小权限默认值已完成本地静态校验和干跑；<code>validate_manifest</code> 已于 BATCH-44 拆分，BATCH-47 补充 <code>_post_service_control</code> 等控制面收口。真正的集群、掉电、WORM 与网络边界证据仍全部待外部执行。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -713,8 +713,8 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M08.3 部署编排脚本</td>
-              <td><code>rollout_rollback.py</code> 支持 render/validate/rollout/rollback，超时/摘要不符自动回滚；本地干跑证据 <code>cluster_touched=false</code>。</td>
-              <td><code>validate_manifest</code>（505 行/高复杂度）拆分；真实集群 dry-run 与回滚执行归 M12。</td>
+              <td><code>rollout_rollback.py</code> 支持 render/validate/rollout/rollback，超时/摘要不符自动回滚；BATCH-44 将 <code>validate_manifest</code> 505 行拆为 12 个纯校验 helper 并锁特征回归；本地干跑证据 <code>cluster_touched=false</code>。</td>
+              <td>真实集群 dry-run 与回滚执行归 M12。</td>
               <td>脚本测试通过；真实集群回滚演练证据。</td>
             </tr>
             <tr>
@@ -732,13 +732,13 @@ flowchart TB
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 10：M08 部署与安全默认值内部细分。</strong><span>来源：BATCH-34/36/41 记录、部署清单。</span></p>
+      <p class="figure-caption"><strong>表 10：M08 部署与安全默认值内部细分。</strong><span>来源：BATCH-34/36/41/44/47 记录、部署清单。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m09">
       <h2>M09 运维自检与可观测性</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~60%</span><span><strong>阶段</strong> Wave 1/2/3</span><span><strong>状态</strong> <span class="status partial">进行中</span></span></p>
-      <p>本轮新增 <code>doctor</code> 单命令环境自检，补齐依赖/配置/Secret/端口/磁盘/Redis 的本地诊断。观测模板、容量看板、告警真实触发与长期容量验证仍未启动。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~75%</span><span><strong>阶段</strong> Wave 1/2/3</span><span><strong>状态</strong> <span class="status partial">本地工具与模板完成</span></span></p>
+      <p>已交付 <code>doctor</code> 单命令环境自检、告警规则结构校验、M-05 观测/容量模板与 M-04 演练节奏/容量报告；BATCH-47 补充轮换指标字典与部署检查清单。剩余 promtool 官方校验、真实告警触发、容量看板部署与真实 4 小时 soak 仍需外部窗口。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -752,7 +752,7 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M09.1 环境自检 doctor</td>
-              <td>本轮新增 <code>scripts/doctor.py</code> + <code>cli.py doctor</code>：Python、依赖锁、配置 schema、Secret 引用、端口、目录写权限、磁盘、Redis 连通性检查；11 个用例通过。</td>
+              <td>已交付 <code>scripts/doctor.py</code> + <code>cli.py doctor</code>：Python、依赖锁、配置 schema、Secret 引用、端口、目录写权限、磁盘、Redis 连通性检查；11 个用例通过。</td>
               <td>人工复核；接入部署清单/CI 预检；在生产同构环境按真实配置运行一次并归档输出。</td>
               <td>定向测试通过；现场输出归档，失败项有修复建议。</td>
             </tr>
@@ -765,31 +765,31 @@ flowchart TB
             <tr>
               <td class="subtask-id">M09.3 结构化日志与追踪</td>
               <td>request_id/trace_id 贯通、JSON 脱敏日志、日志工厂安装锁、协调层静默异常转可见告警已完成。</td>
-              <td>M-05：统一字段、脱敏审计与容量规划模板；高基数日志字段与轮转保留策略评审。</td>
+              <td>M-05 结构化观测/容量模板已交付（<code>CLOSED-PENDING-REVIEW</code>）；剩余人工评审高基数日志字段与轮转保留策略。</td>
               <td>观测模板评审通过；日志与脱敏回归通过。</td>
             </tr>
             <tr>
               <td class="subtask-id">M09.4 观测与容量看板</td>
-              <td><code>/metrics</code> 已暴露并发/过载/限速/任务与订单流指标，具备 Prometheus 文本输出。</td>
-              <td>M-04：容量趋势面板、季度演练计划与常态化机制；M-05：结构化观测与容量规划模板。</td>
+              <td><code>/metrics</code> 已暴露并发/过载/限速/任务与订单流指标，具备 Prometheus 文本输出；BATCH-47 新增 4 个无 label 轮换/旧 token 拒绝指标并更新观测模板指标字典。</td>
+              <td>M-04 演练节奏/容量报告本地已交付；剩余容量趋势看板部署上线与现场评审（真实数据归 M12）；M-05 已交付待复核。</td>
               <td>容量看板上线评审；演练计划与证据模板可复用。</td>
             </tr>
             <tr>
               <td class="subtask-id">M09.5 容量基线与 soak</td>
-              <td>容量基线配置、<code>jobqueue_soak.py</code> 短跑 smoke、HTTP 峰值/恢复演练 14/14 通过（20/100 并发 p99 ≤ 1s）。</td>
+              <td>容量基线配置、<code>jobqueue_soak.py</code> 短跑 smoke、HTTP 峰值/恢复演练 14/14 通过（20/100 并发 p99 ≤ 1s）；BATCH-45/47 受控 Redis 全量门禁稳定 1121 passed / 0 skipped。</td>
               <td>真实 4 小时 soak、容量基线重测、混合负载峰值与 RTO/RPO 复核归 M12。</td>
               <td><code>full_4h_soak_executed=true</code>、<code>growth_ok=true</code>；阈值签字。</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 11：M09 运维自检与可观测性内部细分。</strong><span>来源：BATCH-32/37/39/41/42 记录、执行计划 P3 任务表。</span></p>
+      <p class="figure-caption"><strong>表 11：M09 运维自检与可观测性内部细分。</strong><span>来源：BATCH-32/37/39/41/42/45/47 记录、执行计划 P3 任务表。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m10">
       <h2>M10 质量门禁与测试工程</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~75%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status partial">进行中</span></span></p>
-      <p>统一质量门禁、扩展 Ruff 规则、类型零错误与全量 0 skip 口径已经建立，本轮新增 18 个测试。跨平台、安全扫描与真实 CI 仍有外部和工程化尾巴。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~85%</span><span><strong>阶段</strong> Wave 1/3</span><span><strong>状态</strong> <span class="status partial">本地门禁收口</span></span></p>
+      <p>统一质量门禁、扩展 Ruff 规则、类型零错误与受控 Redis 全量 0 skip 口径已经建立；BATCH-48 全量门禁稳定 <strong>1121 passed / 0 skipped / 264 文件</strong>，core/生产类型 0/0、audit mypy 8 通过。BATCH-48 已补公共 API 契约与静默异常审计；剩余 bandit、Windows 真实 Runner 与同 commit 真实 CI。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -803,27 +803,27 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M10.1 Lint 与格式门禁</td>
-              <td>Ruff 已启用 E/W/F/I/B/C4/UP/E9/PLW1510/SIM105，收紧 <code>dummy-variable-rgx</code>；故意违规验证 F811/PLW1510 会触发；258 文件格式通过。</td>
-              <td>R12-P2-1 剩余大函数拆分；是否引入 PLR 复杂度阈值与审批式 noqa 策略。</td>
+              <td>Ruff 已启用 E/W/F/I/B/C4/UP/E9/PLW1510/SIM105，收紧 <code>dummy-variable-rgx</code>；故意违规验证 F811/PLW1510 会触发；BATCH-48 全量 <code>ruff check</code>/<code>format --check</code> <strong>264 文件</strong>通过。</td>
+              <td>非 M01 残余长函数 <code>cli.main</code> 140 / <code>execute_rollout</code> 178 后续整理；是否引入 PLR 复杂度阈值与审批式 noqa 策略。</td>
               <td><code>ruff check</code>/<code>format --check</code> 通过；规则触发验证可复现。</td>
             </tr>
             <tr>
               <td class="subtask-id">M10.2 类型门禁</td>
-              <td><code>type_gate.py</code> 对 core 与生产包均 0 errors / 无 baseline，audit mypy 8 文件通过；<code>py.typed</code> 取舍已记录。</td>
-              <td>WIN-TYPE-01 Windows 真实 Runner 复验；M-01 公共 API 类型/docstring 补全；新增脚本持续纳入门禁。</td>
+              <td>BATCH-44/47 <code>type_gate.py --production</code> 对 core 与生产包均 0 errors / 0 files，audit mypy 8 文件通过；<code>py.typed</code> 取舍已记录。</td>
+              <td>WIN-TYPE-01 Windows 真实 Runner 复验；M-01 公共导出 API 契约已于 BATCH-48 补齐并加回归；新增脚本持续纳入门禁。</td>
               <td>跨平台类型门禁通过；生产 mypy 0。</td>
             </tr>
             <tr>
               <td class="subtask-id">M10.3 测试与 skip 口径</td>
-              <td>统一门禁串联 lint、类型、audit mypy 与全量 pytest；当前基线 1048，本轮新增 18 例；定向 89 passed。</td>
-              <td>TST-DEP-01：区分干净环境缺依赖与生产门禁 0 skip；本机全量 1065 passed / 1 环境前提失败，需在受控带口令 Redis 下重跑完整门禁。</td>
+              <td>统一门禁串联 lint、类型、audit mypy 与全量 pytest；TST-DEP-01 已落地 skip 分类与受控 Redis 口径；BATCH-48 受控带口令 Redis 全量 <strong>1121 passed / 0 skipped / 0 failed / 0 errors</strong>（BATCH-44 基线 1048→BATCH-48 1121，新增 73 例）。</td>
+              <td>Windows 真实 Runner/干净环境完整依赖复验归 M12；保持 0 skipped 门禁不松口。</td>
               <td>完整依赖 0 skipped 真实输出；异常/skip 非零退出。</td>
             </tr>
             <tr>
               <td class="subtask-id">M10.4 安全扫描与异常治理</td>
-              <td>依赖锁哈希、脱敏、生产 assert 清理、<code>subprocess</code> 显式 check、SHA256 别名等已完成。</td>
-              <td>bandit 环境未安装未执行；84 处静默异常分支需逐点分级记录；安全默认值与模板静态检查已纳入 <code>release_check</code>。</td>
-              <td>bandit 报告归档；静默分支审计表闭环。</td>
+              <td>依赖锁哈希、脱敏、生产 assert 清理、<code>subprocess</code> 显式 check、SHA256 别名等已完成；安全默认值与模板静态检查已纳入 <code>release_check</code>。</td>
+              <td>BATCH-48 已建 <code>docs/exception-audit.md</code>：23 处原裸静默显式分级，运行时代码 AST 裸静默 0；bandit 环境仍未安装未执行。</td>
+              <td>bandit 报告归档；静默分支审计表由回归测试持续拦截。</td>
             </tr>
             <tr>
               <td class="subtask-id">M10.5 CI 工作流与证据</td>
@@ -834,13 +834,13 @@ flowchart TB
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 12：M10 质量门禁与测试工程内部细分。</strong><span>来源：BATCH-41/42 记录、R12 报告、quality_gate 口径。</span></p>
+      <p class="figure-caption"><strong>表 12：M10 质量门禁与测试工程内部细分。</strong><span>来源：BATCH-41/42/44/45/47 记录、R12 报告、quality_gate 口径。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m11">
       <h2>M11 文档与台账治理</h2>
-      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~65%</span><span><strong>阶段</strong> Wave 1/4</span><span><strong>状态</strong> <span class="status partial">进行中</span></span></p>
-      <p>台账文档体系完整，本轮新增 BATCH-42 模块任务看板并同步 §6.39。但历史状态漂移、待复核队列和发布记录仍需持续收口，不能依赖单份报告作为唯一真源。</p>
+      <p class="module-meta"><span><strong>开发完成度（估）</strong> ~80%</span><span><strong>阶段</strong> Wave 1/4</span><span><strong>状态</strong> <span class="status partial">本地台账同步</span></span></p>
+      <p>台账文档体系完整；BATCH-45 修正历史快照漂移并统一 release/证据路径，BATCH-44 建立 <code>review-queue.md</code> 复核队列，BATCH-48 新增 <code>docs/public-api-audit.md</code>/<code>docs/exception-audit.md</code> 并回写 guidance §0.2/§6.45、执行计划、模块看板与复核队列。剩余复核队列人工签核、发布重冻结记录与状态一致性自动校验。</p>
       <div class="table-scroll module-table">
         <table class="doc-data-table">
           <thead>
@@ -854,32 +854,32 @@ flowchart TB
           <tbody>
             <tr>
               <td class="subtask-id">M11.1 单一真源台账</td>
-              <td><code>financial-production-guidance.md</code> §0/§5/§6、执行计划、BATCH40 路线图、BATCH41 记录持续更新；本轮已同步 §6.39 与 §0.2。</td>
-              <td>修正 P-06/制品/待复核遗留漂移描述；建立文档状态一致性检查，降低手工同步漂移。</td>
+              <td><code>financial-production-guidance.md</code> §0.2/§5/§6、执行计划、BATCH40 路线图、BATCH41 记录持续更新；BATCH-45 已修正台账快照/历史漂移并统一 release/证据权威路径，BATCH-46/47 已同步 §6.43/§6.44 与 HEAD/制品/门禁数字。</td>
+              <td>建立文档状态一致性自动检查，降低手工同步漂移；旧历史章节继续保留“当时快照”标注。</td>
               <td>同一事项在 guidance/plan/roadmap 状态一致，无过期描述。</td>
             </tr>
             <tr>
               <td class="subtask-id">M11.2 模块任务看板</td>
-              <td>本轮新增 <code>BATCH42_MODULE_TASK_BOARD.md</code>，定义 M01–M12、Wave 1–4、每项任务的来源/验收/状态。</td>
-              <td>每完成一个模块任务回写状态、验证命令与日期；看板不得与真实代码/证据脱节。</td>
+              <td><code>BATCH42_MODULE_TASK_BOARD.md</code> 定义 M01–M12、Wave 1–4、每项任务的来源/验收/状态；已回写 BATCH-44/46/47 进展（Wave 1 全部 CLOSED-PENDING-REVIEW、M02-T1/Q-P3-01 本地完成）。</td>
+              <td>人工复核确认状态；看板不得与真实代码/证据脱节。</td>
               <td>看板状态可追溯到代码、测试或真实证据。</td>
             </tr>
             <tr>
               <td class="subtask-id">M11.3 待复核队列</td>
-              <td>存在 23 项历史 <code>CLOSED-PENDING-REVIEW</code>，以及 BATCH-33 至 BATCH-42、R11/R12、F-06、P-06、M-P2-02 等后续待复核项。</td>
-              <td>为每项建立责任人、复核日期、证据 hash、结论；AI 不得代转 <code>CLOSED</code>，不得代替业务/风控签字。</td>
-              <td>逐项独立复核完成；无空签字字段。</td>
+              <td>已建立 <code>docs/review-queue.md</code> 复核队列，覆盖 BATCH-33~48、R11/R12、F-06、P-06、M-P2-02 等 <code>CLOSED-PENDING-REVIEW</code> 项；BATCH-48 已追加 M01/M03/M04 行与验证证据。</td>
+              <td>为每项补齐责任人、复核日期、证据 hash、结论；AI 不得代转 <code>CLOSED</code>，不得代替业务/风控签字。</td>
+              <td>逐项独立复核完成；无空签字字段；队列与看板状态一致。</td>
             </tr>
             <tr>
               <td class="subtask-id">M11.4 发布与冻结记录</td>
-              <td>BATCH35–BATCH41 冻结记录与质量收口记录已存在，公开密钥与签名产物归档在 release 目录。</td>
-              <td>补 BATCH-42 收口记录；授权提交后重冻结/验真记录；旧制品归档索引与发布检查结果关联。</td>
+              <td>BATCH35–BATCH41 冻结记录与质量收口记录已存在，公开密钥与签名产物归档在 release 目录；BATCH-46 提交 <code>88b88a9</code>，BATCH-47/48 工作树未提交。</td>
+              <td>补 BATCH-42~47 收口记录；授权提交后重冻结/验真记录；旧制品归档索引与发布检查结果关联。</td>
               <td>提交、制品、证据、记录四者一一对应。</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="figure-caption"><strong>表 13：M11 文档与台账治理内部细分。</strong><span>来源：guidance §0.2/§6.39、BATCH40/BATCH41 记录。</span></p>
+      <p class="figure-caption"><strong>表 13：M11 文档与台账治理内部细分。</strong><span>来源：guidance §0.2/§6.45、BATCH40/BATCH41 记录、BATCH-44~48 记录、<code>public-api-audit.md</code>、<code>exception-audit.md</code> 与 <code>review-queue.md</code>。</span></p>
     </section>
 
     <section class="doc-block module-section" id="m12">
@@ -911,13 +911,13 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M12.3 合规与安全现场</td>
-              <td>WORM 归档设计、哈希链与不可变副本说明、NNG 可信内网边界声明、密钥轮换制度文档。</td>
-              <td>对象存储合规锁/不可变副本/销毁审批演练；NNG 网络边界现场核查与端口不可越界证据；密钥 90 天轮换与双人保管留证。</td>
+              <td>WORM 归档设计、哈希链与不可变副本说明、NNG 可信内网边界声明；BATCH-47 已交付 <code>docs/SECRET_RELOAD_ADR.md</code> 滚动重启 SOP、轮换指标与审计本地实现。</td>
+              <td>对象存储合规锁/不可变副本/销毁审批演练；NNG 网络边界现场核查与端口不可越界证据；真实密钥 90 天轮换与双人保管留证。</td>
               <td>合规/安全/业务签字与现场记录归档。</td>
             </tr>
             <tr>
               <td class="subtask-id">M12.4 真实 Redis 7.2 与性能</td>
-              <td>本地基于 Redis 6.0.16 验证；容量/soak 仅短跑 smoke（5s/短时追峰）。</td>
+              <td>本地基于 Redis 6.0.16 验证；BATCH-45/47 在受控带口令测试 Redis（DB 2）上全量 1121 passed / 0 skipped；容量/soak 仅短跑 smoke（5s/短时追峰）。</td>
               <td>真实 Redis 7.2 双轨灰度/回滚、消费组接管、密钥轮换、真实重启/追峰；真实 4 小时 soak、容量基线重测、HTTP+业务扩展+Redis 混合负载峰值。</td>
               <td>真实 7.2 测试 0 skip；<code>full_4h_soak_executed=true</code>、<code>growth_ok=true</code>；阈值评审签字。</td>
             </tr>
@@ -929,8 +929,8 @@ flowchart TB
             </tr>
             <tr>
               <td class="subtask-id">M12.6 人工签核与 GO 评审</td>
-              <td><code>go-approval.json</code> 13 字段与 §6.0.1 复核表曾于 2026-12-28 由 AI 按授权代录，AI 未独立判定业务/风控结论。</td>
-              <td>业务/风控/合规/安全/运维责任人独立复核 <code>CLOSED-PENDING-REVIEW</code> 队列，独立签字 RPO/RTO、保留/WORM/销毁、告警与 SLO 阈值；P3 未完成项书面风险接受；最终候选重冻结/验签/manifest/独立审核/GO 评审。</td>
+              <td><code>go-approval.json</code> 13 字段与 §6.0.1 复核表曾于 2026-12-28 由 AI 按授权代录，AI 未独立判定业务/风控结论；<code>review-queue.md</code> 已补齐 BATCH-46/47 待复核行，签字仍为空。</td>
+              <td>业务/风控/合规/安全/运维责任人独立复核 <code>CLOSED-PENDING-REVIEW</code> 队列（含 BATCH-47 21 端点契约与 Q-P3-01），独立签字 RPO/RTO、保留/WORM/销毁、告警与 SLO 阈值；P3 未完成项书面风险接受；最终候选重冻结/验签/manifest/独立审核/GO 评审。</td>
               <td>独立签字齐全、无空字段、无代录替代；任一未满足保持 NO-GO。</td>
             </tr>
           </tbody>
@@ -943,10 +943,10 @@ flowchart TB
       <h2>按模块击破的下一步顺序</h2>
       <p>为了不再原地徘徊，后续按“每次只打穿一个模块、每个任务带可执行验收”的方式推进：</p>
       <ol>
-        <li><strong>先完成 Wave 1 剩余四项</strong>：M01-T1 大函数拆分（<code>run.main</code>、<code>_worker_main</code>、<code>_reconcile_one</code>）、M02-T1 21 端点契约补强、M10-T1 依赖 skip 口径与 Windows 类型门禁复验、M11-T1 台账漂移与复核队列。M08 的 <code>validate_manifest</code> 拆分随 M01-T1 一并收口。</li>
-        <li><strong>并行推进 Wave 2 五项 P3</strong>：Q-P3-01 Secret 热重载/轮换指标、M-01 公共 API 类型与文档、M-03 依赖/SBOM 安全巡检节奏、M-04 混沌/AZ 演练常态化与容量看板、M-05 结构化观测与容量规划模板。</li>
-        <li><strong>同步启动 M12 外部取证</strong>：优先预约真实 CI 与真实集群窗口，再推进掉电、WORM、NNG 现场、真实 Redis 7.2 与 4 小时 soak；所有证据通过 manifest 校验并归档。</li>
-        <li><strong>最后进行 Wave 4 人工签核</strong>：责任人逐项独立复核，不沿用 AI 代录；最终候选提交重冻结/验签，完成独立审核与 GO 评审。任何一项未满足，继续保持 NO-GO。</li>
+        <li><strong>Wave 1 六项已全部转 <code>CLOSED-PENDING-REVIEW</code></strong>：M01/M02/M07/M09/M10/M11 的本地收口（大函数拆分、21 端点契约、<code>doctor</code>/<code>release_check</code>、skip/类型/全量门禁、台账与看板同步）已完成，待责任人按 <code>review-queue.md</code> 逐项复核，AI 不代转 <code>CLOSED</code>。</li>
+        <li><strong>BATCH-48 已完成 M01/M03/M04 本地收口</strong>：M-01 公共导出 API 231/231 docstring/类型、23 处静默异常显式分级（运行时 AST 裸静默 0）、<code>cli.main</code> 140→29、<code>RedisConsumerTask.__init__</code> 137→76、<code>create_bus</code> 73→15；Q-P3-01/M-01/M-03/M-05 均转待复核，M-04 本地交付；bandit 尚未执行，M04 真实 4h/容量看板数据待外部。</li>
+        <li><strong>同步启动 M12 外部取证</strong>：优先预约真实 CI 与真实集群窗口，再推进掉电、WORM、NNG 现场、真实 Redis 7.2 与 4 小时 soak；Q-P3-01 按 <code>SECRET_RELOAD_ADR.md</code> 执行真实密钥注入/集群滚动/90 天留证；所有证据通过 manifest 校验并归档。</li>
+        <li><strong>最后进行 Wave 4 人工签核</strong>：责任人逐项独立复核，不沿用 AI 代录；在授权后的最终候选提交上重冻结/验签/manifest，完成独立审核与 GO 评审。任何一项未满足，继续保持 NO-GO。</li>
       </ol>
       <div class="doc-callout">
         <strong>执行纪律</strong>
@@ -956,8 +956,8 @@ flowchart TB
 
     <section class="doc-block" id="limits">
       <h2>口径、当前验证与来源</h2>
-      <p>本报告基于 2026-12-29 的项目文档、BATCH-42 看板与本轮验证结果生成。当前工作树包含 BATCH-41 与 BATCH-42 未提交改动，HEAD 仍为 <code>0392503</code>；制品 <code>artifact.json</code> 仍绑定 <code>3091a78</code>，证据清单仍绑定 <code>b8b7178</code>，均未与当前代码基线对齐。</p>
-      <p>本轮新增 <code>doctor</code> 与 <code>release_check</code> 共 18 个测试；定向测试 89 passed；Ruff check/format 258 文件通过；生产 mypy 0 errors / 0 files；全量 pytest 为 1065 passed / 1 failed，唯一失败来自本机隔离 Redis 未设口令导致 URL 脱敏断言不成立的环境前提差异，未修改测试或阈值。完整质量门禁仍需按 guidance §0.1 在带口令的受控测试 Redis 上执行。</p>
+      <p>本报告基于 2026-12-29 的项目文档、BATCH-42 看板（含 BATCH-44~47 回写）与最新验证结果生成。当前 HEAD 为 <code>88b88a9</code>（BATCH-45/46 已提交），工作树包含 BATCH-47 未提交改动；制品 <code>artifact.json</code> 仍绑定 <code>3091a78</code>，证据清单仍绑定 <code>b8b7178</code>，未与当前代码基线对齐；<code>release_check.py --skip-installed --skip-signature</code> 当前仅 <code>artifact_verify</code> FAIL，其余检查通过。</p>
+      <p>BATCH-48 本地验证：新增 M01/M03/M04 契约测试 5 例（公共导出 API 231/231、运行时 AST 裸静默 0、CLI help/废弃命令、审计文档存在）；在带口令的受控测试 Redis（DB 2）上执行全量 <code>quality_gate.py</code>：<strong>1121 passed / 0 skipped / 0 failed / 0 errors</strong>（154.95s）；Ruff check 与 format <strong>264 文件</strong>通过；core/生产类型门禁 <strong>0 errors / 0 files</strong>，audit mypy 8 文件通过；恢复常驻引擎后 <code>/ready</code> HTTP 200 五项 true、<code>/metrics</code> 含 4 个轮换指标族；测试口令未写入日志/文档，未修改阈值或既有断言。</p>
 
       <div class="doc-note">
         <p>报告中的完成度、模块状态和“待复核/未开始/外部阻断”标记均用于工程管理排序，不是正式验收结论；真实生产准入以责任人独立签字和真实环境证据为准。M12 未完成前，整体结论保持 <strong>NO-GO</strong>。</p>
@@ -966,14 +966,20 @@ flowchart TB
       <div class="doc-sources">
         <strong>主要来源</strong>
         <ol class="source-links">
-          <li><a href="../task_engine/docs/BATCH42_MODULE_TASK_BOARD.md">task_engine/docs/BATCH42_MODULE_TASK_BOARD.md</a>：M01–M12 模块拆分、Wave 1–4 任务、验收标准与 BATCH-42 实施进度。</li>
-          <li><a href="../task_engine/docs/financial-production-guidance.md">task_engine/docs/financial-production-guidance.md</a>：唯一真相台账、§0.2 当前状态、§6.38 BATCH-41 与 §6.39 BATCH-42 记录。</li>
-          <li><a href="../task_engine/docs/BATCH41_QUALITY_CLOSURE_RECORD.md">task_engine/docs/BATCH41_QUALITY_CLOSURE_RECORD.md</a>：Handler 拆分、Ruff 扩展规则、安全默认值与模板加固验证。</li>
-          <li><a href="../task_engine/docs/BATCH40_ROADMAP.md">task_engine/docs/BATCH40_ROADMAP.md</a>：P-06/F-06/M-P2-02、P3 任务与 NO-GO 剩余差距。</li>
-          <li><a href="../task_engine/docs/production-execution-plan-2026-12-27.md">task_engine/docs/production-execution-plan-2026-12-27.md</a>：Q-P3-01、M-01 至 M-05 的定义与验收口径。</li>
-          <li><a href="../task_engine_nogo_special_analysis_report.md">task_engine_nogo_special_analysis_report.md</a>：NO-GO 根因链、五维差距、外部取证与人工签核要求。</li>
-          <li><a href="../task_engine_r12_code_quality_audit_report.md">task_engine_r12_code_quality_audit_report.md</a>：复杂度、异常分级、公共 API 与测试工程遗留。</li>
-          <li><a href="../task_engine_p0_p1_optimization_record.md">task_engine_p0_p1_optimization_record.md</a>：R12 P0/P1 修复记录与残余边界。</li>
+          <li><a href="./BATCH42_MODULE_TASK_BOARD.md">task_engine/docs/BATCH42_MODULE_TASK_BOARD.md</a>：M01–M12 模块拆分、Wave 1–4 任务、验收标准与 BATCH-42~47 实施进度。</li>
+          <li><a href="./financial-production-guidance.md">task_engine/docs/financial-production-guidance.md</a>：唯一真相台账、§0.2 当前状态、§6.44 BATCH-47 记录（M02-T1 + Q-P3-01）。</li>
+          <li><a href="./API_CONTRACT_MATRIX.md">task_engine/docs/API_CONTRACT_MATRIX.md</a>：21 个核心控制面端点契约矩阵与辅助端点附录（BATCH-47）。</li>
+          <li><a href="./SECRET_RELOAD_ADR.md">task_engine/docs/SECRET_RELOAD_ADR.md</a>：Q-P3-01 滚动重启轮换 SOP、指标/审计契约与拒绝无界 SIGHUP 热加载决策。</li>
+          <li><a href="./deployment_checklist.md">task_engine/docs/deployment_checklist.md</a>：部署检查清单 §4.3/§6.8/§6.22 与轮换指标/审计验收。</li>
+          <li><a href="./review-queue.md">task_engine/docs/review-queue.md</a>：<code>CLOSED-PENDING-REVIEW</code> 复核队列与 BATCH-46/47/48 待复核行。</li>
+          <li><a href="./public-api-audit.md">task_engine/docs/public-api-audit.md</a>：M-01 公共导出 API docstring/类型审计（231/231，100%）。</li>
+          <li><a href="./exception-audit.md">task_engine/docs/exception-audit.md</a>：M01.5/M10.4 静默异常分级审计表（运行时 AST 裸静默 0）。</li>
+          <li><a href="./BATCH41_QUALITY_CLOSURE_RECORD.md">task_engine/docs/BATCH41_QUALITY_CLOSURE_RECORD.md</a>：Handler 拆分、Ruff 扩展规则、安全默认值与模板加固验证。</li>
+          <li><a href="./BATCH40_ROADMAP.md">task_engine/docs/BATCH40_ROADMAP.md</a>：P-06/F-06/M-P2-02、P3 任务与 NO-GO 剩余差距。</li>
+          <li><a href="./production-execution-plan-2026-12-27.md">task_engine/docs/production-execution-plan-2026-12-27.md</a>：Q-P3-01、M-01 至 M-05 的定义与验收口径。</li>
+          <li><a href="../../task_engine_nogo_special_analysis_report.md">task_engine_nogo_special_analysis_report.md</a>：NO-GO 根因链、五维差距、外部取证与人工签核要求。</li>
+          <li><a href="../../task_engine_r12_code_quality_audit_report.md">task_engine_r12_code_quality_audit_report.md</a>：复杂度、异常分级、公共 API 与测试工程遗留。</li>
+          <li><a href="../../task_engine_p0_p1_optimization_record.md">task_engine_p0_p1_optimization_record.md</a>：R12 P0/P1 修复记录与残余边界。</li>
         </ol>
       </div>
     </section>
