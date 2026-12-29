@@ -588,3 +588,9 @@
 - **已提交**：`132886d`（R12 P0/P1：RunHistoryStore 生命周期、生产 assert 清除、file_io 规范化、window_ledger limit/SQL 静态化、Redis 探针收窄、日志工厂锁）与 `6da738b`（F-06：JobRunner per-job timeout、取消事件、late result 忽略、API timeout stats、`TASK_ENGINE_JOB_TIMEOUT_SECONDS`）。本地 `main` 领先 `origin/main` 2 个提交；制品仍绑定 BATCH-38，待授权推送/重冻结。
 - **验证**：全量质量门禁 **1012 passed / 0 skipped / 245 文件**，Ruff lint/format、core/生产 mypy 0、audit mypy 8 文件通过。
 - **NO-GO 差距**：内部剩余 8 项：`P-06`（IN PROGRESS，剩总 deadline）＋`M-P2-02`、`Q-P3-01`、`M-01~M-05`（OPEN）；其余为 `CLOSED-PENDING-REVIEW` 与外部证据/人工签核（真实 CI/Windows/promtool、真实集群、掉电/WORM/NNG、Redis 7.2/旋转/4h soak/混合负载、告警阈值签字）。未齐备前整体保持 **NO-GO**。
+
+## 22. P-06 总请求 deadline 与 M-P2-02 兼容迁移启动（2026-12-29）
+
+- **P-06 完成（CLOSED-PENDING-REVIEW）**：`BoundedThreadingHTTPServer` 新增 `total_request_timeout_seconds` watchdog，慢滴流超时关闭连接并释放槽位；`HealthServer`/`APIServer` 响应 `end_headers` 取消 deadline 以支持 SSE/流式；`TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS` 配置、budget 计数与部署清单 4.9 默认值；新增慢滴流释放槽位/流式不误杀/非法配置测试。
+- **M-P2-02 启动（IN PROGRESS）**：新增 `messages/compat.py` 实现 JSON↔ProtoBuf 三类消息与 Envelope 字段/枚举/optional 映射、`negotiate_protocol`、`select_topic_protocol` 灰度/回滚、严格 fail-loud 与确定性 JSON；新增 `tests/test_messages_compat.py` 与 `docs/M_P2_02_COMPAT_MIGRATION.md`（范围盘点与边界）；业务入口接入和真实 Redis/NNG 双轨演练待续。
+- **验证**：全量质量门禁 **1029 passed / 0 skipped / 248 文件**，Ruff lint/format、core/生产 mypy、audit mypy 全部通过。内部剩余任务 7 项（M-P2-02 IN PROGRESS + Q-P3-01/M-01~M-05 OPEN）；外部/人工门禁未齐备前整体仍 **NO-GO**。

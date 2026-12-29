@@ -1380,6 +1380,21 @@ def _start_http(state: _EngineState) -> int:
                 raw_rate_limit,
             )
             return 2
+    http_total_timeout: float | None = None
+    raw_total_timeout = os.environ.get(
+        "TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS", ""
+    ).strip()
+    if raw_total_timeout:
+        try:
+            http_total_timeout = float(raw_total_timeout)
+            if http_total_timeout <= 0:
+                raise ValueError
+        except ValueError:
+            log.error(
+                "TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS 必须为正数，当前值=%r",
+                raw_total_timeout,
+            )
+            return 2
     job_timeout_seconds: float | None = None
     raw_job_timeout = os.environ.get("TASK_ENGINE_JOB_TIMEOUT_SECONDS", "").strip()
     if raw_job_timeout:
@@ -1402,6 +1417,7 @@ def _start_http(state: _EngineState) -> int:
         redis_client=redis_probe,
         extra_checks=_extra_ready_checks,
         max_connections_per_second=http_rate_limit,
+        total_request_timeout_seconds=http_total_timeout,
     )
     state.health = health
     health.start()
@@ -1462,6 +1478,7 @@ def _start_http(state: _EngineState) -> int:
         "engine_control": state.engine_control,
         "service_control": {"restart": lambda name: _restart_task(state, name)},
         "max_connections_per_second": http_rate_limit,
+        "total_request_timeout_seconds": http_total_timeout,
     }
     if state.coordination_mode:
         api_kwargs.update(

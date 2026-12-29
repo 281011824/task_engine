@@ -64,6 +64,7 @@ class HealthServer:
         max_concurrent_requests: int = 64,
         read_timeout_seconds: float = 5.0,
         max_connections_per_second: float | None = None,
+        total_request_timeout_seconds: float | None = None,
     ) -> None:
         if (
             isinstance(max_concurrent_requests, bool)
@@ -90,6 +91,15 @@ class HealthServer:
             raise ValueError(
                 f"read_timeout_seconds must be > 0, got {read_timeout_seconds!r}"
             )
+        if total_request_timeout_seconds is not None and (
+            isinstance(total_request_timeout_seconds, bool)
+            or not isinstance(total_request_timeout_seconds, (int, float))
+            or total_request_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "total_request_timeout_seconds must be > 0 or None, "
+                f"got {total_request_timeout_seconds!r}"
+            )
         self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
         self._external = (
             external_registry  # 🆕 外部任务租约（None = 未启用，/status 不输出该区块）
@@ -106,6 +116,11 @@ class HealthServer:
             None
             if max_connections_per_second is None
             else float(max_connections_per_second)
+        )
+        self._total_request_timeout_seconds = (
+            None
+            if total_request_timeout_seconds is None
+            else float(total_request_timeout_seconds)
         )
         # 🔒 只读鉴权 token（支持换行分隔的多 token ring；空串 = 开发态）
         try:
@@ -134,6 +149,12 @@ class HealthServer:
             # 慢客户端读取超时，避免健康端点线程长期占用
             timeout = server_ref._read_timeout_seconds
             request_id = ""
+
+            def end_headers(self) -> None:
+                mark = getattr(self.server, "mark_response_started", None)
+                if callable(mark):
+                    mark(self.connection)
+                super().end_headers()
 
             def parse_request(self) -> bool:
                 previous = getattr(self, "_log_context", None)
@@ -262,6 +283,7 @@ class HealthServer:
                 _Handler,
                 max_concurrent_requests=self._max_concurrent_requests,
                 max_connections_per_second=self._max_connections_per_second,
+                total_request_timeout_seconds=self._total_request_timeout_seconds,
             )
         except OSError as exc:
             logger.warning("HealthServer bind %s:%s failed: %s", host, port, exc)
@@ -422,12 +444,14 @@ class HealthServer:
         return {
             "max_concurrent_requests": self._max_concurrent_requests,
             "max_connections_per_second": self._max_connections_per_second,
+            "total_request_timeout_seconds": self._total_request_timeout_seconds,
             "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
             "accepted_requests": snapshot["accepted_requests"],
             "rejected_requests": snapshot["rejected_requests"],
             "rate_limited_requests": snapshot.get("rate_limited_requests", 0),
             "active_requests": snapshot["active_requests"],
             "max_active_requests": snapshot["max_active_requests"],
+            "deadline_expired_requests": snapshot.get("deadline_expired_requests", 0),
         }
 
     def status(self) -> dict[str, dict]:

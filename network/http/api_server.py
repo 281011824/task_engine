@@ -255,6 +255,7 @@ class APIServer:
         max_concurrent_requests: int = 64,
         read_timeout_seconds: float = 5.0,
         max_connections_per_second: float | None = None,
+        total_request_timeout_seconds: float | None = None,
         auth_failure_limit: int = 5,
         auth_failure_window_seconds: float = 60.0,
         auth_lockout_seconds: float = 60.0,
@@ -276,6 +277,15 @@ class APIServer:
             raise ValueError(
                 "max_connections_per_second must be > 0 or None, "
                 f"got {max_connections_per_second!r}"
+            )
+        if total_request_timeout_seconds is not None and (
+            isinstance(total_request_timeout_seconds, bool)
+            or not isinstance(total_request_timeout_seconds, (int, float))
+            or total_request_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "total_request_timeout_seconds must be > 0 or None, "
+                f"got {total_request_timeout_seconds!r}"
             )
         if (
             isinstance(auth_failure_limit, bool)
@@ -302,6 +312,11 @@ class APIServer:
             None
             if max_connections_per_second is None
             else float(max_connections_per_second)
+        )
+        self._total_request_timeout_seconds = (
+            None
+            if total_request_timeout_seconds is None
+            else float(total_request_timeout_seconds)
         )
         self._auth_limiter = _AuthFailureLimiter(
             limit=auth_failure_limit,
@@ -412,6 +427,12 @@ class APIServer:
             # 读请求行/请求体最长等待；超时由 BaseHTTPRequestHandler 关闭连接
             timeout = server_ref._read_timeout_seconds
             request_id = ""
+
+            def end_headers(self) -> None:
+                mark = getattr(self.server, "mark_response_started", None)
+                if callable(mark):
+                    mark(self.connection)
+                super().end_headers()
 
             def parse_request(self) -> bool:
                 previous = getattr(self, "_log_context", None)
@@ -1252,6 +1273,7 @@ class APIServer:
                 _Handler,
                 max_concurrent_requests=self._max_concurrent_requests,
                 max_connections_per_second=self._max_connections_per_second,
+                total_request_timeout_seconds=self._total_request_timeout_seconds,
             )
         except OSError as exc:
             logger.warning("APIServer bind %s:%s failed: %s", host, port, exc)
@@ -1283,12 +1305,14 @@ class APIServer:
         return {
             "max_concurrent_requests": self._max_concurrent_requests,
             "max_connections_per_second": self._max_connections_per_second,
+            "total_request_timeout_seconds": self._total_request_timeout_seconds,
             "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
             "accepted_requests": snapshot["accepted_requests"],
             "rejected_requests": snapshot["rejected_requests"],
             "rate_limited_requests": snapshot.get("rate_limited_requests", 0),
             "active_requests": snapshot["active_requests"],
             "max_active_requests": snapshot["max_active_requests"],
+            "deadline_expired_requests": snapshot.get("deadline_expired_requests", 0),
             "auth_throttled_requests": self._auth_limiter.throttled_requests,
         }
 

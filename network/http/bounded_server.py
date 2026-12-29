@@ -6,10 +6,26 @@ accepted/rejected/active/max_active，供 /metrics 与峰值 SLO 压测证据使
 
 from __future__ import annotations
 
+import logging
+import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class _RequestDeadline:
+    """单个请求的总 deadline 状态。"""
+
+    __slots__ = ("request", "timer", "expired")
+
+    def __init__(self, request: Any) -> None:
+        self.request = request
+        self.timer: threading.Timer | None = None
+        self.expired = False
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -25,6 +41,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         *,
         max_concurrent_requests: int,
         max_connections_per_second: float | None = None,
+        total_request_timeout_seconds: float | None = None,
     ) -> None:
         if (
             isinstance(max_concurrent_requests, bool)
@@ -42,6 +59,15 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             raise ValueError(
                 "max_connections_per_second must be > 0 or None, "
                 f"got {max_connections_per_second!r}"
+            )
+        if total_request_timeout_seconds is not None and (
+            isinstance(total_request_timeout_seconds, bool)
+            or not isinstance(total_request_timeout_seconds, (int, float))
+            or total_request_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "total_request_timeout_seconds must be > 0 or None, "
+                f"got {total_request_timeout_seconds!r}"
             )
         # 默认 listen backlog=5 会在突发并发连接时触发 SYN 重试（实测 p99 升到 1s+），
         # 按并发预算放大 accept 队列；socketserver 在 server_activate 时读取该属性。
@@ -66,6 +92,13 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._rate_capacity = self._rate_tokens
         self._rate_last_refill = time.monotonic()
         self._rate_limited = 0
+        self._total_request_timeout = (
+            None
+            if total_request_timeout_seconds is None
+            else float(total_request_timeout_seconds)
+        )
+        self._deadlines: dict[int, _RequestDeadline] = {}
+        self._deadline_expired = 0
 
     def _note_acquired(self) -> None:
         with self._stats_lock:
@@ -93,6 +126,8 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 "active_requests": self._active,
                 "max_active_requests": self._max_active,
                 "max_connections_per_second": self._max_connections_per_second,
+                "deadline_expired_requests": self._deadline_expired,
+                "total_request_timeout_seconds": self._total_request_timeout,
             }
 
     def _allow_connection(self) -> bool:
@@ -136,6 +171,59 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         finally:
             self.shutdown_request(request)
 
+    def _arm_deadline(self, request: Any) -> None:
+        timeout = self._total_request_timeout
+        if timeout is None:
+            return
+        request_id = id(request)
+        state = _RequestDeadline(request)
+        timer = threading.Timer(timeout, self._expire_request, args=(request_id, state))
+        timer.daemon = True
+        state.timer = timer
+        with self._stats_lock:
+            self._deadlines[request_id] = state
+        timer.start()
+
+    def _cancel_deadline(self, request: Any) -> None:
+        with self._stats_lock:
+            state = self._deadlines.pop(id(request), None)
+        if state is not None and state.timer is not None:
+            state.timer.cancel()
+
+    def mark_response_started(self, connection: Any) -> None:
+        """响应头开始发送后取消 total deadline（允许 SSE/流式长响应）。"""
+        self._cancel_deadline(connection)
+
+    def _expire_request(self, request_id: int, state: _RequestDeadline) -> None:
+        with self._stats_lock:
+            if self._deadlines.get(request_id) is not state or state.expired:
+                return
+            state.expired = True
+            self._deadline_expired += 1
+        logger.warning(
+            "HTTP request exceeded total deadline %ss; closing slow connection",
+            self._total_request_timeout,
+        )
+        try:
+            state.request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            state.request.close()
+        except OSError:
+            pass
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            logger.debug(
+                "HTTP client aborted connection from %s: %s",
+                client_address,
+                type(exc).__name__,
+            )
+            return
+        super().handle_error(request, client_address)
+
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._allow_connection():
             self._reject(
@@ -153,8 +241,10 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             return
         try:
             self._note_acquired()
+            self._arm_deadline(request)
             super().process_request(request, client_address)
         except Exception:
+            self._cancel_deadline(request)
             self._note_released()
             self._slots.release()
             raise
@@ -163,5 +253,6 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._cancel_deadline(request)
             self._note_released()
             self._slots.release()
