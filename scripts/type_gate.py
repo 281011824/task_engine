@@ -21,7 +21,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "core"
 PRODUCTION_TARGET = "task_engine"
-PRODUCTION_EXCLUDES = ("task_engine/tests", "task_engine/scaffold/templates")
+PRODUCTION_EXCLUDES = (
+    "task_engine/tests",
+    "task_engine/scaffold/templates",
+    "task_engine/messages/protocol_pb2.py",
+)
 BASELINE = Path(__file__).resolve().parent / "type_baseline.json"
 _ERROR_LINE = re.compile(r"^(\S+\.py):\d+: error: ")
 

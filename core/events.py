@@ -14,17 +14,9 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
-
-def utc_ms_now() -> str:
-    """毫秒级 UTC 时间戳（ISO 8601）。"""
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
+from task_engine.common.timeutils import utc_ms_now
 
 
 @dataclass(frozen=True)

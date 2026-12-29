@@ -7,6 +7,13 @@
 - ``gate`` 只做编排，不持有业务规则。
 """
 
+from task_engine.common.redaction import (
+    REDACTED,
+    is_sensitive_key,
+    redact,
+    redact_headers,
+    redact_text,
+)
 from task_engine.core.security.approval import (
     APPROVAL_STATES,
     ApprovalError,
@@ -25,13 +32,6 @@ from task_engine.core.security.rbac import (
     Principal,
     action_for,
     authorize,
-)
-from task_engine.core.security.redaction import (
-    REDACTED,
-    is_sensitive_key,
-    redact,
-    redact_headers,
-    redact_text,
 )
 from task_engine.core.security.retention import AuditArchive, month_start
 from task_engine.core.security.secrets import (

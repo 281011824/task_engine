@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package task_engine.messages.v1;
+
+// 跨模块/跨进程通信协议的单一真源。
+// 新增协议必须在 task_engine/messages/ 下定义并重新生成 Python 绑定；
+// 既有 JSON HTTP/Redis 兼容层可逐步迁移，但新协议不得在业务模块内自定义协议格式。
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_BUY = 1;
+  SIDE_SELL = 2;
+  SIDE_LONG = 3;
+  SIDE_SHORT = 4;
+}
+
+enum OrderType {
+  ORDER_TYPE_UNSPECIFIED = 0;
+  ORDER_TYPE_MARKET = 1;
+  ORDER_TYPE_LIMIT = 2;
+}
+
+enum CommandAction {
+  COMMAND_ACTION_UNSPECIFIED = 0;
+  COMMAND_ACTION_PLACE = 1;
+  COMMAND_ACTION_CANCEL = 2;
+}
+
+enum MonitorLevel {
+  MONITOR_LEVEL_UNSPECIFIED = 0;
+  MONITOR_LEVEL_OK = 1;
+  MONITOR_LEVEL_WARN = 2;
+  MONITOR_LEVEL_CRITICAL = 3;
+}
+
+// 行情快照：对应行情源/交易引擎的 Tick 与快照数据结构。
+message MarketSnapshot {
+  string message_id = 1;
+  string symbol = 2;
+  double price = 3;
+  string ts_engine = 4;
+  string ts_exchange = 5;
+  int64 ts_exchange_ms = 6;
+  string source = 7;
+  optional double bid = 8;
+  optional double ask = 9;
+  optional double volume = 10;
+}
+
+// 交易指令：对应规则产生的 OrderIntent 与执行指令。
+message TradingCommand {
+  string message_id = 1;
+  string command_id = 2;
+  string intent_id = 3;
+  string rule_id = 4;
+  string client_order_id = 5;
+  string account = 6;
+  string symbol = 7;
+  Side side = 8;
+  double qty = 9;
+  OrderType order_type = 10;
+  optional double limit_price = 11;
+  double trigger_price = 12;
+  string reason = 13;
+  string ts_engine = 14;
+  string ts_exchange = 15;
+  bool dry_run = 16;
+  CommandAction action = 17;
+}
+
+// 监控状态：对应服务/实例/队列/资源状态上报。
+message MonitorStatus {
+  string message_id = 1;
+  string instance_id = 2;
+  string service_name = 3;
+  string status = 4;
+  bool healthy = 5;
+  string ts_engine = 6;
+  double cpu_percent = 7;
+  int64 memory_bytes = 8;
+  int64 queue_depth = 9;
+  int64 error_count = 10;
+  map<string, string> labels = 11;
+  MonitorLevel level = 12;
+}
+
+// 统一消息信封：所有跨模块/跨进程协议必须通过 oneof payload 承载。
+message MessageEnvelope {
+  uint32 protocol_version = 1;
+  string message_id = 2;
+  string topic = 3;
+  string published_at = 4;
+  oneof payload {
+    MarketSnapshot market_snapshot = 10;
+    TradingCommand trading_command = 11;
+    MonitorStatus monitor_status = 12;
+  }
+}

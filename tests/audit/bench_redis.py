@@ -23,7 +23,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import stat_summary, write_json
+from audit_common import stat_summary, write_json
 from task_engine.business.trading.executor import OrderExecutor
 from task_engine.core.delivery import DeliveryJournal
 from trading_helpers import (

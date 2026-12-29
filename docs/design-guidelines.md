@@ -20,6 +20,8 @@
 
 | 组件 | 在本系统中的职责 | 提供的语义 | 明确不提供 |
 |---|---|---|---|
+| `common/` | 零业务基础组件层：线程池、进程池、有锁/SPSC 队列、时间、脱敏 | 仅 stdlib、可复用、显式失败 | 业务语义、第三方依赖、反向依赖 core/network/business/messages、真无锁 MPMC（moodycamel 未绑定） |
+| `messages/` | 跨模块/跨进程协议单一真源 | ProtoBuf schema、确定性编解码与 fail-loud 校验 | 业务处理、持久化、传输实现；既有 JSON 链路迁移待 M-P2-02 |
 | EventBus | 同进程低延迟事件分发 | 进程内 pub/sub、有界历史 | 跨进程、持久化、可靠重放 |
 | NNG PUB/SUB | 全行情、特征、筛选中间结果等实时快照 | 直连分发、主题过滤、大消息压缩 | 持久化、业务 ACK、离线补收、历史重放 |
 | NNG PUSH/PULL | 远程任务快路径、点对点传输 | 传输背压、直接连接 | 持久化、业务 ACK、崩溃恢复 |
@@ -100,6 +102,7 @@ NNG 和 Redis 可以承担采集与缓冲，但不得被当作永久行情归档
 - **MSG-07 业务只依赖统一消息契约**：新的异步业务链路通过 `network/messaging.MessageBus` 发布和订阅，不得直接判断 NNG / Redis 后端。AUTO 只读取声明式 `ChannelPolicy.guarantee / scope`，禁止按 topic 名称、payload、当前负载或故障状态猜测通路。
 - **MSG-08 手动切换不得跨语义降级**：RELIABLE 只能选择 Redis Stream；REALTIME AUTO 选择 NNG，也可显式选择 Redis。`local` 仅保留既有进程内项目兼容，AUTO 永不选择它。运行中的覆盖只持久化暂存并在重启后生效，禁止发布端与订阅端在线切换到不同代际。
 - **MSG-09 专用接口不强行统一**：同步控制、`RunRequest / RunResult`、交易下单、SSE 推送及长期任务状态保持各自专用契约，不为了形式统一塞进通用消息接口。
+- **MSG-10 跨模块协议统一在 `messages/`**：新增或修改跨模块/跨进程消息结构（行情快照、交易指令、监控状态、统一信封及后续协议）必须先在 `messages/protocol.proto` 定义，再重新生成绑定并同步类型桩；编解码必须 deterministic、有大小上限、非法数据显式失败（`MessageCodecError`），禁止在业务模块复制协议定义。现有 JSON/HTTP/Redis/NNG 兼容链路在 `M-P2-02` 迁移完成前保持兼容，但不得再新增独立 JSON 协议变体；`messages/` 的 `protobuf` 为可选依赖，`core/` 与 `common/` 保持 stdlib-only。
 
 ### 4.2 可靠投递与 ACK
 
@@ -178,6 +181,7 @@ ticker → 权威归档或可靠 Stream（写序号/事件 ID）
 - [ ] ACK 发生在哪个可靠提交点之后？
 - [ ] 消费者离线、进程崩溃、Redis/NNG 重启和慢消费者分别如何恢复？
 - [ ] 指标、日志、健康检查和死信是否足以定位“消息在哪一段消失”？
+- [ ] 跨模块/跨进程消息协议是否在 `messages/protocol.proto` 定义并通过 `codec` 校验（或明确走旧 JSON 兼容窗口并登记迁移项）？
 - [ ] README、架构图和相关教程是否同步更新？
 
 至少覆盖以下测试：
@@ -196,4 +200,5 @@ ticker → 权威归档或可靠 Stream（写序号/事件 ID）
 - `RedisConsumerTask` / `NngConsumerTask` 配置了 inbox 台账（`journal_path` / `--redis-ingest-journal`、`--nng-ingest-journal`，两者默认均启用）时，确认顺序为“执行 → 结果快照落台账 → 写结果流/回传 → XACK”；重投命中 `applied` 只重放结果不重复执行，台账不可用时不 ACK。崩溃在“副作用已发生、尚未登记已应用”之间仍可能再执行一次，属于 at-least-once 的诚实边界，任务须自带幂等键。
 - 统一 `MessageBus` 已提供声明式 AUTO / 手动路由、NNG 实时适配、Redis Stream 可靠适配、路由解释、健康与审计；`/messaging` 和 `/api/v1/messaging*` 提供控制观测。可靠消息仍按 at-least-once 处理，业务必须用稳定 `message_id` 做幂等。
 - 现有 NNG 行情 demo 是“最新快照”链路，不要求每帧保存，不违反本准则；若需求变为完整行情留存，必须增加权威归档和缺口恢复，不得只调大 NNG 缓冲。
+- **2026-12-29 BATCH-38 落点（已按用户授权本地提交并重新冻结，待人工复核）**：新增 `common/` 零业务基础组件层（`thread_pool`/`process_pool`/`queue`/`timeutils`/`redaction`，仅 stdlib，不反向依赖 core/network/business/messages）；新增 `messages/protocol.proto` + 生成绑定/类型桩 + `codec.py`（`MarketSnapshot`/`TradingCommand`/`MonitorStatus`/`MessageEnvelope`，deterministic 与 `MessageCodecError` fail-loud）；JobRunner 复用固定有界线程池；`protobuf==6.33.6` 仅作为 `messages/` 可选依赖纳入锁文件（21 包）。诚实边界：moodycamel 是 C++ 头文件库且无 Python 绑定，`create_queue("moodycamel")` 显式 `QueueBackendUnavailable`，不伪造 native 无锁队列；`SPSCQueue` 仅保证 CPython GIL 下单生产者单消费者；现有 JSON/HTTP/Redis/NNG 协议尚未迁移到 ProtoBuf（登记 `M-P2-02`）；真实 CI/集群/掉电/现场核查仍未完成，整体仍 **NO-GO**。
 - 任何例外都必须写入设计 Spec，说明为什么不能采用默认载体、可能丢失或重复的范围、恢复方案和验收测试。未经评审不得通过配置开关、兼容 shim 或静默 fallback 绕过本准则。

@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Final
 
-from task_engine.core.security.redaction import redact
+from task_engine.common.redaction import redact
 from task_engine.core.storage_guard import open_guarded_sqlite
 
 log = logging.getLogger(__name__)

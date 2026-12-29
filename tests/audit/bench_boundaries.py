@@ -24,7 +24,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import write_json
+from audit_common import write_json
 from task_engine.business.trading import api as trading_api
 from task_engine.business.trading.executor import OrderExecutor
 from task_engine.business.trading.feed import RedisTickFeed

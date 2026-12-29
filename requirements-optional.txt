@@ -3,4 +3,5 @@
 #   python -m pip install --require-hashes -r requirements.lock
 # 本文件保留人类可读的版本区间意图（由 scripts/dependency_lock.py --check 校验一致）。
 pynng>=0.9,<1.0   # NNG 控制面与远程链路（缺省时自动降级为不启用）
+protobuf>=6.33,<7.0   # messages/ 跨模块 ProtoBuf 协议（可选；core/common 零第三方依赖）
 redis>=5.0,<9.0   # 多实例协调 / Redis Stream 任务入口（按需；锁定 8.1.0 已通过全量回归）

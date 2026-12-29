@@ -24,7 +24,7 @@ from typing import Any
 if __package__ in (None, ""):  # 直接以脚本运行时，让同级模块可导入
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import (
+from audit_common import (
     env_info,
     percentile,
     stat_summary,

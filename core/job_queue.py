@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
@@ -36,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from task_engine.common.thread_pool import BoundedDaemonThreadPool, ThreadPoolClosed
 from task_engine.core.storage_guard import open_guarded_sqlite
 from task_engine.core.task_levels import (
     level_for_priority,
@@ -1288,8 +1290,11 @@ class JobRunner:
         self._lease_renew_failures = 0
         self._lease_lost = 0
         self._active_lock = threading.Lock()
+        self._pool = BoundedDaemonThreadPool(concurrency, name_prefix="job-worker")
 
     def start(self) -> None:
+        if self._pool.closed:
+            raise RuntimeError("job runner thread pool is closed")
         # 单 Manager 场景：启动时立即回收上次遗留的 running 任务。
         # 多实例/协调模式必须关掉（recover_on_start=False）：同库里的 running
         # 可能是别的 Manager 正在跑的任务，强制回收会导致重复执行。
@@ -1302,6 +1307,7 @@ class JobRunner:
                 expired,
                 len(recovered),
             )
+        self._pool.start()
         self._thread = threading.Thread(
             target=self._loop, name="job-runner", daemon=True
         )
@@ -1331,6 +1337,10 @@ class JobRunner:
                 "active": len(self._active),
             }
 
+    def pool_stats(self) -> dict[str, Any]:
+        """执行线程池快照（固定 worker、排队/在跑/完成/失败）。"""
+        return self._pool.stats()
+
     def stop(self, drain_timeout: float | None = None) -> StopReport:
         """停止领取 → 排空在跑任务 → 超时则显式升级，返回可判定的停机结果。
 
@@ -1356,6 +1366,7 @@ class JobRunner:
             with self._active_lock:
                 idle = not self._active
             if idle:
+                self._pool.shutdown(wait=True, timeout=0.5)
                 return StopReport(drained=True)
             time.sleep(0.05)
         abandoned = self.active_jobs()
@@ -1367,7 +1378,9 @@ class JobRunner:
                 len(abandoned),
                 ",".join(job_id[:8] for job_id in abandoned),
             )
+            self._pool.shutdown(wait=False)
             return StopReport(drained=False, abandoned=abandoned)
+        self._pool.shutdown(wait=False)
         return StopReport(drained=True)
 
     def _loop(self) -> None:
@@ -1447,9 +1460,24 @@ class JobRunner:
             with self._active_lock:
                 self._active[job_id] = token
                 self._renewed_at[job_id] = time.monotonic()
-            threading.Thread(
-                target=self._run_one, args=(job,), name=f"job-{job_id[:8]}", daemon=True
-            ).start()
+            try:
+                self._pool.submit(
+                    functools.partial(self._run_one, job),
+                    name=f"job-{job_id[:8]}",
+                )
+            except ThreadPoolClosed:
+                with self._active_lock:
+                    self._active.pop(job_id, None)
+                    self._renewed_at.pop(job_id, None)
+                logger.warning(
+                    "job %s 未能提交：执行线程池已关闭，租约保留待恢复", job_id
+                )
+                return
+            except Exception:
+                with self._active_lock:
+                    self._active.pop(job_id, None)
+                    self._renewed_at.pop(job_id, None)
+                raise
 
     def _run_one(self, job: dict[str, Any]) -> None:
         job_id = str(job["id"])

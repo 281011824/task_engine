@@ -214,6 +214,10 @@ python run.py --isolation</code></pre>
       <div class="node core"><b>ProcessService</b><span>spawn 隔离 · 心跳 · 崩溃重启 · 有界停止</span></div>
       <div class="node core"><b>ThreadService</b><span>周期循环 · 可中断等待 · 指数退避</span></div>
     </div></div>
+    <div class="arch-row"><div class="arch-label">FOUNDATION</div><div class="arch-nodes">
+      <div class="node core"><b>common/</b><span>线程池 / 进程池 / 队列 / 时间 / 脱敏（零业务，仅 stdlib）</span></div>
+      <div class="node"><b>messages/</b><span>ProtoBuf 协议真源：行情快照 / 交易指令 / 监控状态 / 统一信封</span></div>
+    </div></div>
     <div class="arch-row"><div class="arch-label">BUSINESS</div><div class="arch-nodes">
       <div class="node"><b>tasks/</b><span>Counter / FileWatcher / TimedTask …</span></div>
       <div class="node"><b>TaskManager</b><span>一次性任务状态机与结果查询</span></div>
@@ -389,6 +393,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
       <tr><td>staging 长稳与故障注入</td><td><span class="badge done">45 分钟 PASS</span></td><td>270 样本、0 硬故障、最终收敛、0 遗留子进程</td></tr>
       <tr><td>全量工程回归</td><td><span class="badge done">ALL PASS</span></td><td><code>make test-all</code>：核心、协调、状态机、消费端、冒烟与演示</td></tr>
       <tr><td>执行载体统一</td><td><span class="badge done">已完成</span></td><td>任务声明 <code>execution</code>，启动日志逐条打印解析结果；非法/矛盾声明返回码 2</td></tr>
+      <tr><td>结构规范化与基础设施（BATCH-38）</td><td><span class="badge done">已提交/重冻结</span></td><td>JobRunner 固定有界线程池；<code>common/</code> 线程池/进程池/队列/时间/脱敏；<code>messages/</code> ProtoBuf 三类消息+Envelope+deterministic fail-loud codec；全量 919 passed / 222 文件 / 21 锁依赖；moodycamel 无 Python 绑定显式 fail-loud；已按用户授权本地提交并重新冻结，待人工复核</td></tr>
       <tr><td>外部任务监控</td><td><span class="badge done">已完成</span></td><td>租约注册 / 心跳判活 / pause-resume-stop 指令队列；<code>/status</code> 与 <code>cli.py list</code> 聚合展示</td></tr>
       <tr><td>子项目脚手架</td><td><span class="badge done">已完成</span></td><td><code>new-project --execution inline|external</code>；33 项模板/优先级/两步流程测试</td></tr>
       <tr><td>外部定义、内部引用</td><td><span class="badge done">已完成</span></td><td><code>tasks/video_samples.py</code> 引用层；引擎内实跑 4 个视频任务，<code>ok 10/10fps e2e3ms</code></td></tr>
@@ -420,7 +425,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
 </section>
 
 <section id="modules">
-  <div class="sec-head"><span class="sec-no">11</span><div><h2>模块地图：十类目录，一条单向依赖</h2><p>方框是目录职责，箭头是唯一允许的依赖方向；逐文件清单在下一节。</p></div></div>
+  <div class="sec-head"><span class="sec-no">11</span><div><h2>模块地图：十二类目录，一条单向依赖</h2><p>方框是目录职责，箭头是唯一允许的依赖方向；逐文件清单在下一节。</p></div></div>
   <div class="arch">
     <div class="arch-row">
       <div class="arch-label">入口层</div>
@@ -478,6 +483,13 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
         <div class="node control"><b>core/coordination/agent</b><span>心跳、槽位锁、本地收敛与 observed 上报</span></div>
       </div>
     </div>
+    <div class="arch-row">
+      <div class="arch-label">基础 · 协议</div>
+      <div class="arch-nodes">
+        <div class="node core"><b>common/</b><span>线程池 / 进程池 / 有锁与 SPSC 队列 / 时间 / 脱敏（零业务，仅 stdlib）</span></div>
+        <div class="node"><b>messages/</b><span>ProtoBuf 协议真源：MarketSnapshot / TradingCommand / MonitorStatus / MessageEnvelope + codec</span></div>
+      </div>
+    </div>
     <div class="arrow">发现 → 调度 → 执行（任务只依赖 core 与 network）</div>
     <div class="arch-row">
       <div class="arch-label">任务层</div>
@@ -501,8 +513,10 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
   <div class="table-wrap"><table>
     <thead><tr><th>模块目录</th><th>功能</th><th>依赖 →</th><th>被依赖 ←</th></tr></thead>
     <tbody>
-      <tr><td><code>core/</code></td><td>生命周期、发现注入、事件总线、扩展契约、持久队列、状态机、多实例协调</td><td>仅标准库与自身</td><td>network · tasks · business · adapters · examples</td></tr>
-      <tr><td><code>network/</code></td><td>三种入口收敛到 <code>dispatch()</code>；REST 管理、健康探针、SSE</td><td><code>core/</code></td><td>run.py · tasks · business · examples · scripts</td></tr>
+      <tr><td><code>common/</code></td><td>零业务基础组件：线程池、进程池、有锁/SPSC 队列、时间、脱敏</td><td>仅标准库与自身</td><td>core · network · tasks · business · scripts · tests</td></tr>
+      <tr><td><code>messages/</code></td><td>跨模块/跨进程 ProtoBuf 协议真源、确定性编解码与 fail-loud 校验</td><td>仅可选 <code>protobuf</code> 与自身</td><td>后续协议迁移与跨模块消息（M-P2-02）</td></tr>
+      <tr><td><code>core/</code></td><td>生命周期、发现注入、事件总线、扩展契约、持久队列、状态机、多实例协调</td><td><code>common/</code> + 标准库</td><td>network · tasks · business · adapters · examples</td></tr>
+      <tr><td><code>network/</code></td><td>三种入口收敛到 <code>dispatch()</code>；REST 管理、健康探针、SSE</td><td><code>core/</code> · <code>common/</code> · <code>messages/</code></td><td>run.py · tasks · business · examples · scripts</td></tr>
       <tr><td><code>tasks/</code></td><td>所有 <code>ThreadService</code> 子类：示例、消费端、热发现扫描</td><td><code>core/</code> · <code>network/</code></td><td>引擎发现并调度</td></tr>
       <tr><td><code>business/</code></td><td>业务定制逻辑（trading），经 <code>Extension</code> 挂载</td><td><code>core/</code> · <code>network/</code></td><td>仅 run.py 的 <code>--extension</code></td></tr>
       <tr><td><code>adapters/</code></td><td>与正式版 stock_services 的依赖适配与契约桥接</td><td><code>core/</code></td><td>迁移期业务代码</td></tr>
@@ -513,7 +527,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
     </tbody>
   </table></div>
 
-  <div class="callout"><b>依赖硬规则：</b><code>core/</code> 不 import <code>network/</code> / <code>business/</code> / <code>adapters/</code>；<code>network/</code> 不 import <code>business/</code>（业务经 <code>Extension</code> 注册路由）；<code>tasks/</code> 只依赖 <code>core/</code> 与 <code>network/</code>。三条边界由 <code>tests/test_core_purity.py</code> 守护。</div>
+  <div class="callout"><b>依赖硬规则：</b><code>core/</code> 不 import <code>network/</code> / <code>business/</code> / <code>adapters/</code>；<code>network/</code> 不 import <code>business/</code>（业务经 <code>Extension</code> 注册路由）；<code>tasks/</code> 只依赖 <code>core/</code> 与 <code>network/</code>；<code>common/</code> 不 import <code>core/</code>、<code>network/</code>、<code>business/</code>、<code>messages/</code>（仅 stdlib）；<code>messages/</code> 不 import 业务实现，新增协议只改 <code>protocol.proto</code> 后重新生成绑定。边界由 <code>tests/test_core_purity.py</code> 与 <code>tests/test_common_messages.py</code> 守护。</div>
   <div class="meta"><span class="chip ok">core 零业务</span><span class="chip ok">单向依赖</span><span>绿框 = 核心 / 协议</span><span>青框 = 协调</span></div>
 </section>
 
@@ -523,6 +537,8 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
 ├── <span class="file">run.py</span>    <span class="comment"># 组合根：CLI、扩展加载、协调、信号与停机</span>
 ├── <span class="file">cli.py</span>    <span class="comment"># 本地 CLI：启停 / 状态 / 单任务控制</span>
 ├── <span class="file">Makefile</span>    <span class="comment"># run / once / test / test-all</span>
+├── <span class="dir">common/</span>    <span class="comment"># 公共基础组件：线程池 / 进程池 / 队列 / 时间 / 脱敏（零业务，仅 stdlib）</span>
+├── <span class="dir">messages/</span>    <span class="comment"># ProtoBuf 协议真源：protocol.proto + protocol_pb2(.pyi) + codec.py</span>
 ├── <span class="dir">core/</span>    <span class="comment"># 核心模块：生命周期、调度、事件、队列（零网络协议）</span>
 │   ├── <span class="file">base.py</span>    <span class="comment"># ThreadService 执行内核</span>
 │   ├── <span class="file">execution.py</span>    <span class="comment"># 执行载体声明解析（thread / async / process / auto）</span>
@@ -602,7 +618,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
   <div class="callout warn"><b>当前结论：</b>task_engine sample 已具备单机运行、子进程隔离、热发现、统一控制面和经 45 分钟故障浸泡验证的多实例协调基线。下一阶段不是继续扩张功能，而是把同一套协调开关接入 stock_services 正式 runner，并用真实业务依赖完成端到端验收。</div>
 </section>
 
-<footer><span>task_engine / ARCHITECTURE &amp; FIELD MANUAL</span><span>CODE-BACKED · 2026-12-14 · STAGING VERIFIED</span></footer>
+<footer><span>task_engine / ARCHITECTURE &amp; FIELD MANUAL</span><span>CODE-BACKED · 2026-12-29 · BATCH-38 FROZEN</span></footer>
 </main>
 </div>
 <script>

@@ -674,14 +674,16 @@ class APIServer:
                         except (ValueError, TypeError) as exc:
                             self._send_json(400, {"error": str(exc)})
                         else:
-                            self._send_json(
-                                200,
-                                {
-                                    "jobs": jobs,
-                                    "count": len(jobs),
-                                    "pending": server_ref._job_store.pending_count(),
-                                },
-                            )
+                            jobs_payload: dict[str, Any] = {
+                                "jobs": jobs,
+                                "count": len(jobs),
+                                "pending": server_ref._job_store.pending_count(),
+                            }
+                            if server_ref._job_runner is not None:
+                                jobs_payload["runner_pool"] = (
+                                    server_ref._job_runner.pool_stats()
+                                )
+                            self._send_json(200, jobs_payload)
 
                 # /api/v1/task-types        → 列出可用的任务类
                 elif path == "/api/v1/task-types":
@@ -819,6 +821,21 @@ class APIServer:
                                     "method": "GET",
                                     "path": "/api/v1/task-types",
                                     "desc": "List available task class names",
+                                },
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/jobs",
+                                    "desc": "List durable jobs + JobRunner thread pool",
+                                },
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/workers",
+                                    "desc": "Worker process pool + JobRunner thread pool",
+                                },
+                                {
+                                    "method": "GET",
+                                    "path": "/api/v1/external/tasks",
+                                    "desc": "List external task leases",
                                 },
                             ],
                         },
@@ -1938,19 +1955,25 @@ class APIServer:
         )
 
     def _handle_workers(self, handler) -> None:
-        """GET /api/v1/workers — Worker 池视图。"""
+        """GET /api/v1/workers — Worker 池视图 + JobRunner 线程池视图。"""
+        runner_pool = (
+            self._job_runner.pool_stats() if self._job_runner is not None else None
+        )
         if self._worker is None or not hasattr(self._worker, "worker_view"):
-            handler._send_json(
-                200,
-                {
-                    "enabled": False,
-                    "count": 0,
-                    "workers": [],
-                    "hint": "start engine with --worker-process",
-                },
-            )
+            payload: dict[str, Any] = {
+                "enabled": False,
+                "count": 0,
+                "workers": [],
+                "hint": "start engine with --worker-process",
+            }
+            if runner_pool is not None:
+                payload["job_runner_pool"] = runner_pool
+            handler._send_json(200, payload)
             return
-        handler._send_json(200, {"enabled": True, **self._worker.worker_view()})
+        payload = {"enabled": True, **self._worker.worker_view()}
+        if runner_pool is not None:
+            payload["job_runner_pool"] = runner_pool
+        handler._send_json(200, payload)
 
     def _handle_history(self, handler) -> None:
         """GET /api/v1/history?service=<name>&limit=<n> — 查询持久化运行历史。"""

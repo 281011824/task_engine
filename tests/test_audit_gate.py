@@ -17,7 +17,7 @@ if str(AUDIT_DIR) not in sys.path:
 
 # 脚本模块依赖上面的 sys.path 注入，必须晚于它导入
 import run_gate  # noqa: E402
-from common import percentile, stat_summary  # noqa: E402
+from audit_common import percentile, stat_summary  # noqa: E402
 
 SLO_FIXTURE = {
     "schema_version": 1,

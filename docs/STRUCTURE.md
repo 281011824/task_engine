@@ -13,6 +13,8 @@ task_engine/
 ├── Makefile          快捷命令（run / test / demo / audit-gate）
 ├── pyproject.toml    ruff / mypy 配置
 ├── core/             ① 核心模块
+├── common/           ⑪ 公共基础组件（线程池/进程池/队列/时间/脱敏，零业务语义）
+├── messages/         ⑫ 跨模块/跨进程消息协议（ProtoBuf 单一真源）
 ├── network/          ② 网络接口模块
 ├── docs/             ③ 文档模块（含 docs/specs/）
 ├── tests/            ④ 测试模块
@@ -31,7 +33,7 @@ task_engine/
 `examples/` 不属于九类模块，它是**可运行入口**（教程与端到端自测），
 因此不放进 `tests/`，避免被 pytest 误收集。
 
-## 2. 九个模块目录的职责
+## 2. 模块目录的职责
 
 ### ① `core/` — 核心模块
 
@@ -185,6 +187,38 @@ logger 名为 `task_engine.adapters`。
 （面板读写配置）依赖，不反向 import 业务或核心运行对象；`tasks/*.json` 与
 `registry.json` 属运行期产物，已在 `.gitignore` 中忽略。
 
+### ⑪ `common/` — 公共基础组件
+
+统一收拢零业务语义、仅依赖 Python 标准库的可复用基础组件；`core/`、`network/`、
+`business/` 可依赖它，它不反向依赖任何引擎层。
+
+| 内容 | 示例 |
+|------|------|
+| 有界可复用守护线程池 | `thread_pool.py`（`BoundedDaemonThreadPool`，供 JobRunner 使用） |
+| 进程池封装 | `process_pool.py`（`BoundedProcessPool`，面向短任务/CPU 批处理，区别于 `core.worker_pool` 的常驻服务宿主） |
+| 队列组件 | `queue.py`（`LockedQueue` 有锁有界队列、`SPSCQueue` CPython GIL 原子无显式锁队列、`create_queue` 工厂） |
+| 时间工具 | `timeutils.py`（`utc_now` / `utc_ms_now`，统一毫秒 UTC ISO） |
+| 脱敏规则 | `redaction.py`（日志/审计/快照共用） |
+
+**边界**：`common/` 不 import `core/`、`network/`、`business/`、`messages/`；
+moodycamel 为 C++ 头文件库，当前无 Python 绑定，`create_queue("moodycamel")` 显式
+fail-loud，不静默回退冒充 native 无锁实现；接入 native 绑定后再扩展适配器。
+
+### ⑫ `messages/` — 跨模块消息协议（ProtoBuf）
+
+所有跨模块/跨进程通信协议的单一真源：
+
+| 内容 | 示例 |
+|------|------|
+| 协议定义 | `protocol.proto`（`MarketSnapshot` / `TradingCommand` / `MonitorStatus` / `MessageEnvelope`） |
+| Python 绑定 | `protocol_pb2.py` + `protocol_pb2.pyi`（protoc 生成 + 类型桩；生成文件已从 ruff/mypy 检查中排除） |
+| 编解码与校验 | `codec.py`（deterministic 序列化、信封版本/必填字段校验、`MessageCodecError` fail-loud） |
+| 统一导出 | `__init__.py`（消息类 + 编解码函数） |
+
+**边界**：新增协议必须先改 `protocol.proto` 再重新生成绑定；业务模块不得另起
+协议格式。`messages/` 只依赖可选 `protobuf`（已在 `requirements-optional.txt` 与
+`requirements.lock` 固定），`core/` 与 `common/` 仍保持零第三方依赖。
+
 ## 3. 依赖方向
 
 ```
@@ -203,8 +237,13 @@ logger 名为 `task_engine.adapters`。
                         │   network/   │  协议收敛
                         └──────┬───────┘
                                ▼
+                        ┌──────────────┐        ┌──────────────┐
+                        │    core/     │───────▶│   common/    │  纯基础组件
+                        └──────┬───────┘        └──────────────┘
+                               │
+                               ▼
                         ┌──────────────┐
-                        │    core/     │  纯逻辑
+                        │  messages/   │  ProtoBuf 协议真源
                         └──────────────┘
 ```
 
@@ -216,6 +255,11 @@ logger 名为 `task_engine.adapters`。
 4. 任务（`tasks/`）只依赖 `core/` 与 `network/`，不依赖 `business/`。
 5. `tasks/` 引用引擎之外的任务定义时，只能"继承一层"再暴露（见 `tasks/video_samples.py`），
    且外部包不可用时必须能明确报错并跳过，不能让引擎启动失败。
+6. `common/` 是零业务语义的基础层，可被上层依赖，但不得 import `core/`、
+   `network/`、`business/` 或 `messages/`；`messages/` 只提供协议定义/编解码，
+   不 import 业务实现。`core/thread_pool.py` 与 `core/security/redaction.py`
+   保留薄兼容自旧路径导出，真实实现分别位于 `common/thread_pool.py` 与
+   `common/redaction.py`。
 
 ## 4. 落位决策表
 
@@ -225,7 +269,9 @@ logger 名为 `task_engine.adapters`。
 | 声明任务用哪种执行载体 | 任务类属性 `execution = "auto" / "thread" / "async" / "process"` | 只声明，不自己开线程/进程；非法声明启动失败 |
 | 引用引擎外部的任务定义 | `tasks/<ref>.py` 继承一层后暴露 | 原样 import 不会被发现；外部包缺失要可跳过 |
 | 新的子项目骨架 / 模板 | `scaffold/templates/project/` + `generator.py` 落位 | 参数默认值只改 `spec.py`，模板由测试保证一致 |
-| 新的协议入口（Kafka / gRPC / ZMQ） | `network/` 新增 consumer 适配 + 复用 `transport.dispatch()` | 不要复制执行逻辑 |
+| 新的跨模块/跨进程消息协议 | `messages/protocol.proto` + 重新生成 `protocol_pb2.py`/`.pyi` + `codec.py` 校验 | 单一 ProtoBuf 真源；不得在业务模块另起协议格式 |
+| 新的可复用基础组件（线程/进程/队列/时间/脱敏等） | `common/` | 零业务语义、仅 stdlib；不得反向 import core/network/business/messages |
+| 新的协议入口（Kafka / gRPC / ZMQ） | `network/` 新增 consumer 适配 + 复用 `transport.dispatch()` + 协议消息定义放 `messages/` | 不要复制执行逻辑 |
 | 新的 HTTP 端点 | 业务用 `Extension` + `RouteRegistry`；通用探针放 `network/http/` | 鉴权在统一入口完成 |
 | 新的核心调度能力 | `core/` | 禁止业务字段；补 `test_core_purity` 覆盖 |
 | 新的业务规则 | `business/<domain>/` | 必须经 `Extension` 挂载 |
@@ -247,6 +293,9 @@ from task_engine.core.base import ThreadService
 from task_engine.core.events import EventBus
 from task_engine.core.execution import resolve_execution
 from task_engine.core.external import ExternalTaskRegistry
+from task_engine.common.thread_pool import BoundedDaemonThreadPool
+from task_engine.common.queue import LockedQueue, create_queue
+from task_engine.messages import MarketSnapshot, MessageEnvelope, make_envelope
 from task_engine.network.transport import RunRequest, RunResult
 from task_engine.network.http.api_server import APIServer
 from task_engine.network.http.health import HealthServer
