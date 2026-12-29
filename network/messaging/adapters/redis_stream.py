@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
@@ -27,6 +30,19 @@ from task_engine.core.redis_compat import (
 from task_engine.core.redis_stream_support import (
     dead_letter_stream,
     parse_pending_entry,
+)
+from task_engine.messages.codec import MessageCodecError
+from task_engine.messages.compat import (
+    PROTOCOL_JSON,
+    PROTOCOL_PROTOBUF_V1,
+    ProtocolCompatError,
+    ProtocolNegotiationError,
+    decode_transport,
+    encode_transport,
+    legacy_envelope_to_protobuf,
+    normalize_protocol_options,
+    protobuf_envelope_to_legacy,
+    select_topic_protocol,
 )
 from task_engine.network.messaging.api import (
     Message,
@@ -218,7 +234,7 @@ class RedisStreamSubscription:
                 self._stats["received"] += 1
                 delivery_count = self._delivery_count(str(message_id))
                 try:
-                    envelope = self._decode(fields)
+                    envelope = self._adapter._decode(fields, self._topic)
                     try:
                         message = Message.from_envelope(
                             self._topic, envelope, delivery_count=delivery_count
@@ -264,27 +280,13 @@ class RedisStreamSubscription:
         finally:
             self._run_lock.release()
 
-    @staticmethod
-    def _decode(fields: Any) -> dict[str, Any]:
-        if not isinstance(fields, dict):
-            raise PermanentMessageError("Redis message fields must be a mapping")
-        raw = fields.get("envelope")
-        if not isinstance(raw, str):
-            raise PermanentMessageError("Redis message requires an envelope field")
-        try:
-            envelope = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise PermanentMessageError(f"invalid message envelope: {exc}") from exc
-        if not isinstance(envelope, dict):
-            raise PermanentMessageError("message envelope must be an object")
-        return envelope
-
     def status(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "topic": self._topic,
             "stream": self._stream,
             "group": self._group,
             "consumer": self._consumer,
+            "protocol": self._adapter.protocol_for(self._topic),
             "closed": self._closed,
             "ok": not self._closed,
             "last_error": self._last_error,
@@ -328,7 +330,16 @@ class RedisStreamAdapter:
         claim_min_idle_ms: int = 60_000,
         claim_interval: float = 30.0,
         client: Any = None,
+        protocol: str = PROTOCOL_JSON,
+        protocol_overrides: Mapping[str, str] | None = None,
     ) -> None:
+        self._protocol, self._protocol_overrides = normalize_protocol_options(
+            protocol, protocol_overrides
+        )
+        self._protocol_counts: dict[str, int] = {
+            PROTOCOL_JSON: 0,
+            PROTOCOL_PROTOBUF_V1: 0,
+        }
         if not stream_prefix:
             raise ValueError("stream_prefix must not be blank")
         if not group.strip() or not consumer_name.strip():
@@ -527,16 +538,92 @@ class RedisStreamAdapter:
             return
         self._last_trim_error = ""
 
+    def _decode(self, fields: Any, topic: str) -> dict[str, Any]:  # noqa: ARG002
+        if not isinstance(fields, dict):
+            raise PermanentMessageError("Redis message fields must be a mapping")
+        protocol_raw = fields.get("protocol", PROTOCOL_JSON)
+        if isinstance(protocol_raw, (bytes, bytearray)):
+            protocol = bytes(protocol_raw).decode("ascii", errors="replace")
+        elif isinstance(protocol_raw, str):
+            protocol = protocol_raw
+        else:
+            raise PermanentMessageError("Redis message protocol must be a string")
+        raw = fields.get("envelope")
+        if protocol == PROTOCOL_JSON:
+            if not isinstance(raw, str):
+                raise PermanentMessageError("Redis message requires an envelope field")
+            try:
+                envelope = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise PermanentMessageError(f"invalid message envelope: {exc}") from exc
+            if not isinstance(envelope, dict):
+                raise PermanentMessageError("message envelope must be an object")
+            return envelope
+        if protocol == PROTOCOL_PROTOBUF_V1:
+            if isinstance(raw, (bytes, bytearray)):
+                encoded = bytes(raw).decode("ascii", errors="strict")
+            elif isinstance(raw, str):
+                encoded = raw
+            else:
+                raise PermanentMessageError(
+                    "protobuf.v1 Redis message requires base64 envelope field"
+                )
+            try:
+                decoded = base64.b64decode(encoded, validate=True)
+                proto = decode_transport(decoded, PROTOCOL_PROTOBUF_V1)
+                return protobuf_envelope_to_legacy(proto)
+            except (
+                ValueError,
+                binascii.Error,
+                MessageCodecError,
+                ProtocolCompatError,
+                ProtocolNegotiationError,
+            ) as exc:
+                raise PermanentMessageError(
+                    f"invalid protobuf.v1 message envelope: {exc}"
+                ) from exc
+        raise PermanentMessageError(f"unsupported Redis message protocol: {protocol!r}")
+
     def stream_name(self, topic: str) -> str:
         return f"{self.stream_prefix}{topic}"
+
+    def protocol_for(self, topic: str) -> str:
+        return select_topic_protocol(
+            topic, self._protocol, overrides=self._protocol_overrides
+        )
+
+    def set_protocol_override(self, topic: str, protocol: str | None) -> None:
+        if not isinstance(topic, str) or not topic.strip():
+            raise ProtocolCompatError("topic must be non-empty")
+        if protocol is None:
+            self._protocol_overrides.pop(topic, None)
+            return
+        if protocol not in (PROTOCOL_JSON, PROTOCOL_PROTOBUF_V1):
+            raise ProtocolNegotiationError(
+                f"unsupported protocol override: {protocol!r}"
+            )
+        self._protocol_overrides[topic] = protocol
 
     def publish(self, message: Message) -> PublishReceipt:
         if self._closed:
             raise RouteUnavailable("Redis 通路已关闭")
         stream = self.stream_name(message.topic)
-        envelope = json.dumps(
-            message.to_envelope(), ensure_ascii=False, separators=(",", ":")
-        )
+        protocol = self.protocol_for(message.topic)
+        if protocol == PROTOCOL_JSON:
+            payload_fields: dict[str, Any] = {
+                "envelope": json.dumps(
+                    message.to_envelope(), ensure_ascii=False, separators=(",", ":")
+                )
+            }
+        else:
+            protobuf_envelope = legacy_envelope_to_protobuf(
+                message.topic, message.to_envelope()
+            )
+            raw = encode_transport(protobuf_envelope, protocol)
+            payload_fields = {
+                "protocol": protocol,
+                "envelope": base64.b64encode(raw).decode("ascii"),
+            }
         try:
             depth = self._stream_depth(stream)
         except Exception as exc:
@@ -563,13 +650,14 @@ class RedisStreamAdapter:
                 "请扩容/加速消费者、提高 maxlen，或在确认后执行安全归档"
             )
         try:
-            self.client.xadd(stream, {"envelope": envelope})
+            self.client.xadd(stream, payload_fields)
         except Exception as exc:
             self._publish_errors += 1
             self._last_error = str(exc)
             log.error("Redis XADD failed topic=%s: %s", message.topic, exc)
             raise
         self._published += 1
+        self._protocol_counts[protocol] = self._protocol_counts.get(protocol, 0) + 1
         self._last_error = ""
         return PublishReceipt(message.message_id, message.topic, message.published_at)
 
@@ -596,6 +684,9 @@ class RedisStreamAdapter:
     def status(self) -> dict[str, Any]:
         return {
             "backend": self.backend,
+            "protocol": self._protocol,
+            "protocol_overrides": dict(self._protocol_overrides),
+            "protocol_counts": dict(self._protocol_counts),
             "published": self._published,
             "publish_errors": self._publish_errors,
             "last_error": self._last_error,

@@ -1,7 +1,7 @@
 # 后续执行路线图（BATCH-39 收尾后）
 
 > 日期：2026-12-29
-> 前置：BATCH-39 必需开发任务 `M-06/M-08`、`O-01` 已开发/测试/文档收尾完成；R11 15 项调整优化后全量复验 **1029 passed / 0 skipped / 248 文件**（详见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`）；主提交 `7c9d654` 已推送 `origin/main`；本轮调整增量待授权提交/重冻结；整体仍 **NO-GO**。
+> 前置：BATCH-39 必需开发任务 `M-06/M-08`、`O-01` 已开发/测试/文档收尾完成；R11 15 项调整优化后全量复验 **1034 passed / 0 skipped / 249 文件**（详见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`）；主提交 `7c9d654` 已推送 `origin/main`；本轮调整增量待授权提交/重冻结；整体仍 **NO-GO**。
 
 ## 1. 阶段 0：BATCH-39 发布收尾（获得授权后立即执行）
 
@@ -75,6 +75,12 @@ BoundedProcessPool 本轮已补充安全批处理入口（`map_collect`：逐项
 
 ## 8. 2026-12-29 NO-GO 剩余差距与执行顺序
 
-- **内部可执行剩余任务 7 项**：`P-06`（CLOSED-PENDING-REVIEW：连接限速 + 总请求 deadline + 部署默认值已完成，待复核）；`M-P2-02`（IN PROGRESS：兼容层/协商/golden 已启动，业务入口接入待续，2027-02-10）；`Q-P3-01`（2027-02-28）；`M-01`（2027-02-15）、`M-02`（2027-02-20）、`M-03`（2027-03-10）、`M-04`（2027-03-31）、`M-05`（2027-03-20）。`F-06` 已本地完成转 `CLOSED-PENDING-REVIEW`；R12 P0/P1 已提交 `132886d`。
+- **内部可执行剩余任务 6 项**：`P-06`（CLOSED-PENDING-REVIEW：连接限速 + 总请求 deadline + 部署默认值已完成，待复核）；`M-P2-02`（CLOSED-PENDING-REVIEW：HTTP/Redis/NNG 入口接入与灰度回滚演练完成，2027-02-10）；`Q-P3-01`（2027-02-28）；`M-01`（2027-02-15）、`M-02`（2027-02-20）、`M-03`（2027-03-10）、`M-04`（2027-03-31）、`M-05`（2027-03-20）。`F-06` 已本地完成转 `CLOSED-PENDING-REVIEW`；R12 P0/P1 已提交 `132886d`。
 - **人工复核/外部证据（无法用代码批次替代）**：同 commit 真实 CI 成功与签名制品上传验签（含 Windows portable job、promtool）；真实集群多 AZ/PDB/滚动失败回滚；掉电注入与 WORM/销毁审批留证；NNG 现场核查；真实 Redis 7.2/密钥旋转演练/4h soak 与混合负载峰值；12 条告警阈值负责人签字；各 `CLOSED-PENDING-REVIEW` 任务人工复核。
-- **执行顺序**：① 推送当前提交并按授权重冻结/验真；② P-06 已完成转 `CLOSED-PENDING-REVIEW`；③ `M-P2-02` 兼容层已启动（剩业务入口接入与真实组件双轨/灰度演练）；④ 按到期日推进 `M-01/M-02/M-03/M-04/M-05/Q-P3-01` 与外部证据并行；外部证据齐备且人工签核前整体保持 **NO-GO**。
+- **执行顺序**：① 推送当前提交并按授权重冻结/验真；② P-06 已完成转 `CLOSED-PENDING-REVIEW`；③ `M-P2-02` 已转 `CLOSED-PENDING-REVIEW`（真实 HTTP/Redis/NNG 灰度/回滚演练完成）；④ 按到期日推进 `M-01/M-02/M-03/M-04/M-05/Q-P3-01` 与外部证据并行；外部证据齐备且人工签核前整体保持 **NO-GO**。
+
+## 9. 2026-12-29 M-P2-02 接入与灰度演练记录
+
+- 代码：`messages/compat.py` 桥接函数；HTTP `POST /api/v1/messaging/channels/<topic>/publish` 与 `/protocol` 运行期灰度/回滚；`RedisStreamAdapter`/`NngAdapter`/`LocalAdapter` 支持 `protocol` + `protocol_overrides` 与运行时 override；配置 `read_config`/`create_bus` 校验并透传。
+- 演练（`tests/test_protocol_gray_integration.py` 5 passed）：真实 HTTP server 双轨请求与 422；真实 Redis 6.0.16 JSON→protobuf.v1→JSON 混合写入与逐条解码；真实 TCP NNG socket 灰度/回滚接收；LocalAdapter 同步验证。
+- 边界：Redis 6.0.16 无 XAUTOCLAIM，完整消费组接管语义需生产 Redis 7.2/集群演练；外部现场与人工复核未完成，整体仍 NO-GO。

@@ -11,6 +11,18 @@ from typing import Any
 from urllib.parse import unquote
 
 from task_engine.core.extensions import Extension, ExtensionContext
+from task_engine.messages.codec import MAX_MESSAGE_BYTES, MessageCodecError
+from task_engine.messages.compat import (
+    PROTOCOL_JSON,
+    PROTOCOL_PROTOBUF_V1,
+    ProtocolCompatError,
+    ProtocolNegotiationError,
+    decode_transport,
+    envelope_from_json,
+    protobuf_envelope_to_legacy,
+    select_topic_protocol,
+)
+from task_engine.network.messaging.api import Message
 from task_engine.network.messaging.bus import MessageBus
 from task_engine.network.messaging.config import (
     load_bus,
@@ -194,6 +206,14 @@ class MessagingExtension(Extension):
             _error(handler, 503, str(exc))
 
     def _post_channel(self, handler: Any, path: str) -> None:
+        publish_topic = self._topic_from_path(path, "/publish")
+        if publish_topic:
+            self._post_publish(handler, publish_topic)
+            return
+        protocol_topic = self._topic_from_path(path, "/protocol")
+        if protocol_topic:
+            self._post_protocol_override(handler, protocol_topic)
+            return
         topic = self._topic_from_path(path, "/override")
         if not topic:
             _error(handler, 404, "channel override route not found")
@@ -235,6 +255,129 @@ class MessagingExtension(Extension):
             _error(handler, 409, str(exc))
         except OSError as exc:
             _error(handler, 500, f"配置写入失败：{exc}")
+        except Exception as exc:
+            _error(handler, 503, str(exc))
+
+    @staticmethod
+    def _read_raw_body(handler: Any) -> bytes:
+        raw_length = handler.headers.get("Content-Length")
+        if raw_length is None or not str(raw_length).strip():
+            raise ValueError("Content-Length is required")
+        try:
+            length = int(str(raw_length))
+        except ValueError as exc:
+            raise ValueError(f"invalid Content-Length: {raw_length!r}") from exc
+        if length <= 0:
+            raise ValueError("request body must not be empty")
+        if length > MAX_MESSAGE_BYTES:
+            raise ValueError(f"request body too large: {length} > {MAX_MESSAGE_BYTES}")
+        body = handler.rfile.read(length)
+        if not isinstance(body, (bytes, bytearray)) or len(body) != length:
+            raise ValueError("incomplete request body")
+        return bytes(body)
+
+    @staticmethod
+    def _parse_publish_message(
+        topic: str, body: bytes, content_type: str, protocol_header: str
+    ) -> tuple[Message, str]:
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        offered = protocol_header.strip() or (
+            PROTOCOL_PROTOBUF_V1
+            if media_type in ("application/x-protobuf", "application/protobuf")
+            else PROTOCOL_JSON
+        )
+        protocol = select_topic_protocol(topic, offered, allow_legacy_json=True)
+        if media_type in ("application/x-protobuf", "application/protobuf"):
+            if protocol != PROTOCOL_PROTOBUF_V1:
+                raise ProtocolNegotiationError(
+                    f"protobuf content-type conflicts with protocol {protocol!r}"
+                )
+            proto = decode_transport(body, protocol)
+            legacy = protobuf_envelope_to_legacy(proto)
+            return Message.from_envelope(topic, legacy), protocol
+        if media_type != "application/json":
+            raise ValueError(
+                f"unsupported Content-Type: {media_type or '<empty>'}; "
+                "expected application/json or application/x-protobuf"
+            )
+        try:
+            doc = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolCompatError(f"invalid JSON body: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise ProtocolCompatError("JSON body must be an object")
+        if protocol == PROTOCOL_PROTOBUF_V1 or "protocol_version" in doc:
+            proto = envelope_from_json(doc)
+            legacy = protobuf_envelope_to_legacy(proto)
+            return Message.from_envelope(topic, legacy), PROTOCOL_PROTOBUF_V1
+        return Message.from_envelope(topic, doc), PROTOCOL_JSON
+
+    def _post_publish(self, handler: Any, topic: str) -> None:
+        try:
+            bus = self._require_bus()
+            headers = handler.headers
+            content_type = str(headers.get("Content-Type", ""))
+            protocol_header = str(headers.get("X-Protocol", ""))
+            body = self._read_raw_body(handler)
+            message, request_protocol = self._parse_publish_message(
+                topic, body, content_type, protocol_header
+            )
+            bus.publish(
+                topic,
+                message.payload,
+                message_id=message.message_id,
+                published_at=message.published_at,
+            )
+            transport_protocol = bus.protocol_for(topic)
+            _json(
+                handler,
+                202,
+                {
+                    "accepted": True,
+                    "topic": topic,
+                    "message_id": message.message_id,
+                    "request_protocol": request_protocol,
+                    "transport_protocol": transport_protocol,
+                },
+            )
+        except (
+            ValueError,
+            ProtocolCompatError,
+            ProtocolNegotiationError,
+            MessageCodecError,
+        ) as exc:
+            _error(handler, 422, str(exc))
+        except MessagingError as exc:
+            _error(handler, 409, str(exc))
+        except Exception as exc:
+            _error(handler, 503, str(exc))
+
+    def _post_protocol_override(self, handler: Any, topic: str) -> None:
+        try:
+            bus = self._require_bus()
+            ok, payload = handler._read_json()
+            if not ok:
+                _error(handler, 400, str(payload.get("error", "invalid JSON")))
+                return
+            if not isinstance(payload, dict) or set(payload) != {"protocol"}:
+                raise ValueError("body must contain only protocol")
+            protocol = payload["protocol"]
+            if protocol is not None and not isinstance(protocol, str):
+                raise ValueError("protocol must be a string or null")
+            effective = bus.set_protocol_override(topic, protocol)
+            _json(
+                handler,
+                200,
+                {
+                    "topic": topic,
+                    "protocol": effective,
+                    "runtime_override": protocol is not None,
+                },
+            )
+        except (ValueError, ProtocolCompatError, ProtocolNegotiationError) as exc:
+            _error(handler, 422, str(exc))
+        except MessagingError as exc:
+            _error(handler, 409, str(exc))
         except Exception as exc:
             _error(handler, 503, str(exc))
 

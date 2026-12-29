@@ -427,6 +427,83 @@ def envelope_from_json(
     return envelope
 
 
+def normalize_protocol_options(
+    protocol: str = PROTOCOL_JSON,
+    overrides: Mapping[str, str] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """校验并归一化 adapter 的默认协议与按 topic 覆盖映射。"""
+    if protocol not in SUPPORTED_PROTOCOLS:
+        raise ProtocolNegotiationError(
+            f"unsupported protocol: {protocol!r}; supported={list(SUPPORTED_PROTOCOLS)}"
+        )
+    normalized: dict[str, str] = {}
+    if overrides is not None:
+        if not isinstance(overrides, Mapping):
+            raise ProtocolCompatError("protocol_overrides must be an object")
+        for topic, value in overrides.items():
+            if not isinstance(topic, str) or not topic.strip():
+                raise ProtocolCompatError(
+                    f"protocol_overrides topic must be non-empty string, got {topic!r}"
+                )
+            if not isinstance(value, str) or value not in SUPPORTED_PROTOCOLS:
+                raise ProtocolNegotiationError(
+                    f"unsupported protocol override for topic {topic!r}: {value!r}"
+                )
+            normalized[topic] = value
+    return protocol, normalized
+
+
+def legacy_envelope_to_protobuf(
+    topic: str, envelope: Mapping[str, Any]
+) -> pb.MessageEnvelope:
+    """旧 ``Message.to_envelope()`` 字典 → ProtoBuf Envelope。
+
+    仅接受 payload 为单键 ``{kind: fields}``（三类已注册消息之一）；其他旧 JSON
+    payload 不属于 ProtoBuf v1 映射范围，必须显式失败，不能伪造或静默保留。
+    """
+    doc = _require_mapping(envelope, "legacy_envelope")
+    if doc.get("version") != 1:
+        raise ProtocolCompatError(
+            f"unsupported legacy envelope version: {doc.get('version')!r}"
+        )
+    envelope_topic = _req_str(doc, "topic", "legacy_envelope")
+    if envelope_topic != topic:
+        raise ProtocolCompatError(
+            f"legacy envelope topic mismatch: {envelope_topic!r} != {topic!r}"
+        )
+    payload = _require_mapping(doc.get("payload"), "legacy_envelope.payload")
+    if len(payload) != 1:
+        raise ProtocolCompatError(
+            "protobuf.v1 requires payload as single-key {kind: fields}; "
+            f"got keys={sorted(payload)}"
+        )
+    kind = next(iter(payload))
+    if kind not in _JSON_PAYLOAD_TYPES:
+        raise ProtocolCompatError(
+            f"payload kind {kind!r} is not registered in protobuf.v1"
+        )
+    canonical: dict[str, Any] = {
+        "protocol_version": PROTOCOL_VERSION,
+        "message_id": _req_str(doc, "message_id", "legacy_envelope"),
+        "topic": envelope_topic,
+        "published_at": _req_str(doc, "published_at", "legacy_envelope"),
+        "payload": {kind: payload[kind]},
+    }
+    return envelope_from_json(canonical)
+
+
+def protobuf_envelope_to_legacy(envelope: pb.MessageEnvelope) -> dict[str, Any]:
+    """ProtoBuf Envelope → 旧 Message envelope 字典（双轨业务语义一致）。"""
+    doc = envelope_to_json(envelope)
+    return {
+        "version": 1,
+        "message_id": doc["message_id"],
+        "topic": doc["topic"],
+        "published_at": doc["published_at"],
+        "payload": doc["payload"],
+    }
+
+
 def encode_transport(envelope: pb.MessageEnvelope, protocol: str) -> bytes:
     """按协商协议编码传输字节；未知协议 fail-loud。"""
     if protocol == PROTOCOL_PROTOBUF_V1:
@@ -466,6 +543,9 @@ __all__ = [
     "encode_transport",
     "envelope_from_json",
     "envelope_to_json",
+    "legacy_envelope_to_protobuf",
     "negotiate_protocol",
+    "normalize_protocol_options",
+    "protobuf_envelope_to_legacy",
     "select_topic_protocol",
 ]

@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import threading
 from collections import deque
+from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
 from task_engine.core.delivery.inbox_guard import InboxBusy, InboxGuard
+from task_engine.messages.compat import (
+    PROTOCOL_JSON,
+    PROTOCOL_PROTOBUF_V1,
+    ProtocolCompatError,
+    ProtocolNegotiationError,
+    decode_transport,
+    encode_transport,
+    legacy_envelope_to_protobuf,
+    normalize_protocol_options,
+    protobuf_envelope_to_legacy,
+    select_topic_protocol,
+)
 from task_engine.network.messaging.api import Message, MessageHandler, PublishReceipt
 from task_engine.network.messaging.errors import RouteUnavailable
 from task_engine.network.messaging.policy import (
@@ -17,11 +32,53 @@ from task_engine.network.messaging.policy import (
 )
 from task_engine.network.pubsub import LocalTransport, NngTransport, Transport
 
+_PROTOCOL_MARKER = "__protocol__"
+_ENVELOPE_B64 = "__envelope_b64__"
+
+
+def _encode_transport_payload(
+    topic: str, message: Message, protocol: str
+) -> dict[str, Any]:
+    """把业务 Message 编码为 transport dict；默认旧 JSON 内容保持原样。"""
+    if protocol == PROTOCOL_JSON:
+        return message.to_envelope()
+    if protocol == PROTOCOL_PROTOBUF_V1:
+        proto = legacy_envelope_to_protobuf(topic, message.to_envelope())
+        raw = encode_transport(proto, protocol)
+        return {
+            _PROTOCOL_MARKER: protocol,
+            _ENVELOPE_B64: base64.b64encode(raw).decode("ascii"),
+        }
+    raise ProtocolNegotiationError(f"unsupported protocol: {protocol!r}")
+
+
+def _decode_transport_payload(topic: str, envelope: Any) -> Message:
+    if not isinstance(envelope, dict):
+        raise ValueError("message envelope must be an object")
+    marker = envelope.get(_PROTOCOL_MARKER)
+    if marker is None:
+        return Message.from_envelope(topic, envelope)
+    if marker != PROTOCOL_PROTOBUF_V1:
+        raise ProtocolNegotiationError(f"unsupported protocol marker: {marker!r}")
+    encoded = envelope.get(_ENVELOPE_B64)
+    if not isinstance(encoded, str) or not encoded:
+        raise ProtocolCompatError("protobuf transport envelope requires base64 payload")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ProtocolCompatError(f"invalid protobuf transport base64: {exc}") from exc
+    proto = decode_transport(raw, marker)
+    legacy = protobuf_envelope_to_legacy(proto)
+    return Message.from_envelope(topic, legacy)
+
 
 class TransportSubscription:
-    def __init__(self, topic: str, transport: Transport) -> None:
+    def __init__(
+        self, topic: str, transport: Transport, *, protocol: str = PROTOCOL_JSON
+    ) -> None:
         self._topic = topic
         self._transport = transport
+        self._protocol = protocol
         self._handled = 0
         self._failures = 0
         self._decode_errors = 0
@@ -52,7 +109,7 @@ class TransportSubscription:
             if topic != self._topic:
                 continue
             try:
-                message = Message.from_envelope(topic, envelope)
+                message = _decode_transport_payload(topic, envelope)
             except Exception as exc:
                 self._decode_errors += 1
                 self._last_error = str(exc)
@@ -99,6 +156,7 @@ class TransportSubscription:
             "queue_depth": len(self._pending),
             "last_error": self._last_error,
             "closed": self._closed,
+            "protocol": self._protocol,
             "transport": self._transport.status(),
         }
 
@@ -119,7 +177,16 @@ class NngAdapter:
         pub_address: str = "",
         sub_address: str = "",
         transport: Transport | None = None,
+        protocol: str = PROTOCOL_JSON,
+        protocol_overrides: Mapping[str, str] | None = None,
     ) -> None:
+        self._protocol, self._protocol_overrides = normalize_protocol_options(
+            protocol, protocol_overrides
+        )
+        self._protocol_counts: dict[str, int] = {
+            PROTOCOL_JSON: 0,
+            PROTOCOL_PROTOBUF_V1: 0,
+        }
         self._sub_address = sub_address
         self._publisher = transport or (
             NngTransport(pub_address=pub_address) if pub_address else None
@@ -129,10 +196,32 @@ class NngAdapter:
         self._subscriptions: list[TransportSubscription] = []
         self._lock = threading.RLock()
 
+    def protocol_for(self, topic: str) -> str:
+        return select_topic_protocol(
+            topic, self._protocol, overrides=self._protocol_overrides
+        )
+
+    def set_protocol_override(self, topic: str, protocol: str | None) -> None:
+        if not isinstance(topic, str) or not topic.strip():
+            raise ProtocolCompatError("topic must be non-empty")
+        with self._lock:
+            if protocol is None:
+                self._protocol_overrides.pop(topic, None)
+                return
+            if protocol not in (PROTOCOL_JSON, PROTOCOL_PROTOBUF_V1):
+                raise ProtocolNegotiationError(
+                    f"unsupported protocol override: {protocol!r}"
+                )
+            self._protocol_overrides[topic] = protocol
+
     def publish(self, message: Message) -> PublishReceipt:
         if self._publisher is None:
             raise RouteUnavailable(f"{message.topic}: NNG 未配置 pub_address")
-        self._publisher.publish(message.topic, message.to_envelope())
+        protocol = self.protocol_for(message.topic)
+        payload = _encode_transport_payload(message.topic, message, protocol)
+        self._publisher.publish(message.topic, payload)
+        with self._lock:
+            self._protocol_counts[protocol] += 1
         return PublishReceipt(message.message_id, message.topic, message.published_at)
 
     def subscribe(
@@ -147,6 +236,7 @@ class NngAdapter:
         subscription = TransportSubscription(
             policy.topic,
             NngTransport(sub_address=self._sub_address, topics=(policy.topic,)),
+            protocol=self.protocol_for(policy.topic),
         )
         subscription.bind_inbox(inbox)
         with self._lock:
@@ -159,8 +249,12 @@ class NngAdapter:
     def status(self) -> dict[str, Any]:
         with self._lock:
             subscriptions = [item.status() for item in self._subscriptions]
+            protocol_counts = dict(self._protocol_counts)
         return {
             "backend": self.backend,
+            "protocol": self._protocol,
+            "protocol_overrides": dict(self._protocol_overrides),
+            "protocol_counts": protocol_counts,
             "publisher": self._publisher.status() if self._publisher else None,
             "subscriptions": subscriptions,
         }
@@ -190,13 +284,49 @@ class LocalAdapter:
     backend = "local"
     capabilities = LOCAL_CAPABILITIES
 
-    def __init__(self, *, event_bus: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        event_bus: Any = None,
+        protocol: str = PROTOCOL_JSON,
+        protocol_overrides: Mapping[str, str] | None = None,
+    ) -> None:
+        self._protocol, self._protocol_overrides = normalize_protocol_options(
+            protocol, protocol_overrides
+        )
+        self._protocol_counts: dict[str, int] = {
+            PROTOCOL_JSON: 0,
+            PROTOCOL_PROTOBUF_V1: 0,
+        }
         self._event_bus = event_bus
         self._publisher = LocalTransport(event_bus=event_bus)
         self._subscriptions: list[TransportSubscription] = []
+        self._lock = threading.RLock()
+
+    def protocol_for(self, topic: str) -> str:
+        return select_topic_protocol(
+            topic, self._protocol, overrides=self._protocol_overrides
+        )
+
+    def set_protocol_override(self, topic: str, protocol: str | None) -> None:
+        if not isinstance(topic, str) or not topic.strip():
+            raise ProtocolCompatError("topic must be non-empty")
+        with self._lock:
+            if protocol is None:
+                self._protocol_overrides.pop(topic, None)
+                return
+            if protocol not in (PROTOCOL_JSON, PROTOCOL_PROTOBUF_V1):
+                raise ProtocolNegotiationError(
+                    f"unsupported protocol override: {protocol!r}"
+                )
+            self._protocol_overrides[topic] = protocol
 
     def publish(self, message: Message) -> PublishReceipt:
-        self._publisher.publish(message.topic, message.to_envelope())
+        protocol = self.protocol_for(message.topic)
+        payload = _encode_transport_payload(message.topic, message, protocol)
+        self._publisher.publish(message.topic, payload)
+        with self._lock:
+            self._protocol_counts[protocol] += 1
         return PublishReceipt(message.message_id, message.topic, message.published_at)
 
     def subscribe(
@@ -209,19 +339,27 @@ class LocalAdapter:
         subscription = TransportSubscription(
             policy.topic,
             LocalTransport((policy.topic,), event_bus=self._event_bus),
+            protocol=self.protocol_for(policy.topic),
         )
         subscription.bind_inbox(inbox)
-        self._subscriptions.append(subscription)
+        with self._lock:
+            self._subscriptions.append(subscription)
         return subscription
 
     def can_publish(self) -> bool:
         return True
 
     def status(self) -> dict[str, Any]:
+        with self._lock:
+            subscriptions = [item.status() for item in self._subscriptions]
+            protocol_counts = dict(self._protocol_counts)
         return {
             "backend": self.backend,
+            "protocol": self._protocol,
+            "protocol_overrides": dict(self._protocol_overrides),
+            "protocol_counts": protocol_counts,
             "publisher": self._publisher.status(),
-            "subscriptions": [item.status() for item in self._subscriptions],
+            "subscriptions": subscriptions,
         }
 
     def health(self) -> dict[str, Any]:

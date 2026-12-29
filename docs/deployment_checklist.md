@@ -80,6 +80,7 @@ cd $ENGINE
 | 4.7 | 结构化/脱敏日志 | 检查 `/var/log/task-engine/*.log`（默认 JSON 行；环境变量 `TASK_ENGINE_LOG_FORMAT=text` 可切文本） | 每行可 JSON 解析且包含 `asctime/level/logger/request_id/trace_id/message`；`Authorization`/`token`/`password`/cookie 等字段与异常文本已脱敏，不出现明文凭据 |
 | 4.8 | 关键 SLO 告警评审 | 对照 `alerts.yml.example` 第 8–12 条与业务/交易/可观测负责人评审 | 订单流不可用/critical/warning、控制面过载拒绝、认证限速规则已评审并纳入部署清单；`python scripts/validate_alerts.py --require-promtool scripts/deploy/alerts.yml.example` 通过；告警路由到值班渠道 |
 | 4.9 | HTTP 总请求/连接限速默认值（P-06） | 检查启动环境：`TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS`、`TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND`（默认均未设置=不启用，保持原 p99）；`curl -s 127.0.0.1:8765/status` 查看 `http_budget` | 未配置时不改变默认行为；启用时正数秒/连接速率生效，慢滴流在 `total_request_timeout_seconds` 后断开并释放槽位、`budget_stats().deadline_expired_requests` 增长；响应头发出后取消总 deadline 以支持 SSE/流式响应；连接突发超限返回 429+`Retry-After`；非法配置启动 fail-closed |
+| 4.10 | M-P2-02 协议兼容与灰度回滚 | 检查 messaging config 顶层 `protocol`（默认 `json`）与 `protocol_overrides`；运行期灰度用 `POST /api/v1/messaging/channels/<topic>/protocol` body `{"protocol":"protobuf.v1"}`，回滚 `{"protocol":"json"}`；旧 JSON publish 入口保持兼容 | 配置非法/未知协议 fail-loud；HTTP/Redis/NNG 双轨帧可被同一消费者解码；灰度/回滚后旧客户端与 protobuf 客户端语义一致；异常版本/畸形帧显式 422/死信；详见 `docs/M_P2_02_COMPAT_MIGRATION.md` |
 
 必配告警（规则文件已给）：`TaskEngineDown`、`TaskEngineNotReady`、`TaskServiceDead`、`TaskQueueBacklog`、
 `TaskDeadLetterGrowing`、`TaskExternalLost`、`TaskWorkerRestarting`、`TaskOrderStreamUnavailable`、

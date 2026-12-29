@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from task_engine.messages.compat import normalize_protocol_options
 from task_engine.network.messaging.adapters.nng import LocalAdapter, NngAdapter
 from task_engine.network.messaging.adapters.redis_stream import RedisStreamAdapter
 from task_engine.network.messaging.bus import MessageBus
@@ -48,6 +49,13 @@ def read_config(path: str | Path) -> dict[str, Any]:
                 raise CapabilityError(
                     f"{topic}: 关键业务通道 backend 只能是 auto/redis，不能是 {backend}"
                 )
+    protocol, protocol_overrides = normalize_protocol_options(
+        raw.get("protocol", "json"), raw.get("protocol_overrides")
+    )
+    if protocol == "protobuf.v1" or protocol_overrides:
+        # 迁移期仅做显式声明校验；旧 JSON 入口在兼容窗口内保持可用
+        raw["protocol"] = protocol
+        raw["protocol_overrides"] = protocol_overrides
     return raw
 
 
@@ -86,6 +94,9 @@ def create_bus(
         selected.add(_selection(policy, requested))
 
     available = dict(adapters or {})
+    protocol, protocol_overrides = normalize_protocol_options(
+        raw.get("protocol", "json"), raw.get("protocol_overrides")
+    )
     if adapters is None:
         try:
             if Backend.NNG in selected:
@@ -95,6 +106,8 @@ def create_bus(
                 available[Backend.NNG.value] = NngAdapter(
                     pub_address=str(settings.get("pub_address", "")),
                     sub_address=str(settings.get("sub_address", "")),
+                    protocol=protocol,
+                    protocol_overrides=protocol_overrides,
                 )
             if Backend.REDIS in selected:
                 settings = raw.get("redis", {})
@@ -115,9 +128,14 @@ def create_bus(
                     )
                     if key in settings
                 }
+                options["protocol"] = protocol
+                options["protocol_overrides"] = protocol_overrides
                 available[Backend.REDIS.value] = RedisStreamAdapter(**options)
             if Backend.LOCAL in selected:
-                available[Backend.LOCAL.value] = LocalAdapter()
+                available[Backend.LOCAL.value] = LocalAdapter(
+                    protocol=protocol,
+                    protocol_overrides=protocol_overrides,
+                )
         except Exception:
             for adapter in available.values():
                 adapter.close()

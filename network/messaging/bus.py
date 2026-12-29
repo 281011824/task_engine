@@ -18,7 +18,7 @@ from task_engine.network.messaging.api import (
     Subscription,
     utc_now,
 )
-from task_engine.network.messaging.errors import RouteUnavailable
+from task_engine.network.messaging.errors import MessagingError, RouteUnavailable
 from task_engine.network.messaging.policy import ChannelPolicy
 from task_engine.network.messaging.router import Router
 
@@ -84,14 +84,22 @@ class MessageBus:
             ) from None
 
     def publish(
-        self, topic: str, payload: dict[str, Any], *, message_id: str = ""
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        message_id: str = "",
+        published_at: str = "",
     ) -> PublishReceipt:
         if self._closed:
             raise RuntimeError("message bus is closed")
+        if published_at and not published_at.strip():
+            raise ValueError("published_at must not be blank")
         message = Message(
             topic=topic,
             payload=payload,
             message_id=message_id or uuid.uuid4().hex,
+            published_at=published_at or utc_now(),
         )
         try:
             return self._adapter(topic).publish(message)
@@ -119,6 +127,25 @@ class MessageBus:
 
     def can_publish(self, topic: str) -> bool:
         return self._adapter(topic).can_publish()
+
+    def protocol_for(self, topic: str) -> str:
+        """返回该 topic 当前传输协议（适配器未声明时按旧 JSON）。"""
+        adapter = self._adapter(topic)
+        resolver = getattr(adapter, "protocol_for", None)
+        if callable(resolver):
+            return str(resolver(topic))
+        return "json"
+
+    def set_protocol_override(self, topic: str, protocol: str | None) -> str:
+        """运行时灰度/回滚：切换 topic 传输协议（None 恢复默认）。"""
+        adapter = self._adapter(topic)
+        setter = getattr(adapter, "set_protocol_override", None)
+        if not callable(setter):
+            raise MessagingError(
+                f"{topic}: adapter {adapter.backend} does not support protocol overrides"
+            )
+        setter(topic, protocol)
+        return self.protocol_for(topic)
 
     def explain(self, topic: str) -> dict[str, Any]:
         return self._router.explain(topic)

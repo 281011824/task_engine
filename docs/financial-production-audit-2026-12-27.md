@@ -594,3 +594,10 @@
 - **P-06 完成（CLOSED-PENDING-REVIEW）**：`BoundedThreadingHTTPServer` 新增 `total_request_timeout_seconds` watchdog，慢滴流超时关闭连接并释放槽位；`HealthServer`/`APIServer` 响应 `end_headers` 取消 deadline 以支持 SSE/流式；`TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS` 配置、budget 计数与部署清单 4.9 默认值；新增慢滴流释放槽位/流式不误杀/非法配置测试。
 - **M-P2-02 启动（IN PROGRESS）**：新增 `messages/compat.py` 实现 JSON↔ProtoBuf 三类消息与 Envelope 字段/枚举/optional 映射、`negotiate_protocol`、`select_topic_protocol` 灰度/回滚、严格 fail-loud 与确定性 JSON；新增 `tests/test_messages_compat.py` 与 `docs/M_P2_02_COMPAT_MIGRATION.md`（范围盘点与边界）；业务入口接入和真实 Redis/NNG 双轨演练待续。
 - **验证**：全量质量门禁 **1029 passed / 0 skipped / 248 文件**，Ruff lint/format、core/生产 mypy、audit mypy 全部通过。内部剩余任务 7 项（M-P2-02 IN PROGRESS + Q-P3-01/M-01~M-05 OPEN）；外部/人工门禁未齐备前整体仍 **NO-GO**。
+
+## 23. M-P2-02 HTTP/Redis/NNG 业务入口接入与灰度演练（2026-12-29）
+
+- **HTTP**：`MessagingExtension` 新增 `POST /api/v1/messaging/channels/<topic>/publish`（legacy JSON / canonical JSON / application/x-protobuf）与 `/protocol` 运行期灰度/回滚，畸形输入/未知协议 422。
+- **Redis**：`RedisStreamAdapter` 支持协议配置与 per-message `protocol` 字段；protobuf 以 base64 存入 envelope 兼容 decode_responses=True；消费端按字段双轨解码。
+- **NNG/Local**：`NngAdapter`/`LocalAdapter` 支持双轨帧包装与协议 override；真实 TCP NNG socket 完成 JSON→protobuf→JSON 灰度回滚演练。
+- **验证**：`tests/test_protocol_gray_integration.py` 5 passed；全量质量门禁 **1034 passed / 0 skipped / 249 文件**；`M-P2-02` 转 `CLOSED-PENDING-REVIEW`，内部剩余 6 项 OPEN（Q-P3-01/M-01~M-05）；外部证据与人工复核前仍 **NO-GO**。
