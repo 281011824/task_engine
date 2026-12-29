@@ -1,7 +1,7 @@
 # R11 审核报告「15 项需要调整优化」处理记录
 
 - 日期：2026-12-29
-- 依据：`/opt/plugins/task_engine_audit_r11_analysis_report.md` 第 3.2 节（按原顺序逐项处理）
+- 依据：`docs/task_engine_audit_r11_analysis_report.md` 第 3.2 节（按原顺序逐项处理）
 - 规范：`improving-python-code-quality`（类型完整、fail-loud、显式错误收集、无静默降级、确定性/无伪造）
 - 最终验证：全量 `quality_gate.py`：**980 passed / 0 skipped / 238 文件**、Ruff lint/format 通过、core mypy 0 errors / 0 files、生产包 mypy 0 errors / 0 files、audit mypy 8 文件通过；依赖锁 21 包通过；常驻引擎 `/ready` 200（五项 true）、`X-Request-ID` 回显与 JSON 结构化日志实测通过；`go_readiness.py --json` 为 `ready=true, blockers=[]`。
 - 工作树状态：本轮修改尚未提交、制品仍绑定 BATCH-38；未获授权未执行 commit/push/重冻结。
