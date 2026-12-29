@@ -1348,6 +1348,21 @@ def _start_http(state: _EngineState) -> int:
             checks["job_runner"] = bool(getattr(job_runner, "alive", False))
         return checks
 
+    http_rate_limit: float | None = None
+    raw_rate_limit = os.environ.get(
+        "TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND", ""
+    ).strip()
+    if raw_rate_limit:
+        try:
+            http_rate_limit = float(raw_rate_limit)
+            if http_rate_limit <= 0:
+                raise ValueError
+        except ValueError:
+            log.error(
+                "TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND 必须为正数，当前值=%r",
+                raw_rate_limit,
+            )
+            return 2
     health = HealthServer(
         state.services,
         host=state.http_host,
@@ -1356,6 +1371,7 @@ def _start_http(state: _EngineState) -> int:
         metrics_provider=lambda: _engine_metrics(state),
         redis_client=redis_probe,
         extra_checks=_extra_ready_checks,
+        max_connections_per_second=http_rate_limit,
     )
     state.health = health
     health.start()
@@ -1415,6 +1431,7 @@ def _start_http(state: _EngineState) -> int:
         },
         "engine_control": state.engine_control,
         "service_control": {"restart": lambda name: _restart_task(state, name)},
+        "max_connections_per_second": http_rate_limit,
     }
     if state.coordination_mode:
         api_kwargs.update(

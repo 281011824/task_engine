@@ -63,6 +63,7 @@ class HealthServer:
         extra_checks: Callable[[], dict[str, bool]] | None = None,
         max_concurrent_requests: int = 64,
         read_timeout_seconds: float = 5.0,
+        max_connections_per_second: float | None = None,
     ) -> None:
         if (
             isinstance(max_concurrent_requests, bool)
@@ -71,6 +72,15 @@ class HealthServer:
         ):
             raise ValueError(
                 f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+            )
+        if max_connections_per_second is not None and (
+            isinstance(max_connections_per_second, bool)
+            or not isinstance(max_connections_per_second, (int, float))
+            or max_connections_per_second <= 0
+        ):
+            raise ValueError(
+                "max_connections_per_second must be > 0 or None, "
+                f"got {max_connections_per_second!r}"
             )
         if (
             isinstance(read_timeout_seconds, bool)
@@ -92,6 +102,11 @@ class HealthServer:
         self._extra_checks = extra_checks
         self._max_concurrent_requests = max_concurrent_requests
         self._read_timeout_seconds = float(read_timeout_seconds)
+        self._max_connections_per_second = (
+            None
+            if max_connections_per_second is None
+            else float(max_connections_per_second)
+        )
         # 🔒 只读鉴权 token（支持换行分隔的多 token ring；空串 = 开发态）
         try:
             self._auth_tokens = parse_token_ring(auth_token)
@@ -246,6 +261,7 @@ class HealthServer:
                 (host, port),
                 _Handler,
                 max_concurrent_requests=self._max_concurrent_requests,
+                max_connections_per_second=self._max_connections_per_second,
             )
         except OSError as exc:
             logger.warning("HealthServer bind %s:%s failed: %s", host, port, exc)
@@ -391,11 +407,12 @@ class HealthServer:
     def address(self) -> str:
         return f"{self._host}:{self._actual_port}"
 
-    def budget_stats(self) -> dict[str, int]:
+    def budget_stats(self) -> dict[str, Any]:
         """健康端点并发预算与过载统计（观测/压测用）。"""
         snapshot = {
             "accepted_requests": 0,
             "rejected_requests": 0,
+            "rate_limited_requests": 0,
             "active_requests": 0,
             "max_active_requests": 0,
         }
@@ -404,9 +421,11 @@ class HealthServer:
             snapshot = httpd.budget_snapshot()
         return {
             "max_concurrent_requests": self._max_concurrent_requests,
+            "max_connections_per_second": self._max_connections_per_second,
             "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
             "accepted_requests": snapshot["accepted_requests"],
             "rejected_requests": snapshot["rejected_requests"],
+            "rate_limited_requests": snapshot.get("rate_limited_requests", 0),
             "active_requests": snapshot["active_requests"],
             "max_active_requests": snapshot["max_active_requests"],
         }

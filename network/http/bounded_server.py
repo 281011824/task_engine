@@ -7,6 +7,7 @@ accepted/rejected/active/max_active，供 /metrics 与峰值 SLO 压测证据使
 from __future__ import annotations
 
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -23,6 +24,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         request_handler: type[BaseHTTPRequestHandler],
         *,
         max_concurrent_requests: int,
+        max_connections_per_second: float | None = None,
     ) -> None:
         if (
             isinstance(max_concurrent_requests, bool)
@@ -31,6 +33,15 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         ):
             raise ValueError(
                 f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+            )
+        if max_connections_per_second is not None and (
+            isinstance(max_connections_per_second, bool)
+            or not isinstance(max_connections_per_second, (int, float))
+            or max_connections_per_second <= 0
+        ):
+            raise ValueError(
+                "max_connections_per_second must be > 0 or None, "
+                f"got {max_connections_per_second!r}"
             )
         # 默认 listen backlog=5 会在突发并发连接时触发 SYN 重试（实测 p99 升到 1s+），
         # 按并发预算放大 accept 队列；socketserver 在 server_activate 时读取该属性。
@@ -42,6 +53,19 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._accepted = 0
         self._active = 0
         self._max_active = 0
+        self._max_connections_per_second = (
+            None
+            if max_connections_per_second is None
+            else float(max_connections_per_second)
+        )
+        self._rate_tokens = (
+            float(max(1, int(max_connections_per_second)))
+            if max_connections_per_second is not None
+            else 0.0
+        )
+        self._rate_capacity = self._rate_tokens
+        self._rate_last_refill = time.monotonic()
+        self._rate_limited = 0
 
     def _note_acquired(self) -> None:
         with self._stats_lock:
@@ -60,24 +84,49 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         with self._stats_lock:
             return self._rejected
 
-    def budget_snapshot(self) -> dict[str, int]:
+    def budget_snapshot(self) -> dict[str, Any]:
         with self._stats_lock:
             return {
                 "accepted_requests": self._accepted,
                 "rejected_requests": self._rejected,
+                "rate_limited_requests": self._rate_limited,
                 "active_requests": self._active,
                 "max_active_requests": self._max_active,
+                "max_connections_per_second": self._max_connections_per_second,
             }
 
-    def _reject(self, request: Any) -> None:
+    def _allow_connection(self) -> bool:
+        if self._max_connections_per_second is None:
+            return True
+        now = time.monotonic()
+        with self._stats_lock:
+            elapsed = max(0.0, now - self._rate_last_refill)
+            self._rate_last_refill = now
+            self._rate_tokens = min(
+                self._rate_capacity,
+                self._rate_tokens + elapsed * self._max_connections_per_second,
+            )
+            if self._rate_tokens < 1.0:
+                return False
+            self._rate_tokens -= 1.0
+            return True
+
+    def _reject(
+        self, request: Any, *, reason: str, status: str = "503 Service Unavailable"
+    ) -> None:
         with self._stats_lock:
             self._rejected += 1
-        body = b'{"error":"server busy","reason":"concurrency budget exhausted","retry_after":1}'
+            if reason == "connection rate limit":
+                self._rate_limited += 1
+        body = (
+            f'{{"error":"{"too many requests" if status.startswith("429") else "server busy"}",'
+            f'"reason":"{reason}","retry_after":1}}'
+        ).encode()
         head = (
-            b"HTTP/1.1 503 Service Unavailable\r\n"
-            b"Content-Type: application/json; charset=utf-8\r\n"
-            b"Retry-After: 1\r\n"
-            b"Connection: close\r\n"
+            f"HTTP/1.1 {status}\r\n".encode("ascii")
+            + b"Content-Type: application/json; charset=utf-8\r\n"
+            + b"Retry-After: 1\r\n"
+            + b"Connection: close\r\n"
             + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
         )
         try:
@@ -88,8 +137,19 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
 
     def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._allow_connection():
+            self._reject(
+                request,
+                reason="connection rate limit",
+                status="429 Too Many Requests",
+            )
+            return
         if not self._slots.acquire(blocking=False):
-            self._reject(request)
+            self._reject(
+                request,
+                reason="concurrency budget exhausted",
+                status="503 Service Unavailable",
+            )
             return
         try:
             self._note_acquired()

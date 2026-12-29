@@ -253,6 +253,7 @@ class APIServer:
         security: Any = None,
         max_concurrent_requests: int = 64,
         read_timeout_seconds: float = 5.0,
+        max_connections_per_second: float | None = None,
         auth_failure_limit: int = 5,
         auth_failure_window_seconds: float = 60.0,
         auth_lockout_seconds: float = 60.0,
@@ -265,6 +266,15 @@ class APIServer:
         ):
             raise ValueError(
                 f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+            )
+        if max_connections_per_second is not None and (
+            isinstance(max_connections_per_second, bool)
+            or not isinstance(max_connections_per_second, (int, float))
+            or max_connections_per_second <= 0
+        ):
+            raise ValueError(
+                "max_connections_per_second must be > 0 or None, "
+                f"got {max_connections_per_second!r}"
             )
         if (
             isinstance(auth_failure_limit, bool)
@@ -287,6 +297,11 @@ class APIServer:
                 raise ValueError(f"{name} must be > 0, got {value!r}")
         self._max_concurrent_requests = max_concurrent_requests
         self._read_timeout_seconds = float(read_timeout_seconds)
+        self._max_connections_per_second = (
+            None
+            if max_connections_per_second is None
+            else float(max_connections_per_second)
+        )
         self._auth_limiter = _AuthFailureLimiter(
             limit=auth_failure_limit,
             window_seconds=float(auth_failure_window_seconds),
@@ -1231,6 +1246,7 @@ class APIServer:
                 (host, port),
                 _Handler,
                 max_concurrent_requests=self._max_concurrent_requests,
+                max_connections_per_second=self._max_connections_per_second,
             )
         except OSError as exc:
             logger.warning("APIServer bind %s:%s failed: %s", host, port, exc)
@@ -1247,11 +1263,12 @@ class APIServer:
     def address(self) -> str:
         return f"{self._host}:{self._actual_port}"
 
-    def budget_stats(self) -> dict[str, int]:
+    def budget_stats(self) -> dict[str, Any]:
         """控制面预算、并发线程与过载/限速统计（运维观测/压测证据用）。"""
         snapshot = {
             "accepted_requests": 0,
             "rejected_requests": 0,
+            "rate_limited_requests": 0,
             "active_requests": 0,
             "max_active_requests": 0,
         }
@@ -1260,9 +1277,11 @@ class APIServer:
             snapshot = httpd.budget_snapshot()
         return {
             "max_concurrent_requests": self._max_concurrent_requests,
+            "max_connections_per_second": self._max_connections_per_second,
             "read_timeout_seconds": int(self._read_timeout_seconds * 1000),
             "accepted_requests": snapshot["accepted_requests"],
             "rejected_requests": snapshot["rejected_requests"],
+            "rate_limited_requests": snapshot.get("rate_limited_requests", 0),
             "active_requests": snapshot["active_requests"],
             "max_active_requests": snapshot["max_active_requests"],
             "auth_throttled_requests": self._auth_limiter.throttled_requests,
