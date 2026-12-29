@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -578,29 +579,34 @@ def _make_service(state: _EngineState, d):
     return construct_service(d, extra_deps=state.deps, params=task_params)
 
 
-def _discover_and_build(state: _EngineState) -> int:
-    """①~④ 任务发现、过滤、执行载体解析与实例构造。"""
+def _discover_task_descriptors(
+    state: _EngineState,
+) -> tuple[list[ServiceDescriptor] | None, int]:
     # ① 自动发现（支持多个任务包：内置任务 + 外部子项目同进程统一调控）
     state.packages = normalize_packages(state.tasks_package)
     packages = state.packages
     if not packages:
         log.error("--tasks-package 不能为空")
-        return 1
+        return None, 1
     descriptors, conflicts = discover_packages(packages)
     if conflicts:
         for item in conflicts:
             log.error("%s", item)
         log.error("启动中止：存在跨包服务重名，请给任务改名（%s）", ", ".join(packages))
-        return 2
+        return None, 2
     if not descriptors and not state.coordination_mode:
         log.error("No services found under %s/.", ", ".join(packages))
-        return 1
+        return None, 1
     state.descriptors = descriptors
-
     log.info(
         "Discovered %d services: %s", len(descriptors), [d.name for d in descriptors]
     )
+    return descriptors, 0
 
+
+def _filter_selected_descriptors(
+    state: _EngineState, descriptors: list[ServiceDescriptor]
+) -> tuple[list[ServiceDescriptor] | None, int]:
     # ①.5 已从注册表删除（delete）的任务：不参与启动与配置同步
     config_store = _require_config_store(state)
     excluded = config_store.excluded_tasks()
@@ -611,7 +617,7 @@ def _discover_and_build(state: _EngineState) -> int:
             "如需恢复，从 config/engine.json 的该列表移除名字后重启",
             ", ".join(sorted(want_only & excluded)),
         )
-        return 2
+        return None, 2
     if excluded:
         descriptors = [d for d in descriptors if d.name not in excluded]
 
@@ -624,7 +630,7 @@ def _discover_and_build(state: _EngineState) -> int:
             log.error(
                 '--only 内容为空；用法：--only task_a,task_b 或 --only "task_a task_b"'
             )
-            return 2
+            return None, 2
         unknown = sorted(want - known)
         if unknown:
             log.error(
@@ -633,7 +639,7 @@ def _discover_and_build(state: _EngineState) -> int:
                 len(known),
                 ", ".join(sorted(known)),
             )
-            return 2
+            return None, 2
         selected = [d for d in descriptors if d.name in want]
         log.info("--only 生效，本次只启动：%s", [d.name for d in selected])
 
@@ -655,8 +661,13 @@ def _discover_and_build(state: _EngineState) -> int:
             selected = kept
         except ConfigError as exc:
             log.error("任务配置校验失败：%s", exc)
-            return 2
+            return None, 2
+    return selected, 0
 
+
+def _resolve_selected_carriers(
+    state: _EngineState, selected: list[ServiceDescriptor]
+) -> int:
     # ②.1 执行载体：任务只声明期望，最终由引擎解析并决定实际载体。
     #      auto 只在线程/异步之间决策；声明 process 必须显式，声明非法则拒绝启动。
     if state.worker_process:
@@ -672,7 +683,10 @@ def _discover_and_build(state: _EngineState) -> int:
         except ExecutionError as exc:
             log.error("执行载体声明有误，拒绝启动：%s", exc)
             return 2
+    return 0
 
+
+def _load_engine_deps(state: _EngineState) -> None:
     # ③ 准备依赖（实际项目里换成 DB / Redis / Config 等）
     # 支持两种调用方式：`python run.py` (cwd=task_engine/) 或 `python -m task_engine.run`
     try:
@@ -681,6 +695,10 @@ def _discover_and_build(state: _EngineState) -> int:
         weather_module = importlib.import_module("tasks.weather_task")
     state.deps["weather_api"] = weather_module._MockWeatherAPI()
 
+
+def _build_service_instances(
+    state: _EngineState, selected: list[ServiceDescriptor]
+) -> int:
     # ④ 构造实例（协调模式下不预构造本地任务 —— Agent 按期望状态驱动启停）
     if state.worker_process:
         from task_engine.core.worker_pool import WorkerPool
@@ -711,6 +729,21 @@ def _discover_and_build(state: _EngineState) -> int:
     else:
         state.services = [_make_service(state, d) for d in selected]
     return 0
+
+
+def _discover_and_build(state: _EngineState) -> int:
+    """①~④ 任务发现、过滤、执行载体解析与实例构造。"""
+    descriptors, rc = _discover_task_descriptors(state)
+    if descriptors is None:
+        return rc
+    selected, rc = _filter_selected_descriptors(state, descriptors)
+    if selected is None:
+        return rc
+    rc = _resolve_selected_carriers(state, selected)
+    if rc:
+        return rc
+    _load_engine_deps(state)
+    return _build_service_instances(state, selected)
 
 
 def _attach_remote_consumers(state: _EngineState) -> int:
@@ -1295,10 +1328,7 @@ def _resolve_external_store_path(state: _EngineState) -> Path | None:
     return Path(raw_job).expanduser().resolve().with_name("external_tasks.db")
 
 
-def _start_http(state: _EngineState) -> int:
-    """⑥⑦ 启动 HealthServer 与可选控制 API；APIServer 失败返回 1。"""
-    # ⑥ 启动 HealthServer（监控端点）
-    #    外部任务租约表与 APIServer 共用：/status 只读聚合，/api/v1/external/* 管理
+def _create_external_registry(state: _EngineState) -> None:
     external_store_path = _resolve_external_store_path(state)
     state.external_registry = ExternalTaskRegistry(
         heartbeat_interval=state.external_cfg["heartbeat_interval"],
@@ -1315,6 +1345,9 @@ def _start_http(state: _EngineState) -> int:
             continue
         registry = state.external_registry
         bind(lambda registry=registry: registry.snapshot()["tasks"])
+
+
+def _build_redis_probe(state: _EngineState) -> Any:
     redis_probe_url = state.redis_stream_url or (
         getattr(state, "redis_url", None) if state.coordination_mode else None
     )
@@ -1342,7 +1375,10 @@ def _start_http(state: _EngineState) -> int:
                     raise RuntimeError(self._reason)
 
             redis_probe = _DeadRedisProbe(str(exc))
+    return redis_probe
 
+
+def _make_extra_ready_checks(state: _EngineState) -> Callable[[], dict[str, bool]]:
     def _extra_ready_checks() -> dict[str, bool]:
         checks: dict[str, bool] = {}
         for extension in list(state.active_extensions):
@@ -1367,66 +1403,24 @@ def _start_http(state: _EngineState) -> int:
             checks["job_runner"] = bool(getattr(job_runner, "alive", False))
         return checks
 
-    http_rate_limit: float | None = None
-    raw_rate_limit = os.environ.get(
-        "TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND", ""
-    ).strip()
-    if raw_rate_limit:
-        try:
-            http_rate_limit = float(raw_rate_limit)
-            if http_rate_limit <= 0:
-                raise ValueError
-        except ValueError:
-            log.error(
-                "TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND 必须为正数，当前值=%r",
-                raw_rate_limit,
-            )
-            return 2
-    http_total_timeout: float | None = None
-    raw_total_timeout = os.environ.get(
-        "TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS", ""
-    ).strip()
-    if raw_total_timeout:
-        try:
-            http_total_timeout = float(raw_total_timeout)
-            if http_total_timeout <= 0:
-                raise ValueError
-        except ValueError:
-            log.error(
-                "TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS 必须为正数，当前值=%r",
-                raw_total_timeout,
-            )
-            return 2
-    job_timeout_seconds: float | None = None
-    raw_job_timeout = os.environ.get("TASK_ENGINE_JOB_TIMEOUT_SECONDS", "").strip()
-    if raw_job_timeout:
-        try:
-            job_timeout_seconds = float(raw_job_timeout)
-            if job_timeout_seconds <= 0:
-                raise ValueError
-        except ValueError:
-            log.error(
-                "TASK_ENGINE_JOB_TIMEOUT_SECONDS 必须为正数，当前值=%r",
-                raw_job_timeout,
-            )
-            return 2
-    health = HealthServer(
-        state.services,
-        host=state.http_host,
-        port=state.http_port,
-        external_registry=state.external_registry,
-        metrics_provider=lambda: _engine_metrics(state),
-        redis_client=redis_probe,
-        extra_checks=_extra_ready_checks,
-        max_connections_per_second=http_rate_limit,
-        total_request_timeout_seconds=http_total_timeout,
-    )
-    state.health = health
-    health.start()
+    return _extra_ready_checks
 
-    # ⑦ 可选控制 API（动态注册 / 任务类型 / 服务管理 / 一次性执行）
-    if not state.api_port:
-        return 0
+
+def _read_positive_env_float(name: str) -> tuple[bool, float | None]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return True, None
+    try:
+        value = float(raw)
+        if value <= 0:
+            raise ValueError
+    except ValueError:
+        log.error("%s 必须为正数，当前值=%r", name, raw)
+        return False, None
+    return True, value
+
+
+def _configure_job_store(state: _EngineState) -> None:
     if state.job_db.strip().lower() in ("", "0", "off", "none", "false"):
         log.warning("Durable job queue disabled (--job-db off)")
     elif state.coordination_mode:
@@ -1438,6 +1432,14 @@ def _start_http(state: _EngineState) -> int:
         state.job_store = JobQueueStore(job_path, max_queue=state.job_max_queue)
         log.info("Durable job queue: %s (max_queue=%d)", job_path, state.job_max_queue)
 
+
+def _start_api_server(
+    state: _EngineState,
+    *,
+    job_timeout_seconds: float | None,
+    http_rate_limit: float | None,
+    http_total_timeout: float | None,
+) -> int:
     # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计（未配置主体时显式告警，不静默降级）
     state.security_gate = _build_security_gate(state)
 
@@ -1491,7 +1493,57 @@ def _start_http(state: _EngineState) -> int:
     api = APIServer(**api_kwargs)
     state.api = api
     api.start()
-    if api._httpd is None:
+    return 0 if api._httpd is not None else 1
+
+
+def _start_http(state: _EngineState) -> int:
+    """⑥⑦ 启动 HealthServer 与可选控制 API；APIServer 失败返回 1。"""
+    # ⑥ 启动 HealthServer（监控端点）
+    #    外部任务租约表与 APIServer 共用：/status 只读聚合，/api/v1/external/* 管理
+    _create_external_registry(state)
+    redis_probe = _build_redis_probe(state)
+    extra_ready_checks = _make_extra_ready_checks(state)
+
+    ok, http_rate_limit = _read_positive_env_float(
+        "TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND"
+    )
+    if not ok:
+        return 2
+    ok, http_total_timeout = _read_positive_env_float(
+        "TASK_ENGINE_HTTP_TOTAL_REQUEST_TIMEOUT_SECONDS"
+    )
+    if not ok:
+        return 2
+    ok, job_timeout_seconds = _read_positive_env_float(
+        "TASK_ENGINE_JOB_TIMEOUT_SECONDS"
+    )
+    if not ok:
+        return 2
+
+    health = HealthServer(
+        state.services,
+        host=state.http_host,
+        port=state.http_port,
+        external_registry=state.external_registry,
+        metrics_provider=lambda: _engine_metrics(state),
+        redis_client=redis_probe,
+        extra_checks=extra_ready_checks,
+        max_connections_per_second=http_rate_limit,
+        total_request_timeout_seconds=http_total_timeout,
+    )
+    state.health = health
+    health.start()
+
+    # ⑦ 可选控制 API（动态注册 / 任务类型 / 服务管理 / 一次性执行）
+    if not state.api_port:
+        return 0
+    _configure_job_store(state)
+    if _start_api_server(
+        state,
+        job_timeout_seconds=job_timeout_seconds,
+        http_rate_limit=http_rate_limit,
+        http_total_timeout=http_total_timeout,
+    ):
         log.error("APIServer failed to start on %s:%d", state.http_host, state.api_port)
         health.stop()
         if state.external_registry is not None:
@@ -1858,24 +1910,9 @@ def _bootstrap_extension_specs(argv: list[str] | None) -> list[str]:
     return specs
 
 
-def main(argv: list[str] | None = None) -> int:
-    try:
-        from task_engine.core.extensions import load_extensions
-
-        extensions = load_extensions(_bootstrap_extension_specs(argv))
-    except Exception as exc:
-        print(f"extension load failed: {exc}", file=sys.stderr)
-        return 2
-
-    # 🆕 统一配置目录：先校验并转换成 argparse 默认值（命令行显式传参仍优先）
-    config_store = ConfigStore(_prescan_config_dir(argv))
-    try:
-        config_defaults = config_store.parser_defaults()
-    except ConfigError as exc:
-        print(f"config load failed: {exc}", file=sys.stderr)
-        return 2
-
-    parser = argparse.ArgumentParser(description="Task Engine")
+def _add_core_cli_args(
+    parser: argparse.ArgumentParser, config_store: ConfigStore
+) -> None:
     parser.add_argument(
         "--config-dir",
         default=str(config_store.root),
@@ -1923,6 +1960,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Phase 1/2：Manager 进程 + Worker 子进程托管任务",
     )
+
+
+def _add_worker_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--worker-max",
         type=int,
@@ -1971,6 +2011,9 @@ def main(argv: list[str] | None = None) -> int:
         default=600.0,
         help="低负载持续多少秒后缩容（默认 600）",
     )
+
+
+def _add_job_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--job-db",
         default="task_io_logs/jobs.db",
@@ -2003,6 +2046,9 @@ def main(argv: list[str] | None = None) -> int:
         default=100_000,
         help="持久队列容量上限（默认 100000，超出入队报 QueueFull，防磁盘写满）",
     )
+
+
+def _add_security_cli_args(parser: argparse.ArgumentParser) -> None:
     # 🆕 业务扩展：可重复；spec 为 module[:Class]
     parser.add_argument(
         "--extension",
@@ -2039,6 +2085,9 @@ def main(argv: list[str] | None = None) -> int:
         default="task_io_logs/approvals.db",
         help="双人审批台账路径（高风险动作一次性核销）",
     )
+
+
+def _add_coordination_cli_args(parser: argparse.ArgumentParser) -> None:
     # 🆕 多实例协调
     parser.add_argument(
         "--coordination",
@@ -2109,6 +2158,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--key-prefix", default="te", help="Redis 键前缀（多环境 / 多集群隔离）"
     )
+
+
+def _add_logging_history_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--daemon",
         action="store_true",
@@ -2133,6 +2185,20 @@ def main(argv: list[str] | None = None) -> int:
         default="task_io_logs/run_history.db",
         help="运行历史 SQLite 路径（默认 task_io_logs/run_history.db；传 off 关闭）",
     )
+
+
+def _build_argument_parser(
+    config_store: ConfigStore,
+    config_defaults: dict[str, Any],
+    extensions: list[Any],
+) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Task Engine")
+    _add_core_cli_args(parser, config_store)
+    _add_worker_cli_args(parser)
+    _add_job_cli_args(parser)
+    _add_security_cli_args(parser)
+    _add_coordination_cli_args(parser)
+    _add_logging_history_cli_args(parser)
     for extension in extensions:
         extension.register_cli(parser)
     # append 类参数不能走 set_defaults（会把配置值与命令行值叠加），单独处理
@@ -2143,6 +2209,16 @@ def main(argv: list[str] | None = None) -> int:
             if key not in ("tasks_package", "watch_dir")
         }
     )
+    return parser
+
+
+def _parse_run_args(
+    argv: list[str] | None,
+    config_store: ConfigStore,
+    config_defaults: dict[str, Any],
+    extensions: list[Any],
+) -> argparse.Namespace:
+    parser = _build_argument_parser(config_store, config_defaults, extensions)
     args = parser.parse_args(argv)
     cli_argv = list(sys.argv[1:] if argv is None else argv)
     if "tasks_package" in config_defaults and not _flag_given(
@@ -2151,8 +2227,11 @@ def main(argv: list[str] | None = None) -> int:
         args.tasks_package = config_defaults["tasks_package"]
     if "watch_dir" in config_defaults and not _flag_given(cli_argv, "--watch-dir"):
         args.watch_dir = config_defaults["watch_dir"]
+    return args
 
-    # 🆕 运行历史：写入环境变量，供所有任务实例与子进程共享
+
+def _apply_history_db(args: argparse.Namespace) -> None:
+    """运行历史：写入环境变量，供所有任务实例与子进程共享。"""
     history_db = args.history_db.strip()
     if history_db.lower() in ("", "0", "off", "none", "false"):
         os.environ.pop("TASK_ENGINE_HISTORY_DB", None)
@@ -2161,49 +2240,51 @@ def main(argv: list[str] | None = None) -> int:
             Path(history_db).expanduser().resolve()
         )
 
-    packages = normalize_packages(args.tasks_package) or ["task_engine.tasks"]
 
-    if args.list_services:
-        descriptors, conflicts = discover_packages(packages)
-        for d in descriptors:
-            print(
-                json.dumps(
-                    {"name": d.name, "module": d.module_path}, ensure_ascii=False
-                )
-            )
-        for item in conflicts:
-            print(json.dumps({"error": item}, ensure_ascii=False))
-        return 2 if conflicts else 0
+def _list_service_descriptors(packages: list[str]) -> int:
+    descriptors, conflicts = discover_packages(packages)
+    for d in descriptors:
+        print(json.dumps({"name": d.name, "module": d.module_path}, ensure_ascii=False))
+    for item in conflicts:
+        print(json.dumps({"error": item}, ensure_ascii=False))
+    return 2 if conflicts else 0
 
-    return run_engine(
-        tasks_package=packages,
-        http_host=args.http_host,
-        http_port=args.http_port,
-        only=args.only,
-        once=args.once,
-        watch_dirs=args.watch_dir,
-        scan_interval=args.scan_interval,
-        enable_hot_registry=not args.no_hot_registry,
-        auto_start_new=args.auto_start_new,
-        api_port=args.api_port,
-        auth_token=args.auth_token,
-        rbac_config=args.rbac_config,
-        require_rbac=args.require_rbac,
-        audit_log=args.audit_log,
-        approvals_db=args.approvals_db,
-        isolation_all=args.isolation,
-        coordination=args.coordination,
-        redis_url=args.redis_url,
-        instance_id=args.instance_id,
-        zone=args.zone,
-        capacity=args.capacity,
-        key_prefix=args.key_prefix,
-        daemon=args.daemon,
-        log_file=args.log_file,
-        log_max_bytes=args.log_max_bytes,
-        log_backups=args.log_backups,
-        worker_process=args.worker_process,
-        worker_options={
+
+def _run_engine_kwargs(
+    args: argparse.Namespace,
+    packages: list[str],
+    extensions: list[Any],
+    config_store: ConfigStore,
+) -> dict[str, Any]:
+    return {
+        "tasks_package": packages,
+        "http_host": args.http_host,
+        "http_port": args.http_port,
+        "only": args.only,
+        "once": args.once,
+        "watch_dirs": args.watch_dir,
+        "scan_interval": args.scan_interval,
+        "enable_hot_registry": not args.no_hot_registry,
+        "auto_start_new": args.auto_start_new,
+        "api_port": args.api_port,
+        "auth_token": args.auth_token,
+        "rbac_config": args.rbac_config,
+        "require_rbac": args.require_rbac,
+        "audit_log": args.audit_log,
+        "approvals_db": args.approvals_db,
+        "isolation_all": args.isolation,
+        "coordination": args.coordination,
+        "redis_url": args.redis_url,
+        "instance_id": args.instance_id,
+        "zone": args.zone,
+        "capacity": args.capacity,
+        "key_prefix": args.key_prefix,
+        "daemon": args.daemon,
+        "log_file": args.log_file,
+        "log_max_bytes": args.log_max_bytes,
+        "log_backups": args.log_backups,
+        "worker_process": args.worker_process,
+        "worker_options": {
             "max_workers": args.worker_max,
             "scale_up_cpu": args.worker_scale_up_cpu,
             "scale_down_cpu": args.worker_scale_down_cpu,
@@ -2213,25 +2294,50 @@ def main(argv: list[str] | None = None) -> int:
             "cooldown": args.worker_scale_cooldown,
             "scale_down_idle": args.worker_scale_down_idle,
         },
-        job_db=args.job_db,
-        job_concurrency=args.job_concurrency,
-        job_lease_seconds=args.job_lease,
-        job_max_attempts=args.job_max_attempts,
-        job_max_pending=args.max_pending_runs,
-        job_max_queue=args.max_queue,
-        extensions=extensions,
-        extension_args=args,
-        redis_stream_url=args.redis_stream_url,
-        redis_stream=args.redis_stream,
-        redis_group=args.redis_group,
-        redis_result_stream=args.redis_result_stream,
-        redis_ingest_journal=args.redis_ingest_journal,
-        nng_ingest_journal=args.nng_ingest_journal,
-        nng_bind_url=args.nng_bind,
-        nng_result_pub_url=args.nng_result_pub,
-        nng_socket_type=args.nng_socket_type,
-        config_store=config_store,
-    )
+        "job_db": args.job_db,
+        "job_concurrency": args.job_concurrency,
+        "job_lease_seconds": args.job_lease,
+        "job_max_attempts": args.job_max_attempts,
+        "job_max_pending": args.max_pending_runs,
+        "job_max_queue": args.max_queue,
+        "extensions": extensions,
+        "extension_args": args,
+        "redis_stream_url": args.redis_stream_url,
+        "redis_stream": args.redis_stream,
+        "redis_group": args.redis_group,
+        "redis_result_stream": args.redis_result_stream,
+        "redis_ingest_journal": args.redis_ingest_journal,
+        "nng_ingest_journal": args.nng_ingest_journal,
+        "nng_bind_url": args.nng_bind,
+        "nng_result_pub_url": args.nng_result_pub,
+        "nng_socket_type": args.nng_socket_type,
+        "config_store": config_store,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        from task_engine.core.extensions import load_extensions
+
+        extensions = load_extensions(_bootstrap_extension_specs(argv))
+    except Exception as exc:
+        print(f"extension load failed: {exc}", file=sys.stderr)
+        return 2
+
+    # 🆕 统一配置目录：先校验并转换成 argparse 默认值（命令行显式传参仍优先）
+    config_store = ConfigStore(_prescan_config_dir(argv))
+    try:
+        config_defaults = config_store.parser_defaults()
+    except ConfigError as exc:
+        print(f"config load failed: {exc}", file=sys.stderr)
+        return 2
+
+    args = _parse_run_args(argv, config_store, config_defaults, extensions)
+    _apply_history_db(args)
+    packages = normalize_packages(args.tasks_package) or ["task_engine.tasks"]
+    if args.list_services:
+        return _list_service_descriptors(packages)
+    return run_engine(**_run_engine_kwargs(args, packages, extensions, config_store))
 
 
 if __name__ == "__main__":

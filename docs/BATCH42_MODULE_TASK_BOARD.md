@@ -1,7 +1,7 @@
 # BATCH-42 模块任务拆分看板（台账到模块的击破顺序）
 
 > 日期：2026-12-29
-> 基线：`main` @ `0392503`（BATCH-41 改动未提交，工作树含 `BATCH-41` 增量）
+> 基线（当时快照）：`main` @ `0392503`（BATCH-41 改动当时未提交）。**后续状态**：BATCH-41~44 已提交为 `f9ead62`（记录时工作树干净），BATCH-45 已完成本地治理/基线收口；最新唯一状态以 `docs/financial-production-guidance.md` §0.2/§6.42 为准，本看板历史验证/数字均为当时快照。
 > 依据：`docs/financial-production-guidance.md`、`docs/production-execution-plan-2026-12-27.md`、`docs/BATCH40_ROADMAP.md`、`docs/BATCH41_QUALITY_CLOSURE_RECORD.md`、`task_engine_nogo_special_analysis_report.md`、`task_engine_r12_code_quality_audit_report.md`、`improving-python-code-quality`
 > 目的：把台账中仍牵引 NO-GO 的问题按**代码模块 + 配套设施**拆成可独立交付的任务包，停止在单点上反复原地修改。
 > 分步实施计划：`docs/BATCH43_STEPWISE_PLAN.md`（按完成度最低模块优先：M09 → M11 → M08 → M01/M10 → M02/M06/M07 → M03/M04/M05，M12 外部轨道并行）。
@@ -39,7 +39,7 @@
 - **范围**：`scripts/deploy/rollout_rollback.py::validate_manifest`（505 行）、`run.py::main`（374 行）、`network/http/health.py::HealthServer.__init__`（220 行）、`core/worker.py::_worker_main`（206 行）、`core/coordination/leader.py::_reconcile_one`（170 行）、`tasks/timed_task.py::run_once`（145 行）、`network/http/handlers.py::handle_run_once`（248 行）
 - **动作**：先补/锁定特征化测试，再逐个提取参数对象与纯函数；每次只拆一个函数，保持行为/错误文案/响应 schema 不变；yield 复杂度趋势（目标 ≤150 行/≤12 近似分支，趋势目标不替代测试）。
 - **验收**：定向测试 + 全量 `quality_gate.py` 0 skipped；Ruff/mypy 0；无行为回归（端点契约/golden 不变）。
-- **状态**：PARTIAL（BATCH-41 已拆 `api_server`；BATCH-44 已拆 `network/http/handlers.py::handle_run_once`、`tasks/timed_task.py::run_once`、`core/coordination/leader.py::_reconcile_one`，`scripts/deploy/rollout_rollback.py::validate_manifest` 随 M08 完成；剩余 `run.py::main`、`core/worker.py::_worker_main` 两处待拆）
+- **状态**：`CLOSED-PENDING-REVIEW`（本地完成；BATCH-41 已拆 `api_server`；BATCH-44 已拆 `network/http/handlers.py::handle_run_once`、`tasks/timed_task.py::run_once`、`core/coordination/leader.py::_reconcile_one`，`scripts/deploy/rollout_rollback.py::validate_manifest` 随 M08 完成；BATCH-46 已拆 `run.py::main` 374→23、`core/worker.py::_worker_main` 202→11、`HealthServer.__init__` 242→82、`_start_http` 206→57、`_discover_and_build` 133→13、`_should_execute` 128→38，并新增 `tests/test_run_main_worker.py` 7 例；`run_engine` 140 行纯编排复核保留；非本任务函数 `cli.main` 140、`_post_service_control` 104、`execute_rollout` 178 登记下一轮）
 
 ### M02-T1 HTTP 端点契约补强
 - **台账来源**：R12-P1-1 残余、NO-GO 报告阶段 2.1
@@ -115,7 +115,7 @@
 | `M07-T1` | M07 | `scripts/release_check.py` + `tests/test_release_check.py`（7 例） | CLOSED-PENDING-REVIEW |
 | 看板 | M11 | 本文件 | CLOSED-PENDING-REVIEW |
 
-验证（2026-12-29）：`ruff check` / `ruff format --check`（258 文件）通过；`type_gate.py --production` 0 errors / 0 files；新测试 + `test_cli.py` 共 **79 passed**；全量 pytest **1065 passed / 1 failed**，唯一失败为 `tests/test_capacity_soak.py::test_redis_catchup_real_backlog_drain_passes_and_cleans_up`（本机隔离 Redis 未设口令，URL 无 `***` 可脱敏；属环境前提差异，未改测试/阈值，完整门禁按 guidance §0.1 使用带口令受控测试 Redis）。`release_check.py` 实跑已正确报出 `artifact_verify` FAIL（制品仍绑定 `3091a78`），未伪造绿灯。
+验证（2026-12-29 BATCH-42，当时快照）：`ruff check` / `ruff format --check`（258 文件）通过；`type_gate.py --production` 0 errors / 0 files；新测试 + `test_cli.py` 共 **79 passed**；全量 pytest **1065 passed / 1 failed**，唯一失败为 `tests/test_capacity_soak.py::test_redis_catchup_real_backlog_drain_passes_and_cleans_up`（本机隔离 Redis 未设口令，URL 无 `***` 可脱敏；属环境前提差异，未改测试/阈值，完整门禁按 guidance §0.1 使用带口令受控测试 Redis）。`release_check.py` 实跑已正确报出 `artifact_verify` FAIL（制品仍绑定 `3091a78`），未伪造绿灯。
 
 ## 7. 本轮（BATCH-44）分步推进
 
@@ -124,12 +124,12 @@
 | M08-T1 | M08 | `scripts/deploy/rollout_rollback.py::validate_manifest` 505 行拆为编排 + 12 个纯校验 helper，行为/文案顺序由 21 例回归锁定 | CLOSED-PENDING-REVIEW |
 | M10-T1 | M10 | `quality_gate.py` skip 分类/缺失依赖清单/显式 `--allow-optional-skips`；Windows job `type_gate.py --production`；门禁策略自测 | CLOSED-PENDING-REVIEW |
 | M11-T1 | M11 | `docs/review-queue.md`、`docs/BATCH44_STEPWISE_RECORD.md`、guidance §0.2 快照/§6.40 | CLOSED-PENDING-REVIEW |
-| M01-T1（部分） | M01/M02/M04 | 拆分 `handlers.handle_run_once`、`timed_task.run_once`、`leader._reconcile_one`；剩余 `run.main`、`_worker_main` | PARTIAL |
+| M01-T1（本地完成） | M01/M02/M04 | BATCH-44 拆分 `handle_run_once`/`run_once`/`_reconcile_one` 等；BATCH-46 拆分 `run.main`、`_worker_main`、`HealthServer.__init__`、`_start_http`、`_discover_and_build`、`_should_execute` 并补 7 个特征测试；全量门禁 1084 passed / 0 skipped | CLOSED-PENDING-REVIEW |
 | M09-M04/M-05 | M09/M08 | `docs/observability-and-capacity-template.md`、`docs/drill-cadence.md`、`scripts/capacity_report.py` + `tests/test_capacity_report.py`（8 例） | CLOSED-PENDING-REVIEW（真实演练/看板归 M12） |
 | M07-M03 | M07/M10 | `docs/dependency-governance.md`；CI 纳入 doctor 冒烟 | CLOSED-PENDING-REVIEW（真实巡检证据归 M12） |
 | M12 | M12 | `docs/external-evidence-plan.md` E1–E9 计划与空白检查单（未执行、未伪造） | BLOCKED-EXTERNAL |
 | 架构结论 | M01–M12 | 曾建立的 `modules/` 门面层经评估不符合真实模块化目标，已**全部撤回**并恢复 `core/` 等原目录组织 | 已撤回（不保留门面/清单/测试） |
 
-验证（2026-12-29 BATCH-44）：`ruff check` / `ruff format --check`（**260 文件**）通过；`type_gate.py --production` **0 errors / 0 files**、core `type_gate.py` 0/0、audit mypy 8 文件通过；定向回归（`test_quality_gate.py` / `test_capacity_report.py` / `test_deployment_rollout.py` / `test_cli.py`）**100 passed**；全量 pytest（临时无口令 Redis）**1076 passed / 1 failed**，唯一失败仍为 `test_capacity_soak.py::test_redis_catchup_real_backlog_drain_passes_and_cleans_up` 的 URL 脱敏断言（环境前提差异，未改测试/阈值）。未提交/未重冻结，制品仍绑定 `3091a78`、证据清单仍绑定 `b8b7178`，整体仍 **NO-GO**。
+验证（2026-12-29 BATCH-44，当时快照）：`ruff check` / `ruff format --check`（**260 文件**）通过；`type_gate.py --production` **0 errors / 0 files**、core `type_gate.py` 0/0、audit mypy 8 文件通过；定向回归（`test_quality_gate.py` / `test_capacity_report.py` / `test_deployment_rollout.py` / `test_cli.py`）**100 passed**；全量 pytest（临时无口令 Redis）**1076 passed / 1 failed**，唯一失败仍为 `test_capacity_soak.py::test_redis_catchup_real_backlog_drain_passes_and_cleans_up` 的 URL 脱敏断言（环境前提差异，未改测试/阈值）。**当时未提交；后续 BATCH-41~44 已提交为 `f9ead62`、仍未 push/重冻结**，制品仍绑定 `3091a78`、证据清单仍绑定 `b8b7178`，整体仍 **NO-GO**。
 
 > 后续每个模块单独开一轮：按本看板领任务 → 实施 → 定向与全量门禁 → 回写对应状态与台账。不要在一个会话里跨 3 个以上模块混改。

@@ -522,208 +522,218 @@ def _build_service(spec: dict[str, Any], deps: dict[str, Any]) -> ThreadService:
     return cls(**kwargs, name=name)
 
 
-def _worker_main(
-    conn: Any,
-    specs: list[dict[str, Any]],
-    log_level: str,
-    package_root: str,
-) -> None:
-    import sys
-
+def _configure_worker_logging(log_level: str, package_root: str) -> logging.Logger:
     if package_root not in sys.path:
         sys.path.insert(0, package_root)
     logging.basicConfig(
         level=getattr(logging, log_level.upper(), logging.INFO),
         format=f"%(asctime)s [worker:{os.getpid()}] %(levelname)s %(name)s: %(message)s",
     )
-    log = logging.getLogger("task_engine.worker")
-    send_lock = threading.Lock()
+    return logging.getLogger("task_engine.worker")
 
-    def send(message: dict[str, Any]) -> None:
-        with send_lock:
+
+class _WorkerSession:
+    """Worker 消息循环会话：持有服务表、管道发送与心跳时间。"""
+
+    def __init__(self, conn: Any, log: logging.Logger) -> None:
+        self._conn = conn
+        self._log = log
+        self._send_lock = threading.Lock()
+        self._deps = _build_deps()
+        self._services: dict[str, ThreadService] = {}
+        self._last_heartbeat = 0.0
+
+    def send(self, message: dict[str, Any]) -> None:
+        with self._send_lock:
             with contextlib.suppress(OSError, EOFError):
-                conn.send(message)
+                self._conn.send(message)
 
-    deps = _build_deps()
-    services: dict[str, ThreadService] = {}
+    def _send_error(
+        self, req_id: Any, error: str, *, error_type: str | None = None
+    ) -> None:
+        payload: dict[str, Any] = {
+            "type": "response",
+            "req_id": req_id,
+            "ok": False,
+            "error": error,
+        }
+        if error_type is not None:
+            payload["error_type"] = error_type
+        self.send(payload)
 
-    def snapshot_all() -> dict[str, dict[str, Any]]:
+    def snapshot_all(self) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
-        for name, svc in services.items():
+        for name, svc in self._services.items():
             snap = svc.snapshot()
             snap["alive"] = svc.alive
             result[name] = snap
         return result
 
-    def start_service(name: str, svc: ThreadService) -> None:
+    def _start_service(self, name: str, svc: ThreadService) -> None:
         if not svc.start():
             raise RuntimeError(f"service failed to start: {name}")
-        services[name] = svc
+        self._services[name] = svc
 
-    try:
-        for spec in specs:
-            name = str(spec["name"])
-            start_service(name, _build_service(spec, deps))
-    except Exception as exc:
-        log.exception("worker initial start failed")
-        send({"type": "fatal", "error": f"{type(exc).__name__}: {exc}"})
-        return
-
-    send({"type": "ready", "services": snapshot_all()})
-    last_heartbeat = 0.0
-
-    while True:
+    def start_initial(self, specs: list[dict[str, Any]]) -> bool:
         try:
-            has_message = conn.poll(0.2)
-        except (EOFError, OSError):
-            break
-        if has_message:
+            for spec in specs:
+                name = str(spec["name"])
+                self._start_service(name, _build_service(spec, self._deps))
+        except Exception as exc:
+            self._log.exception("worker initial start failed")
+            self.send({"type": "fatal", "error": f"{type(exc).__name__}: {exc}"})
+            return False
+        return True
+
+    def run_loop(self) -> None:
+        self.send({"type": "ready", "services": self.snapshot_all()})
+        while True:
             try:
-                message = conn.recv()
+                has_message = self._conn.poll(0.2)
             except (EOFError, OSError):
                 break
-            cmd = message.get("cmd")
-            req_id = message.get("req_id")
-
-            if cmd == "shutdown":
-                break
-            if cmd == "snapshot":
-                send(
-                    {
-                        "type": "response",
-                        "req_id": req_id,
-                        "ok": True,
-                        "services": snapshot_all(),
-                    }
-                )
-            elif cmd in ("pause_service", "resume_service", "stop_service"):
-                name = str(message.get("name", ""))
-                svc = services.get(name)
-                if svc is None:
-                    send(
-                        {
-                            "type": "response",
-                            "req_id": req_id,
-                            "ok": False,
-                            "error": f"service not found: {name}",
-                        }
-                    )
-                    continue
-                if cmd == "pause_service":
-                    svc.pause()
-                elif cmd == "resume_service":
-                    svc.resume()
-                else:
-                    try:
-                        svc.stop()
-                    finally:
-                        services.pop(name, None)
-                send(
-                    {
-                        "type": "response",
-                        "req_id": req_id,
-                        "ok": True,
-                        "snapshot": {**svc.snapshot(), "alive": svc.alive},
-                    }
-                )
-            elif cmd == "create_service":
-                name = str(message.get("name", ""))
+            if has_message:
                 try:
-                    if name in services:
-                        raise ValueError(f"service already exists: {name}")
-                    spec = {
-                        "name": name,
-                        "class_path": message.get("class_path") or "",
-                        "file": message.get("file") or "",
-                        "class_name": message.get("class_name") or "",
-                        "kwargs": message.get("kwargs") or {},
-                    }
-                    svc = _build_service(spec, deps)
-                    start_service(name, svc)
-                except Exception as exc:
-                    send(
-                        {
-                            "type": "response",
-                            "req_id": req_id,
-                            "ok": False,
-                            "error": str(exc),
-                            "error_type": type(exc).__name__,
-                        }
-                    )
-                else:
-                    send(
-                        {
-                            "type": "response",
-                            "req_id": req_id,
-                            "ok": True,
-                            "snapshot": {**svc.snapshot(), "alive": svc.alive},
-                        }
-                    )
-            elif cmd == "run_service_once":
-                name = str(message.get("name", ""))
-                svc = services.get(name)
-                if svc is None:
-                    send(
-                        {
-                            "type": "response",
-                            "req_id": req_id,
-                            "ok": False,
-                            "error": f"service not found: {name}",
-                        }
-                    )
-                else:
-                    _run_async(
-                        send,
-                        req_id,
-                        svc.execute_once,
-                        str(message.get("request_id") or ""),
-                    )
-            elif cmd == "run_class_once":
-                class_path = str(message.get("class_path", ""))
-                kwargs = message.get("kwargs") or {}
-                try:
-                    cls = _load_class(class_path)
-                    temp = cls(**kwargs)
-                except Exception as exc:
-                    send(
-                        {
-                            "type": "response",
-                            "req_id": req_id,
-                            "ok": False,
-                            "error": str(exc),
-                            "error_type": type(exc).__name__,
-                        }
-                    )
-                else:
-                    _run_async(
-                        send,
-                        req_id,
-                        temp.execute_once,
-                        str(message.get("request_id") or ""),
-                    )
-            else:
-                send(
-                    {
-                        "type": "response",
-                        "req_id": req_id,
-                        "ok": False,
-                        "error": f"unknown command: {cmd}",
-                    }
-                )
+                    message = self._conn.recv()
+                except (EOFError, OSError):
+                    break
+                if not self._dispatch(message):
+                    break
+            now = time.time()
+            if now - self._last_heartbeat >= _HEARTBEAT_INTERVAL:
+                self.send({"type": "heartbeat", "services": self.snapshot_all()})
+                self._last_heartbeat = now
+        self._cleanup()
 
-        now = time.time()
-        if now - last_heartbeat >= _HEARTBEAT_INTERVAL:
-            send({"type": "heartbeat", "services": snapshot_all()})
-            last_heartbeat = now
+    def _dispatch(self, message: dict[str, Any]) -> bool:
+        cmd = message.get("cmd")
+        req_id = message.get("req_id")
+        if cmd == "shutdown":
+            return False
+        if cmd == "snapshot":
+            self.send(
+                {
+                    "type": "response",
+                    "req_id": req_id,
+                    "ok": True,
+                    "services": self.snapshot_all(),
+                }
+            )
+        elif cmd in ("pause_service", "resume_service", "stop_service"):
+            self._handle_service_control(str(cmd), message, req_id)
+        elif cmd == "create_service":
+            self._handle_create_service(message, req_id)
+        elif cmd == "run_service_once":
+            self._handle_run_service_once(message, req_id)
+        elif cmd == "run_class_once":
+            self._handle_run_class_once(message, req_id)
+        else:
+            self._send_error(req_id, f"unknown command: {cmd}")
+        return True
 
-    for name, svc in list(services.items()):
+    def _handle_service_control(
+        self, cmd: str, message: dict[str, Any], req_id: Any
+    ) -> None:
+        name = str(message.get("name", ""))
+        svc = self._services.get(name)
+        if svc is None:
+            self._send_error(req_id, f"service not found: {name}")
+            return
+        if cmd == "pause_service":
+            svc.pause()
+        elif cmd == "resume_service":
+            svc.resume()
+        else:
+            try:
+                svc.stop()
+            finally:
+                self._services.pop(name, None)
+        self.send(
+            {
+                "type": "response",
+                "req_id": req_id,
+                "ok": True,
+                "snapshot": {**svc.snapshot(), "alive": svc.alive},
+            }
+        )
+
+    def _handle_create_service(self, message: dict[str, Any], req_id: Any) -> None:
+        name = str(message.get("name", ""))
         try:
-            svc.stop()
-        except Exception:
-            log.exception("worker stop %s failed", name)
-    send({"type": "stopped"})
-    with contextlib.suppress(OSError):
-        conn.close()
+            if name in self._services:
+                raise ValueError(f"service already exists: {name}")
+            spec = {
+                "name": name,
+                "class_path": message.get("class_path") or "",
+                "file": message.get("file") or "",
+                "class_name": message.get("class_name") or "",
+                "kwargs": message.get("kwargs") or {},
+            }
+            svc = _build_service(spec, self._deps)
+            self._start_service(name, svc)
+        except Exception as exc:
+            self._send_error(req_id, str(exc), error_type=type(exc).__name__)
+        else:
+            self.send(
+                {
+                    "type": "response",
+                    "req_id": req_id,
+                    "ok": True,
+                    "snapshot": {**svc.snapshot(), "alive": svc.alive},
+                }
+            )
+
+    def _handle_run_service_once(self, message: dict[str, Any], req_id: Any) -> None:
+        name = str(message.get("name", ""))
+        svc = self._services.get(name)
+        if svc is None:
+            self._send_error(req_id, f"service not found: {name}")
+            return
+        _run_async(
+            self.send,
+            req_id,
+            svc.execute_once,
+            str(message.get("request_id") or ""),
+        )
+
+    def _handle_run_class_once(self, message: dict[str, Any], req_id: Any) -> None:
+        class_path = str(message.get("class_path", ""))
+        kwargs = message.get("kwargs") or {}
+        try:
+            cls = _load_class(class_path)
+            temp = cls(**kwargs)
+        except Exception as exc:
+            self._send_error(req_id, str(exc), error_type=type(exc).__name__)
+            return
+        _run_async(
+            self.send,
+            req_id,
+            temp.execute_once,
+            str(message.get("request_id") or ""),
+        )
+
+    def _cleanup(self) -> None:
+        for name, svc in list(self._services.items()):
+            try:
+                svc.stop()
+            except Exception:
+                self._log.exception("worker stop %s failed", name)
+        self.send({"type": "stopped"})
+        with contextlib.suppress(OSError):
+            self._conn.close()
+
+
+def _worker_main(
+    conn: Any,
+    specs: list[dict[str, Any]],
+    log_level: str,
+    package_root: str,
+) -> None:
+    log = _configure_worker_logging(log_level, package_root)
+    session = _WorkerSession(conn, log)
+    if not session.start_initial(specs):
+        return
+    session.run_loop()
 
 
 def _run_async(send: Any, req_id: str, func: Any, request_id: str = "") -> None:

@@ -1,7 +1,7 @@
 # BATCH-44 收口记录：按步推进与门面层撤回
 
 > 日期：2026-12-29
-> HEAD：`0392503`（BATCH-41/42/43/44 改动未提交；未获授权不 commit/push/重冻结）
+> HEAD（当时实施基线）：`0392503`（BATCH-41/42/43/44 当时未提交）。**后续状态**：BATCH-41~44 已提交为 `f9ead62`（记录时工作树干净），最新唯一状态以 `docs/financial-production-guidance.md` §0.2/§6.42 为准；未获授权不 push/重冻结。
 > 状态：**CLOSED-PENDING-REVIEW**（仅代表本地实施/验证完成，待责任人复核；整体仍 **NO-GO**）
 > 关联：`docs/BATCH42_MODULE_TASK_BOARD.md`、`docs/BATCH43_STEPWISE_PLAN.md`、`docs/financial-production-guidance.md` §0.2/§6.40、`docs/review-queue.md`、`docs/external-evidence-plan.md`
 
@@ -43,13 +43,13 @@
 
 新增 `docs/review-queue.md`，汇总 §6.0.1 23 项（24 行）与 BATCH-33~44、R11/R12、F-06、P-06、M-P2-02、M-02/M-07 等 `CLOSED-PENDING-REVIEW` 项；复核人/日期/结论全部留空；不代签、不改整体 **NO-GO** 结论；§6.0.1 已指向该队列。
 
-## 3. 验证与未提交边界
+## 3. 验证与提交边界（当时快照）
 
 - `ruff check` / `ruff format --check`：**260 文件**通过。
 - `type_gate.py --production`：**0 errors / 0 files**；core `type_gate.py`：**0 errors / 0 files**；audit mypy：8 文件通过。
 - 定向回归（`test_quality_gate.py` / `test_capacity_report.py` / `test_deployment_rollout.py` / `test_cli.py`）：**100 passed**。
 - 全量 pytest（临时无口令 Redis 6399 库 2）：**1076 passed / 1 failed**；唯一失败为 `tests/test_capacity_soak.py::test_redis_catchup_real_backlog_drain_passes_and_cleans_up`（无口令 URL 无 `***` 可脱敏，环境前提差异；未改测试/阈值；完整门禁需按 guidance §0.1 使用带口令受控 Redis）。
-- 未 commit/push/重冻结；`task_io_logs/release/artifact.json` 仍绑定 `3091a78`，证据清单仍绑定 `b8b7178`；`docs/go-approval.json` 未改动。
+- 当时未 commit/push/重冻结；后续 BATCH-41~44 改动已提交为 `f9ead62`（未 push/重冻结）；`task_io_logs/release/artifact.json` 仍绑定 `3091a78`，证据清单仍绑定 `b8b7178`；`docs/go-approval.json` 未改动。
 
 ## 4. 下一步
 

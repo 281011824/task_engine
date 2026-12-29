@@ -71,10 +71,28 @@
 | BATCH-44 M10 | 依赖 skip 口径与 Windows 类型门禁 | `scripts/quality_gate.py`、`.github/workflows/audit-gate.yml`；`tests/test_quality_gate.py` | 质量/平台 | 待复核（缺真实 CI/Windows） | ______ | ______ | ______ |
 | BATCH-44 M09 | 可观测/容量模板与容量汇总脚本 | `docs/observability-and-capacity-template.md`、`docs/drill-cadence.md`、`scripts/capacity_report.py` | 可观测/运维 | 待复核 | ______ | ______ | ______ |
 | BATCH-44 M11 | 复核队列与分步推进记录 | `docs/review-queue.md`、`docs/BATCH44_STEPWISE_RECORD.md` | 文档/项目负责人 | 待复核 | ______ | ______ | ______ |
+| BATCH-45 M11 | 台账漂移修正/`task_io_logs` 路径统一/受控 Redis 全量门禁 | `docs/financial-production-guidance.md` §0.2/§6.42、`docs/BATCH42_MODULE_TASK_BOARD.md`、`docs/BATCH44_STEPWISE_RECORD.md`；`quality_gate.py` 输出 1077 passed / 0 skipped | 文档/项目负责人 | 待复核 | ______ | ______ | ______ |
+| BATCH-46 M01-T1 | 拆分 `run.main`/`_worker_main`/`HealthServer.__init__`/`_start_http`/`_discover_and_build`/`_should_execute`；新增 `tests/test_run_main_worker.py` 7 例 | `run.py`、`core/worker.py`、`network/http/health.py`、`tasks/timed_task.py`、`tests/test_run_main_worker.py`；`quality_gate.py` 输出 1084 passed / 0 skipped | 核心/架构负责人 | 待复核 | ______ | ______ | ______ |
 
 > 说明：§6.0.1 中 2026-12-28 的 23 项（含 S-P1-02 共 24 行）为“用户授权 AI 代录”的历史记录，
 > 其结论仅覆盖本地方法/回归，不替代本队列的独立复核；真实 CI run、生产签名密钥注入、掉电注入、
 > 真实集群多 AZ、NNG 边界现场核查与真实 4h soak 仍无外部证据，不得据此宣布 GO。
+
+## 2.1 M12 外部取证责任角色与计划窗口占位（BLOCKED-EXTERNAL，未执行）
+
+| 证据ID | 内容 | 责任角色 | 计划窗口（留空待预约） | 状态 | 证据路径/结论（留空） |
+|---|---|---|---|---|---|
+| E1 真实 CI | 同 commit quality/gate_perf/supply_chain/gate、Windows/promtool/0 skip/签名制品验签 | 平台/发布 | ______ | BLOCKED-EXTERNAL | ______ |
+| E2 集群容灾 | 多 AZ 部署、server dry-run、滚动失败回滚、PDB 排空 | 基础设施/运维 | ______ | BLOCKED-EXTERNAL | ______ |
+| E3 掉电 | 掉电注入实测 RPO≤5s / RTO≤60s | 运维/业务 | ______ | BLOCKED-EXTERNAL | ______ |
+| E4 合规存储 | 对象存储 WORM/合规锁/不可变副本/销毁审批演练 | 合规/安全/业务 | ______ | BLOCKED-EXTERNAL | ______ |
+| E5 安全现场 | NNG 边界现场核查、密钥 90 天轮换/双人保管 | 安全/运维 | ______ | BLOCKED-EXTERNAL | ______ |
+| E6 真实 Redis 7.2 | 双轨灰度/回滚、消费组接管、密钥轮换、真实重启/追峰 | 平台/消息/安全 | ______ | BLOCKED-EXTERNAL | ______ |
+| E7 性能与容量 | 真实 4h soak、容量基线重测、混合负载峰值 | 性能/可观测/QA | ______ | BLOCKED-EXTERNAL | ______ |
+| E8 工具与告警 | promtool、12 条告警真实触发、Windows Runner、bandit | 平台/可观测/安全 | ______ | BLOCKED-EXTERNAL | ______ |
+| E9 人工签核 | 复核队列独立复核、go-approval 13 字段、最终候选重冻结/验签/manifest、独立审核与 GO 评审 | 项目负责人 + 业务/风控/合规/安全/运维 | ______ | BLOCKED-EXTERNAL | ______ |
+
+> 说明：上表仅登记责任角色与窗口占位，窗口、证据、结论与签字均留空待责任人真实执行后填写；不预填、不代签，操作细节见 `docs/external-evidence-plan.md`。
 
 ## 3. 签核出口
 

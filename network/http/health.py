@@ -39,6 +39,186 @@ def _is_loopback_host(host: str) -> bool:
     return h in ("localhost", "::1", "127.0.0.1") or h.startswith("127.")
 
 
+def _validate_health_limits(
+    max_concurrent_requests: int,
+    max_connections_per_second: float | None,
+    read_timeout_seconds: float,
+    total_request_timeout_seconds: float | None,
+) -> None:
+    if (
+        isinstance(max_concurrent_requests, bool)
+        or not isinstance(max_concurrent_requests, int)
+        or max_concurrent_requests < 1
+    ):
+        raise ValueError(
+            f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+        )
+    if max_connections_per_second is not None and (
+        isinstance(max_connections_per_second, bool)
+        or not isinstance(max_connections_per_second, (int, float))
+        or max_connections_per_second <= 0
+    ):
+        raise ValueError(
+            "max_connections_per_second must be > 0 or None, "
+            f"got {max_connections_per_second!r}"
+        )
+    if (
+        isinstance(read_timeout_seconds, bool)
+        or not isinstance(read_timeout_seconds, (int, float))
+        or read_timeout_seconds <= 0
+    ):
+        raise ValueError(
+            f"read_timeout_seconds must be > 0, got {read_timeout_seconds!r}"
+        )
+    if total_request_timeout_seconds is not None and (
+        isinstance(total_request_timeout_seconds, bool)
+        or not isinstance(total_request_timeout_seconds, (int, float))
+        or total_request_timeout_seconds <= 0
+    ):
+        raise ValueError(
+            "total_request_timeout_seconds must be > 0 or None, "
+            f"got {total_request_timeout_seconds!r}"
+        )
+
+
+def _make_health_handler(server_ref: HealthServer) -> type[BaseHTTPRequestHandler]:
+    """用闭包绑定 server_ref 到 Handler，避免类属性在多实例间互相覆盖。"""
+
+    class _Handler(BaseHTTPRequestHandler):
+        # 慢客户端读取超时，避免健康端点线程长期占用
+        timeout = server_ref._read_timeout_seconds
+        request_id = ""
+
+        def end_headers(self) -> None:
+            mark = getattr(self.server, "mark_response_started", None)
+            if callable(mark):
+                mark(self.connection)
+            super().end_headers()
+
+        def parse_request(self) -> bool:
+            previous = getattr(self, "_log_context", None)
+            if isinstance(previous, LogContext):
+                previous.reset()
+            self._log_context = None
+            if not super().parse_request():
+                self.request_id = ""
+                return False
+            rid = normalize_request_id(self.headers.get("X-Request-ID"))
+            trace_header = self.headers.get("X-Trace-ID")
+            self.request_id = rid
+            self._log_context = bind_log_context(
+                rid,
+                trace_id=trace_header if trace_header else rid,
+                reuse_current_trace=False,
+            )
+            return True
+
+        def finish(self) -> None:
+            try:
+                super().finish()
+            finally:
+                context = getattr(self, "_log_context", None)
+                if isinstance(context, LogContext):
+                    context.reset()
+                    self._log_context = None
+
+        def log_message(self, fmt, *args):  # noqa: A002
+            logger.debug("health: " + fmt % args)
+
+        def _client_ip(self) -> str:
+            return str(self.client_address[0]) if self.client_address else "-"
+
+        def _log_response(self, status: int) -> None:
+            logger.info(
+                "health request",
+                extra={
+                    "method": getattr(self, "command", "") or "",
+                    "path": str(getattr(self, "path", "")).split("?", 1)[0],
+                    "status": status,
+                    "remote": self._client_ip(),
+                },
+            )
+
+        def _send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if self.request_id:
+                self.send_header("X-Request-ID", self.request_id)
+            self.send_header("Content-Length", str(len(body)))
+            self._log_response(status)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_text(
+            self,
+            status: int,
+            body: str,
+            content_type: str = "text/plain; charset=utf-8",
+        ) -> None:
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            if self.request_id:
+                self.send_header("X-Request-ID", self.request_id)
+            self.send_header("Content-Length", str(len(raw)))
+            self._log_response(status)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _auth_ok(self) -> bool:
+            """🔒 敏感端点鉴权：有 token 时恒时校验 ring；无 token 时仅允许回环。"""
+            ring = server_ref._auth_tokens
+            if ring:
+                auth = self.headers.get("Authorization", "")
+                bearer = auth[7:] if auth.startswith("Bearer ") else ""
+                x_auth = self.headers.get("X-Auth-Token", "")
+                return token_matches(bearer, ring) or token_matches(x_auth, ring)
+            return server_ref._bind_is_loopback
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(
+                    200, {"status": "ok", "dependencies": server_ref.deps()}
+                )
+            elif path in ("/status", "/metrics") and not self._auth_ok():
+                self._send_json(
+                    401,
+                    {
+                        "error": "unauthorized",
+                        "hint": "set auth_token when binding non-loopback",
+                    },
+                )
+            elif path == "/status":
+                st = server_ref.status()
+                payload = {"services": st, "count": len(st)}
+                external = server_ref.external_snapshot()
+                if external is not None:
+                    payload["external"] = external
+                self._send_json(200, payload)
+            elif path == "/ready":
+                ready, checks = server_ref._ready_checks()
+                self._send_json(
+                    200 if ready else 503,
+                    {"ready": ready, "checks": checks},
+                )
+            elif path == "/metrics":
+                self._send_text(
+                    200,
+                    server_ref._metrics(),
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
+            elif path == "/":
+                self._send_json(
+                    200, {"endpoints": ["/health", "/status", "/ready", "/metrics"]}
+                )
+            else:
+                self._send_json(404, {"error": "not found"})
+
+    return _Handler
+
+
 class HealthServer:
     """轻量健康检查 HTTP 端点（纯 stdlib，无外部依赖）。
 
@@ -66,40 +246,12 @@ class HealthServer:
         max_connections_per_second: float | None = None,
         total_request_timeout_seconds: float | None = None,
     ) -> None:
-        if (
-            isinstance(max_concurrent_requests, bool)
-            or not isinstance(max_concurrent_requests, int)
-            or max_concurrent_requests < 1
-        ):
-            raise ValueError(
-                f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
-            )
-        if max_connections_per_second is not None and (
-            isinstance(max_connections_per_second, bool)
-            or not isinstance(max_connections_per_second, (int, float))
-            or max_connections_per_second <= 0
-        ):
-            raise ValueError(
-                "max_connections_per_second must be > 0 or None, "
-                f"got {max_connections_per_second!r}"
-            )
-        if (
-            isinstance(read_timeout_seconds, bool)
-            or not isinstance(read_timeout_seconds, (int, float))
-            or read_timeout_seconds <= 0
-        ):
-            raise ValueError(
-                f"read_timeout_seconds must be > 0, got {read_timeout_seconds!r}"
-            )
-        if total_request_timeout_seconds is not None and (
-            isinstance(total_request_timeout_seconds, bool)
-            or not isinstance(total_request_timeout_seconds, (int, float))
-            or total_request_timeout_seconds <= 0
-        ):
-            raise ValueError(
-                "total_request_timeout_seconds must be > 0 or None, "
-                f"got {total_request_timeout_seconds!r}"
-            )
+        _validate_health_limits(
+            max_concurrent_requests,
+            max_connections_per_second,
+            read_timeout_seconds,
+            total_request_timeout_seconds,
+        )
         self._services = services  # 共享引用（与 APIServer 共用同一份 services list，动态增删同步可见）
         self._external = (
             external_registry  # 🆕 外部任务租约（None = 未启用，/status 不输出该区块）
@@ -143,144 +295,12 @@ class HealthServer:
             )
 
         # 用闭包绑定 self 到 Handler，避免类属性 _server 在多实例时互相覆盖
-        server_ref = self
-
-        class _Handler(BaseHTTPRequestHandler):
-            # 慢客户端读取超时，避免健康端点线程长期占用
-            timeout = server_ref._read_timeout_seconds
-            request_id = ""
-
-            def end_headers(self) -> None:
-                mark = getattr(self.server, "mark_response_started", None)
-                if callable(mark):
-                    mark(self.connection)
-                super().end_headers()
-
-            def parse_request(self) -> bool:
-                previous = getattr(self, "_log_context", None)
-                if isinstance(previous, LogContext):
-                    previous.reset()
-                self._log_context = None
-                if not super().parse_request():
-                    self.request_id = ""
-                    return False
-                rid = normalize_request_id(self.headers.get("X-Request-ID"))
-                trace_header = self.headers.get("X-Trace-ID")
-                self.request_id = rid
-                self._log_context = bind_log_context(
-                    rid,
-                    trace_id=trace_header if trace_header else rid,
-                    reuse_current_trace=False,
-                )
-                return True
-
-            def finish(self) -> None:
-                try:
-                    super().finish()
-                finally:
-                    context = getattr(self, "_log_context", None)
-                    if isinstance(context, LogContext):
-                        context.reset()
-                        self._log_context = None
-
-            def log_message(self, fmt, *args):  # noqa: A002
-                logger.debug("health: " + fmt % args)
-
-            def _client_ip(self) -> str:
-                return str(self.client_address[0]) if self.client_address else "-"
-
-            def _log_response(self, status: int) -> None:
-                logger.info(
-                    "health request",
-                    extra={
-                        "method": getattr(self, "command", "") or "",
-                        "path": str(getattr(self, "path", "")).split("?", 1)[0],
-                        "status": status,
-                        "remote": self._client_ip(),
-                    },
-                )
-
-            def _send_json(self, status: int, payload: dict) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                if self.request_id:
-                    self.send_header("X-Request-ID", self.request_id)
-                self.send_header("Content-Length", str(len(body)))
-                self._log_response(status)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _send_text(
-                self,
-                status: int,
-                body: str,
-                content_type: str = "text/plain; charset=utf-8",
-            ) -> None:
-                raw = body.encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                if self.request_id:
-                    self.send_header("X-Request-ID", self.request_id)
-                self.send_header("Content-Length", str(len(raw)))
-                self._log_response(status)
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def _auth_ok(self) -> bool:
-                """🔒 敏感端点鉴权：有 token 时恒时校验 ring；无 token 时仅允许回环。"""
-                ring = server_ref._auth_tokens
-                if ring:
-                    auth = self.headers.get("Authorization", "")
-                    bearer = auth[7:] if auth.startswith("Bearer ") else ""
-                    x_auth = self.headers.get("X-Auth-Token", "")
-                    return token_matches(bearer, ring) or token_matches(x_auth, ring)
-                return server_ref._bind_is_loopback
-
-            def do_GET(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-                if path == "/health":
-                    self._send_json(
-                        200, {"status": "ok", "dependencies": server_ref.deps()}
-                    )
-                elif path in ("/status", "/metrics") and not self._auth_ok():
-                    self._send_json(
-                        401,
-                        {
-                            "error": "unauthorized",
-                            "hint": "set auth_token when binding non-loopback",
-                        },
-                    )
-                elif path == "/status":
-                    st = server_ref.status()
-                    payload = {"services": st, "count": len(st)}
-                    external = server_ref.external_snapshot()
-                    if external is not None:
-                        payload["external"] = external
-                    self._send_json(200, payload)
-                elif path == "/ready":
-                    ready, checks = server_ref._ready_checks()
-                    self._send_json(
-                        200 if ready else 503,
-                        {"ready": ready, "checks": checks},
-                    )
-                elif path == "/metrics":
-                    self._send_text(
-                        200,
-                        server_ref._metrics(),
-                        "text/plain; version=0.0.4; charset=utf-8",
-                    )
-                elif path == "/":
-                    self._send_json(
-                        200, {"endpoints": ["/health", "/status", "/ready", "/metrics"]}
-                    )
-                else:
-                    self._send_json(404, {"error": "not found"})
+        handler_cls = _make_health_handler(self)
 
         try:
             self._httpd = BoundedThreadingHTTPServer(
                 (host, port),
-                _Handler,
+                handler_cls,
                 max_concurrent_requests=self._max_concurrent_requests,
                 max_connections_per_second=self._max_connections_per_second,
                 total_request_timeout_seconds=self._total_request_timeout_seconds,

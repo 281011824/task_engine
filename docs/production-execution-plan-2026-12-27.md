@@ -4,6 +4,8 @@
 > 基线：**2026-12-29 BATCH-41 质量与安全默认值收口后复验**，全量统一质量门禁 **1048 passed / 0 skipped**、Ruff lint 通过、**254 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 **21 包** sha256 校验与 `--check-installed` 通过（含 `protobuf==6.33.6`）；常驻引擎 `/ready` 200 五项 true、`X-Request-ID` 回显与 JSON 结构化日志字段实测通过；`go_readiness.py --json` 仍为 `ready=true`（仅材料齐备，真实 CI/现场核查/真实集群仍需人工确认）。
 > 当前工作树状态：BATCH-30/31/32、2026-12-28 台账更新与 BATCH-33 已获用户授权本地提交（`063c60f`，不 push，未改动 `--jobs` 排除边界）；BATCH-34 `H-P1-01`、BATCH-35（`E-02/E-03`、`A-06`、`C-03`）、BATCH-36（`Q-P2-01`、`C-04/F-05`，HEAD `3aaa60b`）与 BATCH-37（`P-03/P-04`、`F-04/P-05`，本地提交 `94b071eb77c7`，`artifact_id=task-engine-94b071eb77c7-4338cb0f2725`）均已获授权本地提交并重新生成 SBOM/`artifact.json`/签名且验签/验真通过（产物在忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）。**BATCH-38（`F-P2-01`、`Q-P2-02`、`M-P2-01`：JobRunner 固定线程池、`common/` 公共组件、`messages/` ProtoBuf 协议）已按用户 2026-12-29 授权本地提交（不 push）并重新生成 SBOM/`artifact.json`/签名且验签/验真通过**；**BATCH-39（`M-06/M-08`、`O-01`）收尾与 R11 15 项调整优化已完成并经用户 2026-12-29 授权本地提交 `7e6356b`（不 push；全量 980 passed / 0 skipped / 238 文件，记录见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`），主提交 `7c9d654` 已推送 `origin/main`；当前 `task_io_logs/release/artifact.json` 仍绑定 BATCH-38 `3091a786a207`，待重新冻结验真；后续 P-06 连接速率限制子项已实现，P-06 连接速率限制子项已提交 `8283832`（不 push）**；旧 BATCH-37 制品归档 `archive/94b071e/`，最新参数以 `git rev-parse HEAD`、`task_io_logs/release/artifact.json` 与 `BATCH38_FREEZE_RECORD.json` 为准；既有证据清单 17 文件仍绑定 `b8b7178` 且校验通过。
 
+> **最新进度入口（2026-12-29）**：当前代码基线上 `HEAD=f9ead62`（BATCH-41~44 已提交），BATCH-45 台账更新与 BATCH-46 代码/测试/文档改动在工作树未提交；最新唯一状态与审核结论以 `docs/financial-production-guidance.md` §0.2/§6.41/§6.42/§6.43 为准。**BATCH-45 已完成本地实施/验证（`CLOSED-PENDING-REVIEW`）**；**BATCH-46 已完成 M01-T1 剩余大函数拆分与 7 个特征测试（`CLOSED-PENDING-REVIEW`）**：`run.main` 374→23 行、`_worker_main` 202→11 行、`HealthServer.__init__` 242→82 行、`_start_http` 206→57 行、`_discover_and_build` 133→13 行、`_should_execute` 128→38 行；受控带口令 Redis 全量门禁 **1084 passed / 0 skipped**；**下一步 BATCH-47**。BATCH-45~48 方案A 仍按序推进（见 §3.12 与 §4.16）：BATCH-47 M02-T1（21 端点契约）+ Q-P3-01（滚动重启 SOP + 轮换指标/审计）→ BATCH-48 M-01（公共 API）+ 异常分级/bandit；M12 外部取证并行预约。下文顶部基线数字（BATCH-41 1048/254）及历史批次记录均为当时快照；整体仍 **NO-GO**。
+
 ## 1. 分级口径（三维度合并规则）
 
 | 分级 | 严重程度 | 影响范围 | 业务优先级 | 处理时限 | 准出规则 |
@@ -260,6 +262,20 @@
 | `R11-F11` | P1 安全 | 生产/K8s 模板 `panel.allow_engine_control` 默认 `false`；显式开启文档/测试 | 安全/平台负责人 + AI | 生产/K8s 模板默认 false；模板/配置测试通过；开发默认兼容不破坏 | CLOSED-PENDING-REVIEW |
 | `R11-N1` | P2 运维 | systemd 模板增加 `StartLimitIntervalSec=60`/`StartLimitBurst=5` | 平台/发布负责人 + AI | 模板含限制且静态测试通过；部署清单记录 | CLOSED-PENDING-REVIEW |
 
+### 3.12 BATCH-45 立项台账（按模块击破下一步审核与方案A，2026-12-29；BATCH-45 已实施，见 guidance §6.42）
+
+> 依据：`docs/task_engine-modules.html` §「按模块击破的下一步顺序」、`docs/BATCH42_MODULE_TASK_BOARD.md`、`docs/BATCH43_STEPWISE_PLAN.md`、`docs/BATCH44_STEPWISE_RECORD.md` 与当前代码/测试实测；完整审核见 `docs/financial-production-guidance.md` §6.41。状态均为**计划中**，未改代码、未提交、未重冻结，整体仍 **NO-GO**。
+
+| 批次 | 关联任务/模块 | 优先级 | 工作内容 | 责任人角色 | 验收标准 | 状态 |
+|---|---|---|---|---|---|---|
+| BATCH-45 | M11 台账治理 / 基线核验 | P1 治理 | 修正唯一快照与历史快照口径；统一 `task_io_logs` 权威路径并标注旧副本；受控带口令 Redis 复跑全量 `quality_gate.py`；补 review-queue/M12 窗口占位与文档一致性检查 | 文档/项目负责人 + AI | 文档无过期 HEAD/“未提交”/旧数字；门禁 0 skip 有记录或明确阻塞；不改变 NO-GO | CLOSED-PENDING-REVIEW（2026-12-29 本地实施/验证完成，见 guidance §6.42） |
+| BATCH-46 | M01-T1 核心运行时 | P2 | `run.main`（374 行）、`_worker_main`（202 行）特征测试与拆分；按裁定范围处理 `HealthServer.__init__`（242 行）、`_start_http`（206 行）、`run_engine`（140 行）、`_discover_and_build`（133 行）、`_should_execute`（128 行）等 | 核心/架构负责人 + AI | 已实施：7 个特征测试；目标函数 374/202/242/206/133/128 → 23/11/82/57/13/38；全量门禁 1084 passed / 0 skipped；Ruff/类型 0；非本任务长函数登记下轮（详见 guidance §6.43） | CLOSED-PENDING-REVIEW（2026-12-29 本地实施/验证完成） |
+| BATCH-47 | M02-T1 控制面 + Q-P3-01 安全 | P2/P3 | 21 端点契约矩阵（方法/路径/鉴权/RBAC/审批/审计/限流/状态码/schema）；拆剩余长 handler；Q-P3-01 写 ADR 并落滚动重启 SOP + 轮换指标/审计与失败路径测试 | 平台/安全负责人 + AI | 21 端点逐项有契约测试；回归全绿；ADR/SOP/指标/审计/测试齐备；真实轮换归 M12 | 计划中 |
+| BATCH-48 | M-01 公共 API + M01.5/M10.4 异常与安全 | P3 | 公共导出 docstring/类型补齐、死代码清理、`py.typed` 取舍记录；`docs/exception-audit.md` 分级处理静默异常（R12 84 处/本次 AST 25 处裸静默）；bandit/pip-audit 缺失 fail-loud 接入 | 核心/质量负责人 + AI | 公共契约类型/docstring 达标；审计表无未分类项且每项有测试/理由；工具缺失 fail-loud；真实扫描归 M12 | 计划中 |
+| 并行 M12 | M12 外部取证与签核 | 外部门禁 | E1 真实 CI、E2/E6 窗口预约；获授权后在目标干净提交重生成 SBOM/制品/签名/证据清单；E3/E4/E5/E7/E8 按窗口；E9 人工签核最后 | 平台/发布/运维/安全/业务各责任人 | 真实证据归档且不预填/伪造；独立签字无空字段；任一未满足保持 NO-GO | BLOCKED-EXTERNAL |
+
+**本轮审核基线（2026-12-29）**：`HEAD=f9ead62`（记录时工作树干净）；Ruff/format 260 文件通过；`type_gate --production` 0 errors / 0 files；定向 API/安全/门禁 27 passed；`release_check.py` 仅 `artifact_verify` FAIL（制品 `3091a78` 与当前基线不一致，证据清单 `b8b7178`）；上轮全量 pytest 1076 passed / 1 failed 为无口令临时 Redis 环境前提差异，受控 Redis 复验列入 BATCH-45。未解决项汇总：M01-T1 大函数残余、M02-T1 端点矩阵（当前 `test_api_contract.py` 6 例且部分端点无直接覆盖）、Q-P3-01 OPEN、M-01 docstring 约 33.3%/类型约 95.1% 且无 `py.typed`、异常分级与 bandit 未闭环、M11 快照/双副本漂移、M12 全部外部证据。
+
 ## 4. 执行顺序与迭代节奏
 
 ### 4.1 严格优先级顺序
@@ -285,6 +301,10 @@
 | BATCH-39 | 2026-12-29（**消息可靠性与可观测性批开发/测试/文档收尾完成；主提交 `7c9d654` 已推送，收尾增量待授权提交/重冻结，见 §4.14 与 §6.37**） | `M-06/M-08` 关键业务 RELIABLE+Redis/SLA/outbox 示例及边界测试；`O-01` request-id/trace、API+健康端点结构化访问日志、JSON 脱敏日志、协调层告警、12 条 SLO 告警与部署清单；并按用户要求清理未使用的队列引用 | 架构/可观测 + AI 实施 | 全量 **954 passed / 0 skipped / 226 文件** / core·生产 mypy 0/0 / audit mypy 8 / 依赖锁 21 包 / `/ready` 200；状态 `CLOSED-PENDING-REVIEW`（开发/测试/文档完成；待提交收尾增量/重冻结与人工复核） |
 | BATCH-40+ | 2027-02 ~ 03 | `M-P2-02` 旧 JSON 协议向 `messages/` 兼容迁移；P3：`Q-P3-01`、`M-01~M-05` | 各负责人 | 按 §3.4 验收标准与迁移/兼容窗口逐项关闭 |
 | BATCH-41 | 2026-12-29（**插入批，实施/验证完成，未提交**） | `R12-P1-1` API Handler/路由表/init 拆分；`R12-P2-2` Ruff 扩展规则；`R12-P2-3` 残余健壮性；`R12-P2-4` deadline 过期唤醒兜底（豆包审核筛选采纳）；`R11-F11` 模板最小权限；`R11-N1` systemd StartLimit；同步台账与记录 | 架构/核心/安全/平台 + AI | 见 §3.11 各任务验收；全量 `quality_gate.py` **1048 passed / 0 skipped / 254 文件**；台账/记录同步；状态 `CLOSED-PENDING-REVIEW`；未授权不 commit/重冻结 |
+| BATCH-45 | 2026-12-29（**本地实施/验证完成，CLOSED-PENDING-REVIEW**） | M11 治理与基线收口：修正 §0.2/计划/看板快照（HEAD `f9ead62`、制品 `3091a78`、证据 `b8b7178`、`release_check` 仅 `artifact_verify` FAIL）；明确 `task_io_logs` 唯一路径并标注旧副本；受控带口令 Redis 复跑全量门禁；补 review-queue/M12 窗口占位与文档一致性检查 | 文档/项目负责人 + AI | 已实施：文档与新基线一致；门禁 **1077 passed / 0 skipped**；不改变 NO-GO（详见 guidance §6.42） |
+| BATCH-46 | 2026-12-29（**本地实施/验证完成，CLOSED-PENDING-REVIEW**） | M01-T1 剩余大函数：`run.main`（374→23）、`core/worker.py::_worker_main`（202→11）；按裁定范围处理 `HealthServer.__init__`（242→82）、`_start_http`（206→57）、`_discover_and_build`（133→13）、`_should_execute`（128→38）；`run_engine`（140 行纯编排）复核保留 | 核心/架构负责人 + AI | 已实施：新增 `tests/test_run_main_worker.py` 7 例；行为/文案/退出码/取消语义不变；全量门禁 **1084 passed / 0 skipped**；Ruff/类型 0（详见 guidance §6.43） |
+| BATCH-47 | 计划中（BATCH-45/46 后） | M02-T1 21 端点契约矩阵（状态码/RBAC/审批/审计/request-id/限流/schema）+ Q-P3-01 Secret 轮换（滚动重启 SOP + 轮换指标/审计，ADR 落档） | 平台/安全负责人 + AI | 21 端点逐项有契约测试；拆分回归全绿；ADR/SOP/指标/审计/失败路径测试齐备；真实轮换归 M12 |
+| BATCH-48 | 计划中（BATCH-45 后并行可） | M-01 公共 API docstring/类型与死代码清理；M01.5/M10.4 静默异常分级审计（`docs/exception-audit.md`）与 bandit/pip-audit fail-loud 接入 | 核心/质量负责人 + AI | 公共契约类型/docstring 达标；审计表无未分类项且有测试/理由；安全扫描缺失 fail-loud；真实结果归 M12 |
 
 ### 4.3 每批固定闭环流程
 
@@ -577,9 +597,61 @@
 - **验证**：`ruff check`/`format --check` 通过（254 文件）；core/生产 mypy 0/0；audit mypy 8；`quality_gate.py`（隔离真实 Redis 库 2）**1048 passed / 0 skipped**；详细见 `docs/BATCH41_QUALITY_CLOSURE_RECORD.md`。状态 `CLOSED-PENDING-REVIEW`（未提交/未重冻结）。
 - **边界**：未授权不 commit/push/重冻结；制品仍绑定 `3091a78`；真实 CI/集群/掉电/WORM/NNG 现场/真实 Redis 7.2/4h soak/人工签字仍待完成，整体仍 **NO-GO**。
 
+### 4.16 BATCH-45~48 详细实施步骤（方案A，2026-12-29 立项）
+
+> 方案A：治理收口 + 按 Wave 1/2 小步击破 + M12 并行预约。Q-P3-01 选定路线：**滚动重启 SOP + 轮换指标/审计**（不做无边界 SIGHUP 热重载）。纪律：每批独立分支/会话，不跨三个以上模块混改；先锁行为测试再拆改；不调松阈值、不删用例、不跳过、不伪造证据；状态只到 `CLOSED-PENDING-REVIEW`；未授权不 commit/push/重冻结；整体保持 **NO-GO**。
+
+#### BATCH-45：M11 治理与基线收口（先做，低风险）
+- 文件：`docs/financial-production-guidance.md`、`docs/production-execution-plan-2026-12-27.md`、`docs/BATCH42_MODULE_TASK_BOARD.md`、`docs/BATCH44_STEPWISE_RECORD.md`、`docs/review-queue.md`。
+- 步骤：
+  1. 修正唯一快照：`HEAD f9ead62`（记录后以 `git status --short` 为准）、制品绑定 `3091a78`、证据清单 `b8b7178`、`release_check` 仅 `artifact_verify` FAIL、验证数字与口径；BATCH42/BATCH44 等历史记录标注“当时快照，以 §0.2 为准”。
+  2. 统一 `task_io_logs` 根路径：确认 `/opt/plugins/task_io_logs` 为唯一权威；标注 `task_engine/task_io_logs/release/artifact.json`（旧绑定 `b8b7178`）为历史/非权威副本，不删除证据。
+  3. 停常驻引擎，按 guidance §0.1 用受控带口令 Redis 跑 `quality_gate.py`，记录 0 skip 输出；若环境不可用如实标注阻塞，不修改断言/阈值。
+  4. 核对 `docs/review-queue.md` 并补 M12 责任角色/窗口占位（签字仍留空）；将文档一致性检查命令写入验证章节。
+- 验收：文档无过期 HEAD/“未提交”/旧全量数字；guidance/plan/board 同一事项一致；门禁 0 skip 有记录或明确阻塞；不改变 NO-GO。
+- 执行结果（2026-12-29）：**已完成本地实施/验证，状态 `CLOSED-PENDING-REVIEW`**。已修正 guidance §0.2/§0.1、BATCH42/44 记录并标注当时快照；在 guidance §0.3 明确 `/opt/plugins/task_io_logs/` 为 release/evidence 唯一权威、`task_engine/task_io_logs/release/artifact.json`（`b8b7178`）为历史副本；停引擎后在受控带口令 Redis 下 `quality_gate.py` exit 0：**1077 passed / 0 skipped / 0 failed / 0 errors**（Ruff/format 260 文件、类型 0/0、audit mypy 8），恢复引擎后 `/ready` 200 五项 true；`review-queue.md` 已补 BATCH-45 行与 M12 责任角色/窗口留空占位；文档一致性检查命令见 §5。未改代码/测试、未 commit/push/重冻结，整体仍 **NO-GO**。
+
+#### BATCH-46：M01-T1 剩余大函数
+- 范围：`run.py::main`（374 行，L1861-L2234）、`core/worker.py::_worker_main`（202 行，L525-L726）；看板同范围附加 `network/http/health.py::HealthServer.__init__`（242 行）、`run.py::_start_http`（206 行）、`run_engine`（140 行）、`_discover_and_build`（133 行）、`tasks/timed_task.py::_should_execute`（128 行）；`cli.main`（140 行）、`api_handler._post_service_control`（104 行）、`rollout_rollback.execute_rollout`（178 行）登记为后续，按裁定范围处理。
+- 步骤：
+  1. 先锁特征测试：`run.main`（CLI 解析/默认值合并/启动编排/退出码）、`_worker_main`（初始化/消息循环/超时看护/协作取消/租约）、`HealthServer.__init__`（端点/鉴权/有界并发）及其他目标函数对应行为测试。
+  2. 逐函数提取参数对象/纯函数，保持错误文案、退出码、日志、响应 schema、取消语义不变；不引入全局可变状态，不吞异常。
+  3. 每拆一个函数单独跑定向测试 + Ruff + `type_gate.py --production`，通过后再拆下一个；单轮不混改多个目标函数。
+- 验收：目标函数明显缩短且职责清晰（趋势目标 ≤150 行/单一职责，不替代测试）；定向与全量门禁通过；无行为回归；Ruff/类型 0。
+- 执行结果（2026-12-29）：**已完成本地实施/验证，状态 `CLOSED-PENDING-REVIEW`**。新增 `tests/test_run_main_worker.py` 7 例并先行通过；拆分 `run.main` 374→23、`_worker_main` 202→11、`HealthServer.__init__` 242→82（`_make_health_handler` 136）、`_start_http` 206→57、`_discover_and_build` 133→13、`_should_execute` 128→38；`run_engine` 140 行≤150 纯编排保留；非本任务长函数 `cli.main` 140、`_post_service_control` 104、`execute_rollout` 178 登记下一轮。受控带口令 Redis 全量 `quality_gate.py` **exit 0：1084 passed / 0 skipped / 0 failed / 0 errors**（Ruff/format 261 文件、core/生产类型 0/0、audit mypy 8；恢复引擎 `/ready` 200 五项 true）。仅行为保持型重构，未改业务逻辑/阈值/断言，未 commit/push/重冻结，整体仍 **NO-GO**。
+
+#### BATCH-47：M02-T1 21 端点契约 + Q-P3-01
+- 范围：`network/http/api_handler.py`、`api_routes.py`、`handlers.py`、`tests/test_api_contract.py`（或新增矩阵测试）、`core/security/secrets.py`、`docs/SECRET_RELOAD_ADR.md`、`docs/deployment_checklist.md`、`run.py`/`cli.py`（如需轮换入口）、安全/API 回归测试。
+- 步骤：
+  1. 从 `api_handler.py`/`health.py`/消息扩展导出完整端点清单，按 21 端点口径建表：方法/路径/鉴权/RBAC/审批/审计/限流/成功码/错误码/schema/测试用例。
+  2. 逐端点补契约测试：401/403/404/400/409/429/503 与成功响应、request-id 回显、审计事件；优先补齐无直接覆盖的 `/api/v1/history`、`/api/v1/run/{task_id}`、`/workers`、`/task-types`、`/tasks/{id}` 及写路径审批。
+  3. 锁定契约后拆剩余长 handler（如 `_post_service_control`），响应码/文案不变。
+  4. Q-P3-01：写 `docs/SECRET_RELOAD_ADR.md` 固化滚动重启 SOP（双 token ring 切换、维护窗/滚动重启步骤、回滚、旧 token 失效边界），明确不做无边界 SIGHUP 热重载；补轮换尝试/成功/失败/旧 token 拒绝指标与审计事件；补缺 secret/权限/空值/旧 token 窗口内外失败路径测试，指标/审计不泄露明文。
+- 验收：21 端点逐项有契约测试；拆分回归全绿；ADR、部署 SOP、指标/审计与失败路径测试齐备；Ruff/类型/全量门禁通过；真实密钥注入与轮换演练归 M12。
+
+#### BATCH-48：M-01 公共 API + M01.5/M10.4 异常分级与安全扫描
+- 范围：`core/`、`network/`、`tasks/`、`config/` 公共导出；新增 `docs/exception-audit.md`；`pyproject.toml`（`py.typed` 取舍记录）；CI/治理文档。
+- 步骤：
+  1. 盘点公共导出（`__all__`/包入口/公开类与函数），补齐类型与简洁 docstring（写失败条件与返回语义），清理确认无调用的死代码与过时示例；`py.typed` 取舍写入记录，不改变行为。
+  2. 建 `docs/exception-audit.md`：对 R12 84 处与本次 AST 25 处裸静默分支逐项登记文件/函数/分类（边界响应/清理路径/领域错误）/处理方式/测试；边界响应改为 warning/error 或明确错误返回，清理路径保留并注释+debug/warning，领域错误显式 raise；优先 `core/`、`network/`、`tasks/`，并补失败路径测试。
+  3. bandit/pip-audit 检查工具可用性；缺失时 fail-loud 并给安装/CI 步骤，禁止输出“通过”；纳入 CI/治理文档，真实扫描报告归 M12。
+- 验收：公共契约类型/docstring 达标；死代码清理无行为变化；审计表无未分类项且每项有测试或理由；Ruff/类型/全量门禁通过；真实安全扫描与 CI 证据归 M12。
+
+#### 并行轨道 M12
+- E1 真实 CI 与 E2/E6 窗口最早预约；获得授权后在目标干净提交（当前 `f9ead62` 或下一目标提交）重生成 SBOM/制品/签名/证据清单并验真；E3/E4/E5/E7/E8 按窗口推进；E9 人工签核最后完成。所有外部证据不得预填/伪造；任一未满足保持 **NO-GO**。
+
 ## 5. 验证命令与完成定义（DoD）
 
 - 统一质量门禁：`PYTHONPATH=/opt/plugins TASK_ENGINE_TEST_REDIS_URL="redis://:<pwd>@127.0.0.1:6379/2" ./env/bin/python task_engine/scripts/quality_gate.py`（Ruff lint/format、core+生产 mypy 0、audit mypy、全量 pytest、禁止金融 skip）。
+- 文档一致性检查（BATCH-45）：核对 HEAD/工作树、关键快照块、制品/证据绑定与发布检查实际结果；预期 `release_check` 仅 `artifact_verify` FAIL（制品旧绑定，待授权重冻结），不伪造绿灯：
+
+```bash
+cd /opt/plugins
+git -C task_engine rev-parse HEAD && git -C task_engine status --short
+grep -n "最新唯一状态快照\|最新进度入口" task_engine/docs/financial-production-guidance.md task_engine/docs/production-execution-plan-2026-12-27.md
+./env/bin/python -c "import json,subprocess; a=json.load(open('task_io_logs/release/artifact.json')); m=json.load(open('task_io_logs/drill/manifest.json')); h=subprocess.check_output(['git','-C','task_engine','rev-parse','HEAD'],text=True).strip(); print('HEAD',h,'artifact',a.get('git_commit'),'manifest',m.get('git_commit'))"
+PYTHONPATH=/opt/plugins ./env/bin/python task_engine/scripts/release_check.py --skip-installed --skip-signature
+```
 - BATCH-38 定向与依赖锁：`python -m pytest -q tests/test_common_messages.py tests/test_job_runner_pool.py`；`./env/bin/python scripts/dependency_lock.py --check --check-installed`（21 包，含 `protobuf==6.33.6`）；重启引擎后验证 `/api/v1/workers` 含 `job_runner_pool`。
 - BATCH-39 定向：`python -m pytest -q tests/test_observability.py tests/test_messaging_batch39.py tests/test_job_runner_pool.py tests/test_common_messages.py`；重启引擎验证 `curl -i -H 'X-Request-ID: smoke-1' 127.0.0.1:8766/api/v1/services` 响应头回显且 JSON 日志含 request_id/trace_id/method/path/status；`scripts/deploy/alerts.yml.example` 含 12 条告警并在部署清单 §4.6–4.8 勾验。
 - HTTP 峰值/恢复演练：`./env/bin/python task_engine/scripts/drill/http_peak_slo.py --output task_io_logs/drill/http_peak_slo.json`（14/14 项通过；阈值需签字，失败不得调松）。

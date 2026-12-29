@@ -239,98 +239,92 @@ class TimedTask(ThreadService):
         return f"{self.name}/{self._label}"
 
     # ------------------------------------------------------------ 到期判定
-    def _should_execute(self) -> bool:
-        """到期才允许执行循环调用业务；未到期时不改变触发状态。"""
-        now = self._now()
-        if self._recovery_windows:
-            recovered = self._recovery_windows
-            self._recovery_windows = []
-            valid_ids: list[str] = []
-            for window_id in recovered:
+    def _recover_pending_windows(self, now: datetime) -> bool | None:
+        recovered = self._recovery_windows
+        self._recovery_windows = []
+        valid_ids = self._filter_recovery_windows(now, recovered)
+        if not valid_ids:
+            return None
+        effective_id = valid_ids[-1]
+        self._pending_fire_id = effective_id
+        self._pending_backfill = valid_ids[:-1]
+        self._pending_missed = 0
+        try:
+            effective_dt = datetime.fromisoformat(effective_id)
+        except ValueError:
+            effective_dt = now
+        if self._next_fire_at is None or effective_dt >= self._next_fire_at:
+            self._next_fire_at = effective_dt + timedelta(
+                seconds=self._window_seconds()
+            )
+        return True
+
+    def _filter_recovery_windows(
+        self, now: datetime, recovered: list[str]
+    ) -> list[str]:
+        valid_ids: list[str] = []
+        for window_id in recovered:
+            try:
+                window_dt = datetime.fromisoformat(window_id)
+            except ValueError:
+                self.logger.error(
+                    "timed_task: invalid pending window id %r, skipped", window_id
+                )
+                continue
+            if self._deadline_seconds is not None:
                 try:
-                    window_dt = datetime.fromisoformat(window_id)
-                except ValueError:
-                    self.logger.error(
-                        "timed_task: invalid pending window id %r, skipped", window_id
-                    )
+                    age = (now - window_dt).total_seconds()
+                except TypeError:
+                    # 时区表示不一致时不误跳，按有效窗口补处理
+                    age = 0.0
+                if age > self._deadline_seconds:
+                    if self._ledger is not None:
+                        self._ledger.skip_window(
+                            self._task_key,
+                            window_id,
+                            f"deadline expired on recovery: age={age:.1f}s",
+                        )
+                    self._skipped_windows += 1
                     continue
-                if self._deadline_seconds is not None:
-                    try:
-                        age = (now - window_dt).total_seconds()
-                    except TypeError:
-                        # 时区表示不一致时不误跳，按有效窗口补处理
-                        age = 0.0
-                    if age > self._deadline_seconds:
-                        if self._ledger is not None:
-                            self._ledger.skip_window(
-                                self._task_key,
-                                window_id,
-                                f"deadline expired on recovery: age={age:.1f}s",
-                            )
-                        self._skipped_windows += 1
-                        continue
-                valid_ids.append(window_id)
-            if valid_ids:
-                effective_id = valid_ids[-1]
-                self._pending_fire_id = effective_id
-                self._pending_backfill = valid_ids[:-1]
-                self._pending_missed = 0
-                try:
-                    effective_dt = datetime.fromisoformat(effective_id)
-                except ValueError:
-                    effective_dt = now
-                if self._next_fire_at is None or effective_dt >= self._next_fire_at:
-                    self._next_fire_at = effective_dt + timedelta(
-                        seconds=self._window_seconds()
-                    )
-                return True
-        if self._next_fire_at is None:
-            self._reset_schedule(now)
-        if self._next_fire_at is None or now < self._next_fire_at:
-            return False
+            valid_ids.append(window_id)
+        return valid_ids
 
-        scheduled = self._next_fire_at
-        step = self._window_seconds()
-        elapsed = max(0.0, (now - scheduled).total_seconds())
-        missed = int(elapsed // step)
-
-        # 收集所有已到期窗口（从最早到最近）
+    def _collect_due_windows(
+        self, scheduled: datetime, step: float, missed: int, now: datetime
+    ) -> list[datetime]:
         due_windows: list[datetime] = []
         for i in range(missed + 1):
             w = scheduled + timedelta(seconds=step * i)
             if w <= now:
                 due_windows.append(w)
+        return due_windows
 
-        # deadline 过滤：过期窗口标为 skipped
-        if self._deadline_seconds is not None:
-            valid: list[datetime] = []
-            for w in due_windows:
-                age = (now - w).total_seconds()
-                if age > self._deadline_seconds:
-                    skipped_ok = True
-                    if self._ledger is not None:
-                        skipped_ok = self._ledger.skip_window(
-                            self._task_key,
-                            self._window_iso(w),
-                            f"deadline expired: age={age:.1f}s > {self._deadline_seconds}s",
-                        )
-                    if skipped_ok:
-                        self._skipped_windows += 1
-                    self.logger.info(
-                        "timed_task: skip window %s (deadline expired, age=%.1fs)",
+    def _filter_expired_due_windows(
+        self, now: datetime, due_windows: list[datetime], deadline_seconds: float
+    ) -> list[datetime]:
+        valid: list[datetime] = []
+        for w in due_windows:
+            age = (now - w).total_seconds()
+            if age > deadline_seconds:
+                skipped_ok = True
+                if self._ledger is not None:
+                    skipped_ok = self._ledger.skip_window(
+                        self._task_key,
                         self._window_iso(w),
-                        age,
+                        f"deadline expired: age={age:.1f}s > {deadline_seconds}s",
                     )
-                else:
-                    valid.append(w)
-            due_windows = valid
+                if skipped_ok:
+                    self._skipped_windows += 1
+                self.logger.info(
+                    "timed_task: skip window %s (deadline expired, age=%.1fs)",
+                    self._window_iso(w),
+                    age,
+                )
+            else:
+                valid.append(w)
+        return valid
 
-        if not due_windows:
-            # 所有窗口都过期或被跳过
-            self._next_fire_at = scheduled + timedelta(seconds=step * (missed + 1))
-            return False
-
-        # 按 misfire_policy 处理
+    def _apply_misfire_policy(self, due_windows: list[datetime]) -> datetime:
         if self._misfire_policy == MisfirePolicy.SKIP:
             # 只执行最近窗口，跳过其余
             for w in due_windows[:-1]:
@@ -360,7 +354,40 @@ class TimedTask(ThreadService):
                         self._window_iso(w),
                         "misfire_policy=collapse_to_latest",
                     )
+        return effective
 
+    def _should_execute(self) -> bool:
+        """到期才允许执行循环调用业务；未到期时不改变触发状态。"""
+        now = self._now()
+        if self._recovery_windows:
+            recovered = self._recover_pending_windows(now)
+            if recovered is not None:
+                return recovered
+        if self._next_fire_at is None:
+            self._reset_schedule(now)
+        if self._next_fire_at is None or now < self._next_fire_at:
+            return False
+
+        scheduled = self._next_fire_at
+        step = self._window_seconds()
+        elapsed = max(0.0, (now - scheduled).total_seconds())
+        missed = int(elapsed // step)
+
+        # 收集所有已到期窗口（从最早到最近）
+        due_windows = self._collect_due_windows(scheduled, step, missed, now)
+
+        # deadline 过滤：过期窗口标为 skipped
+        if self._deadline_seconds is not None:
+            due_windows = self._filter_expired_due_windows(
+                now, due_windows, self._deadline_seconds
+            )
+
+        if not due_windows:
+            # 所有窗口都过期或被跳过
+            self._next_fire_at = scheduled + timedelta(seconds=step * (missed + 1))
+            return False
+
+        effective = self._apply_misfire_policy(due_windows)
         actual_missed = len(due_windows) - 1
         self._missed_windows += actual_missed
         self._pending_missed = actual_missed
