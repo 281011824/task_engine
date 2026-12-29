@@ -69,6 +69,7 @@ class RunHistoryStore:
         self._lock = threading.Lock()
         self._conn, self._storage_guard = open_guarded_sqlite(self._path, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
+        self._closed = False
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
@@ -78,6 +79,15 @@ class RunHistoryStore:
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def closed(self) -> bool:
+        """是否已关闭；关闭后的实例不得再被缓存或查询。"""
+        return self._closed
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(f"RunHistoryStore is closed: {self._path}")
 
     def record(
         self,
@@ -91,6 +101,7 @@ class RunHistoryStore:
         error: str | None = None,
     ) -> int:
         """写入一条执行记录并裁剪旧记录，返回记录 id。"""
+        self._ensure_open()
         result_json = _dumps(result, _MAX_RESULT_CHARS)
         error_text = error[:_MAX_ERROR_CHARS] if error else None
         with self._lock, self._conn:
@@ -131,6 +142,7 @@ class RunHistoryStore:
         self, service: str | None = None, limit: int = 20
     ) -> list[dict[str, Any]]:
         """按 id 倒序返回最近记录。"""
+        self._ensure_open()
         if not 1 <= limit <= 500:
             raise ValueError(f"limit must be in [1, 500], got {limit}")
         sql = (
@@ -150,6 +162,7 @@ class RunHistoryStore:
 
     def last_result(self, service: str) -> Any:
         """最近一次成功执行的 result；没有记录时返回 ``None``。"""
+        self._ensure_open()
         with self._lock:
             row = self._conn.execute(
                 """
@@ -168,6 +181,7 @@ class RunHistoryStore:
 
     def stats(self, service: str | None = None) -> dict[str, Any]:
         """执行计数与最近成功/失败时间（跨进程重启累计）。"""
+        self._ensure_open()
         sql = (
             "SELECT COUNT(*) AS runs, "
             "COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errors, "
@@ -188,10 +202,17 @@ class RunHistoryStore:
             "last_error_at": row["last_error_at"],
         }
 
-    def close(self) -> None:
+    def close(self, *, evict: bool = False) -> None:
+        """幂等关闭；``evict=True`` 时同时移除缓存条目避免复用已关闭实例。"""
         with self._lock:
-            self._conn.close()
-            self._storage_guard.close()
+            if not self._closed:
+                self._conn.close()
+                self._storage_guard.close()
+                self._closed = True
+        if evict:
+            with _CACHE_LOCK:
+                if _CACHE.get(self._path) is self:
+                    _CACHE.pop(self._path, None)
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -221,6 +242,9 @@ class RunHistoryStore:
         key = str(Path(raw).expanduser().resolve())
         with _CACHE_LOCK:
             store = _CACHE.get(key)
+            if store is not None and store.closed:
+                _CACHE.pop(key, None)
+                store = None
             if store is None:
                 store = cls(key)
                 _CACHE[key] = store
@@ -230,7 +254,7 @@ class RunHistoryStore:
         return self
 
     def __exit__(self, *_exc_info: object) -> None:
-        self.close()
+        self.close(evict=True)
 
 
 _CACHE: dict[str, RunHistoryStore] = {}

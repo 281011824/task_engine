@@ -14,6 +14,7 @@ import contextvars
 import json
 import logging
 import re
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -209,6 +210,7 @@ class ContextTextFormatter(logging.Formatter):
 
 
 _FACTORY_INSTALLED = False
+_FACTORY_LOCK = threading.Lock()
 
 
 def install_log_context_factory() -> None:
@@ -216,18 +218,21 @@ def install_log_context_factory() -> None:
     global _FACTORY_INSTALLED
     if _FACTORY_INSTALLED:
         return
-    old_factory = logging.getLogRecordFactory()
+    with _FACTORY_LOCK:
+        if _FACTORY_INSTALLED:
+            return
+        old_factory = logging.getLogRecordFactory()
 
-    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
-        record = old_factory(*args, **kwargs)
-        if not getattr(record, "request_id", ""):
-            record.request_id = current_request_id()
-        if not getattr(record, "trace_id", ""):
-            record.trace_id = current_trace_id()
-        return record
+        def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            record = old_factory(*args, **kwargs)
+            if not getattr(record, "request_id", ""):
+                record.request_id = current_request_id()
+            if not getattr(record, "trace_id", ""):
+                record.trace_id = current_trace_id()
+            return record
 
-    logging.setLogRecordFactory(factory)
-    _FACTORY_INSTALLED = True
+        logging.setLogRecordFactory(factory)
+        _FACTORY_INSTALLED = True
 
 
 __all__ = [

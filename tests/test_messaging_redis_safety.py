@@ -61,6 +61,22 @@ def test_missing_xautoclaim_fails_closed_everywhere() -> None:
         adapter.subscribe(RELIABLE)
 
 
+def test_xgroup_create_non_busygroup_error_is_not_swallowed() -> None:
+    client = MagicMock()
+    client.ping.return_value = True
+    client.info.return_value = {"redis_version": "7.2.0"}
+    client.xgroup_create.side_effect = RuntimeError(
+        "NOPERM this user has no permissions"
+    )
+    client.xautoclaim.return_value = ["0-0", [], []]
+
+    adapter = RedisStreamAdapter(client=client, claim_interval=1000)
+
+    assert adapter.status()["capabilities"]["xautoclaim"] is False
+    assert "NOPERM" in adapter.status()["capability_error"]
+    client.xautoclaim.assert_not_called()
+
+
 def test_capability_probe_success_reports_healthy() -> None:
     adapter, _ = _mock_adapter(version="7.2.0")
 

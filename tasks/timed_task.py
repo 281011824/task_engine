@@ -529,8 +529,10 @@ class TimedTask(ThreadService):
         """距离下一窗口的秒数；调用本身不推进窗口。"""
         if self._next_fire_at is None:
             self._reset_schedule(self._now())
-        assert self._next_fire_at is not None
-        return max(0.05, (self._next_fire_at - self._now()).total_seconds())
+        next_fire_at = self._next_fire_at
+        if next_fire_at is None:
+            raise RuntimeError("timed_task: next window was not scheduled")
+        return max(0.05, (next_fire_at - self._now()).total_seconds())
 
     def snapshot(self) -> dict[str, Any]:
         snap = super().snapshot()

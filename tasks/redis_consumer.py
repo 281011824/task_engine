@@ -548,10 +548,19 @@ class RedisConsumerTask(ThreadService):
     def _inbox_key(self, request_id: str) -> str:
         return f"{self._inbox_topic}:{request_id}"
 
+    def _require_journal(self) -> DeliveryJournal:
+        """inbox 台账不可用时显式失败，不依赖会被 -O 移除的 assert。"""
+        if self._journal is None:
+            raise RuntimeError(
+                "redis_consumer: inbox journal is not configured; "
+                "set journal_path or inject journal before consuming"
+            )
+        return self._journal
+
     def _begin_inbox(self, key: str) -> InboxOutcome:
-        assert self._journal is not None
+        journal = self._require_journal()
         try:
-            return self._journal.begin_inbox(key, self._inbox_topic)
+            return journal.begin_inbox(key, self._inbox_topic)
         except sqlite3.Error as exc:
             # 台账不可用 → 不 ACK（宁可重复投递，也不静默确认已处理）
             raise TransientDeliveryError(
@@ -559,9 +568,9 @@ class RedisConsumerTask(ThreadService):
             ) from exc
 
     def _stored_result(self, key: str) -> dict[str, Any] | None:
-        assert self._journal is not None
+        journal = self._require_journal()
         try:
-            stored = self._journal.inbox_result(key)
+            stored = journal.inbox_result(key)
         except sqlite3.Error as exc:
             raise TransientDeliveryError(
                 f"inbox result read failed for {key}: {exc}"
@@ -569,9 +578,9 @@ class RedisConsumerTask(ThreadService):
         return stored if isinstance(stored, dict) else None
 
     def _complete_inbox(self, key: str, record: dict[str, Any]) -> None:
-        assert self._journal is not None
+        journal = self._require_journal()
         try:
-            self._journal.complete_inbox(key, record)
+            journal.complete_inbox(key, record)
         except sqlite3.Error as exc:
             raise TransientDeliveryError(
                 f"inbox complete failed for {key}: {exc}"
@@ -580,9 +589,9 @@ class RedisConsumerTask(ThreadService):
     def _complete_inbox_deferred(
         self, key: str, record: dict[str, Any]
     ) -> CommitTicket:
-        assert self._journal is not None
+        journal = self._require_journal()
         try:
-            return self._journal.complete_inbox_deferred(key, record)
+            return journal.complete_inbox_deferred(key, record)
         except sqlite3.Error as exc:
             raise TransientDeliveryError(
                 f"inbox complete failed for {key}: {exc}"

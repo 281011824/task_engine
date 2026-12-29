@@ -367,21 +367,26 @@ class AuditLog:
         action: str | None = None,
         actor: str | None = None,
     ) -> list[dict[str, Any]]:
-        conditions: list[str] = []
-        params: list[Any] = []
-        if action is not None:
-            conditions.append("action = ?")
-            params.append(action)
-        if actor is not None:
-            conditions.append("actor = ?")
-            params.append(actor)
-        where = f"WHERE {' AND '.join(conditions)} " if conditions else ""
+        if action is not None and actor is not None:
+            sql = (
+                "SELECT * FROM audit_events WHERE action = ? AND actor = ? "
+                "ORDER BY seq DESC LIMIT ?"
+            )
+            params: list[Any] = [action, actor]
+        elif action is not None:
+            sql = (
+                "SELECT * FROM audit_events WHERE action = ? ORDER BY seq DESC LIMIT ?"
+            )
+            params = [action]
+        elif actor is not None:
+            sql = "SELECT * FROM audit_events WHERE actor = ? ORDER BY seq DESC LIMIT ?"
+            params = [actor]
+        else:
+            sql = "SELECT * FROM audit_events ORDER BY seq DESC LIMIT ?"
+            params = []
         params.append(max(1, min(int(limit), 1000)))
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM audit_events {where}ORDER BY seq DESC LIMIT ?",
-                params,
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         events: list[dict[str, Any]] = []
         for row in rows:
             raw_detail = str(row["detail_json"])

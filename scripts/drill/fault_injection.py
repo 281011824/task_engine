@@ -399,9 +399,8 @@ def drill_disk_full(output: dict[str, Any]) -> bool:
         assert conns, "未捕获到审计连接"
         audit_conn = conns[-1]
         base = audit.count()
-        audit_conn.execute(
-            f"PRAGMA max_page_count={audit_conn.execute('PRAGMA page_count').fetchone()[0]}"
-        )
+        page_count = int(audit_conn.execute("PRAGMA page_count").fetchone()[0])
+        audit_conn.execute(_pragma_max_page_count(page_count))
 
         def audit_writer(i: int) -> None:
             audit.record(

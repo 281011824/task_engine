@@ -392,8 +392,20 @@ class RedisStreamAdapter:
                 self.client.xgroup_create(
                     probe_stream, _RECLAIM_PROBE_GROUP, id="0", mkstream=True
                 )
-            except Exception:
-                pass  # BUSYGROUP（已存在）可继续；其他错误由 xautoclaim 兜底判失败
+            except Exception as exc:
+                # 仅 BUSYGROUP（组已存在）可继续；连接/ACL/超时等错误必须显式
+                # 标记能力不可用并保留原因，不能被静默吞掉后再模糊失败。
+                if "BUSYGROUP" not in str(exc):
+                    detail = str(exc).strip().splitlines()
+                    self._capability_detail = (
+                        detail[0] if detail else type(exc).__name__
+                    )
+                    log.warning(
+                        "RedisStreamAdapter capability probe xgroup_create failed: %s",
+                        self._capability_detail,
+                    )
+                    self._capabilities["xautoclaim"] = False
+                    return
             self.client.xautoclaim(
                 probe_stream,
                 _RECLAIM_PROBE_GROUP,

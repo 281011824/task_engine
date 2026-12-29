@@ -315,8 +315,17 @@ class HotTaskRegistry:
     def _resolve_package_root(self, package: str) -> Path | None:
         try:
             pkg = importlib.import_module(package)
-            return Path(pkg.__file__).resolve().parent  # type: ignore[arg-type]
-        except Exception:
+            if pkg.__file__ is None:
+                logger.warning(
+                    "hot_registry: package %s has no file path; skip root resolution",
+                    package,
+                )
+                return None
+            return Path(pkg.__file__).resolve().parent
+        except Exception as exc:
+            logger.warning(
+                "hot_registry: cannot resolve package root %r: %s", package, exc
+            )
             return None
 
     def _within_roots(self, path: Path) -> bool:

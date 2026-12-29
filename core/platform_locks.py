@@ -72,6 +72,20 @@ def lock_exclusive_nonblocking(fd: int) -> None:
     )
 
 
+def lock_exclusive_blocking(fd: int) -> None:
+    """阻塞获取独占锁；用于需要等待持锁者的文件任务。"""
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        return
+    if _msvcrt is not None:  # pragma: no cover - Windows 开发机
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+        return
+    raise PlatformLockUnavailableError(
+        "no file locking backend available on this platform (need POSIX fcntl)"
+    )
+
+
 def unlock_exclusive(fd: int) -> None:
     """释放独占锁；仅释放已持有的锁，不关闭 fd。"""
     if _fcntl is not None:
@@ -96,6 +110,7 @@ def apply_lock_file_mode(fd: int, mode: int) -> None:
 __all__ = [
     "PlatformLockUnavailableError",
     "apply_lock_file_mode",
+    "lock_exclusive_blocking",
     "lock_exclusive_nonblocking",
     "open_lock_fd",
     "supports_file_locks",

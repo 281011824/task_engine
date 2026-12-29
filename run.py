@@ -387,6 +387,24 @@ class _EngineState:
         self.sd_watchdog_stop: threading.Event | None = None
 
 
+def _require_config_store(state: _EngineState) -> ConfigStore:
+    """显式不变量：缺少配置存储时 fail-loud（不依赖可被 -O 移除的 assert）。"""
+    config_store = state.config_store
+    if config_store is None:
+        raise RuntimeError(
+            "engine config_store missing; configuration was not initialized"
+        )
+    return config_store
+
+
+def _require_health(state: _EngineState) -> HealthServer:
+    """显式不变量：健康服务未启动时 fail-loud，不返回 None 伪成功。"""
+    health = state.health
+    if health is None:
+        raise RuntimeError("health server missing; HTTP layer was not started")
+    return health
+
+
 def _is_loopback_bind(host: str) -> bool:
     h = (host or "").strip().lower()
     return h in ("localhost", "::1", "127.0.0.1") or h.startswith("127.")
@@ -543,8 +561,7 @@ def _detach_if_daemon(state: _EngineState) -> int:
 
 def _make_service(state: _EngineState, d):
     """按描述符构造服务实例（自动注入；支持子进程隔离）。"""
-    config_store = state.config_store
-    assert config_store is not None
+    config_store = _require_config_store(state)
     try:
         task_params = config_store.get_task(d.name).params
     except ConfigError as exc:
@@ -584,8 +601,8 @@ def _discover_and_build(state: _EngineState) -> int:
     )
 
     # ①.5 已从注册表删除（delete）的任务：不参与启动与配置同步
-    assert state.config_store is not None
-    excluded = state.config_store.excluded_tasks()
+    config_store = _require_config_store(state)
+    excluded = config_store.excluded_tasks()
     want_only = split_only(state.only)
     if want_only & excluded:
         log.error(
@@ -622,11 +639,10 @@ def _discover_and_build(state: _EngineState) -> int:
     # ②.0 任务级配置：先把当前任务集落盘，再按 enabled 过滤
     if not state.coordination_mode:
         try:
-            assert state.config_store is not None
-            state.config_store.sync([], descriptors=descriptors, force=True)
+            config_store.sync([], descriptors=descriptors, force=True)
             kept = []
             for d in selected:
-                if not state.config_store.get_task(d.name).enabled:
+                if not config_store.get_task(d.name).enabled:
                     log.warning(
                         "任务 %s 处于停用状态（enabled=false），跳过；"
                         "如需启动先执行：python3 cli.py %s enable",
@@ -1001,8 +1017,9 @@ def _restart_task(state: _EngineState, name: str) -> tuple[bool, str]:
         return False, f"{type(exc).__name__}: {exc}"
     with state.services_lock:
         state.services.append(service)
-    assert state.config_store is not None
-    state.config_store.sync(list(state.services), descriptors=state.descriptors)
+    _require_config_store(state).sync(
+        list(state.services), descriptors=state.descriptors
+    )
     log.info("任务已按最新配置重启：%s", name)
     return True, "已按最新配置重启"
 
@@ -1393,8 +1410,7 @@ def _start_http(state: _EngineState) -> int:
     # 🔒 BATCH-4：RBAC + 双人审批 + 防篡改审计（未配置主体时显式告警，不静默降级）
     state.security_gate = _build_security_gate(state)
 
-    config_store = state.config_store
-    assert config_store is not None
+    config_store = _require_config_store(state)
     api_kwargs = {
         "services": state.services,
         "host": state.http_host,
@@ -1459,8 +1475,7 @@ def _start_services(state: _EngineState) -> None:
     for svc in state.services:
         svc.start()
 
-    health = state.health
-    assert health is not None
+    health = _require_health(state)
     log.info(
         "All services running. Health: http://%s:%d/status",
         state.http_host,
@@ -1479,8 +1494,7 @@ def _start_services(state: _EngineState) -> None:
         with state.services_lock:
             return list(state.services)
 
-    config_store = state.config_store
-    assert config_store is not None
+    config_store = _require_config_store(state)
     config_store.sync(_services_snapshot(), descriptors=state.descriptors, force=True)
     config_sync_interval = max(1.0, min(state.scan_interval, 5.0))
     config_sync = ConfigSyncLoop(
@@ -1569,8 +1583,7 @@ def _shutdown(state: _EngineState) -> int:
             state.worker.stop()
         except Exception:
             log.exception("stop worker failed")
-    health = state.health
-    assert health is not None
+    health = _require_health(state)
     health.stop()
     if state.api is not None:
         state.api.stop()

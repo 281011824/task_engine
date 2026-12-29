@@ -31,6 +31,22 @@ WINDOW_STATES: Final[tuple[str, ...]] = ("pending", "applied", "skipped", "faile
 WindowOutcome = Literal["new", "applied", "skipped"]
 
 _MAX_ERROR_CHARS: Final = 2_000
+_MAX_QUERY_LIMIT: Final = 1_000
+
+
+def _validate_limit(limit: int) -> int:
+    """查询 limit 必须是有界正整数，禁止 -1/0/bool/超上限造成无界读取。"""
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > _MAX_QUERY_LIMIT
+    ):
+        raise ValueError(
+            f"limit must be an int in [1, {_MAX_QUERY_LIMIT}], got {limit!r}"
+        )
+    return limit
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_windows (
@@ -258,6 +274,7 @@ class WindowLedger:
         self, task_name: str, *, limit: int = 50
     ) -> list[dict[str, Any]]:
         """返回 pending/failed 窗口，按时间顺序；不改变状态。"""
+        limit = _validate_limit(limit)
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -279,21 +296,36 @@ class WindowLedger:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """按时间范围查询已执行窗口。"""
-        conditions = ["task_name = ?", "state = 'applied'"]
-        params: list[Any] = [task_name]
-        if since is not None:
-            conditions.append("window_start >= ?")
-            params.append(since)
-        if until is not None:
-            conditions.append("window_start <= ?")
-            params.append(until)
-        params.append(limit)
+        limit = _validate_limit(limit)
+        if since is not None and until is not None:
+            sql = (
+                "SELECT * FROM schedule_windows WHERE task_name = ? "
+                "AND state = 'applied' AND window_start >= ? "
+                "AND window_start <= ? ORDER BY window_start LIMIT ?"
+            )
+            params: list[Any] = [task_name, since, until, limit]
+        elif since is not None:
+            sql = (
+                "SELECT * FROM schedule_windows WHERE task_name = ? "
+                "AND state = 'applied' AND window_start >= ? "
+                "ORDER BY window_start LIMIT ?"
+            )
+            params = [task_name, since, limit]
+        elif until is not None:
+            sql = (
+                "SELECT * FROM schedule_windows WHERE task_name = ? "
+                "AND state = 'applied' AND window_start <= ? "
+                "ORDER BY window_start LIMIT ?"
+            )
+            params = [task_name, until, limit]
+        else:
+            sql = (
+                "SELECT * FROM schedule_windows WHERE task_name = ? "
+                "AND state = 'applied' ORDER BY window_start LIMIT ?"
+            )
+            params = [task_name, limit]
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM schedule_windows WHERE {' AND '.join(conditions)} "
-                "ORDER BY window_start LIMIT ?",
-                params,
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_dict(row) for row in rows]
 
     def counts(self, task_name: str) -> dict[str, int]:
@@ -320,16 +352,20 @@ class WindowLedger:
     # ------------------------------------------------------------ 生命周期
     def prune_applied(self, before: str, task_name: str | None = None) -> int:
         """显式清理 ``window_start < before`` 的已执行记录；不提供自动裁剪。"""
-        conditions = ["state = 'applied'", "window_start < ?"]
-        params: list[Any] = [before]
         if task_name is not None:
-            conditions.append("task_name = ?")
-            params.append(task_name)
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
-                f"DELETE FROM schedule_windows WHERE {' AND '.join(conditions)}",
-                params,
+            sql = (
+                "DELETE FROM schedule_windows WHERE state = 'applied' "
+                "AND window_start < ? AND task_name = ?"
             )
+            params: list[Any] = [before, task_name]
+        else:
+            sql = (
+                "DELETE FROM schedule_windows WHERE state = 'applied' "
+                "AND window_start < ?"
+            )
+            params = [before]
+        with self._lock, self._conn:
+            cursor = self._conn.execute(sql, params)
         return cursor.rowcount
 
     def close(self) -> None:
