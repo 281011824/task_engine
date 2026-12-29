@@ -21,6 +21,7 @@ NNG 模式说明：
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -294,15 +295,11 @@ class NngConsumerTask(ThreadService):
         # 反过来会让在途 run_once 使用已关闭的 InboxGuard/SQLite 连接。
         super().stop()
         if self._sock is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._sock.close()
-            except Exception:
-                pass
             self._sock = None
         if self._result_pub is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._result_pub.close()
-            except Exception:
-                pass
             self._result_pub = None
         self._guard.close()

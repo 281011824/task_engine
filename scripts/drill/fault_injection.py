@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -99,10 +99,8 @@ def drill_sigkill(output: dict[str, Any]) -> bool:
         ]
         fake_redis.xack.side_effect = [RuntimeError("simulated SIGKILL"), None]
         with patch("task_engine.network.transport.dispatch", counting_dispatch):
-            try:
+            with suppress(TransientDeliveryError):
                 consumer.run_once()
-            except TransientDeliveryError:
-                pass
         assert calls == ["req-sigkill-001"], f"第一次应执行一次，实际 {calls}"
 
         # 重启：同一台账，同一消息重投

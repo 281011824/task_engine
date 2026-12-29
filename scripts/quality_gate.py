@@ -20,6 +20,41 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 _EXTERNAL_EXAMPLE_TEST = "tests.test_video_reference"
 
+# 缺失可选依赖的 skip 归类：键为类别，值为用于识别理由的关键词。
+_OPTIONAL_DEPENDENCY_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("optional_dependency:pynng", ("pynng",)),
+    ("optional_dependency:redis-py", ("redis-py", "redis 客户端未安装")),
+    (
+        "optional_dependency:video_samples",
+        ("video_samples", "No module named 'video_samples'"),
+    ),
+)
+_ENV_CONFIGURATION_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("missing_env:TASK_ENGINE_TEST_REDIS_URL", ("TASK_ENGINE_TEST_REDIS_URL",)),
+    (
+        "environment:redis_unavailable",
+        ("Redis 不可用", "redis not available", "本地 Redis 不可用"),
+    ),
+)
+_PLATFORM_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("platform:non_unix", ("AF_UNIX", "仅 Unix 支持", "Windows")),
+)
+
+
+def classify_skip_reason(reason: str) -> str:
+    """把 skip 理由归一为稳定类别，便于区分可选依赖缺失与配置/平台问题。"""
+    text = reason.strip()
+    for category, markers in _OPTIONAL_DEPENDENCY_MARKERS:
+        if any(marker.lower() in text.lower() for marker in markers):
+            return category
+    for category, markers in _ENV_CONFIGURATION_MARKERS:
+        if any(marker.lower() in text.lower() for marker in markers):
+            return category
+    for category, markers in _PLATFORM_MARKERS:
+        if any(marker.lower() in text.lower() for marker in markers):
+            return category
+    return "other"
+
 
 def _run(command: list[str]) -> int:
     print(f"\n+ {shlex.join(command)}", flush=True)
@@ -27,8 +62,21 @@ def _run(command: list[str]) -> int:
     return completed.returncode
 
 
-def unexpected_skips(report_path: Path) -> list[str]:
-    """返回除外部示例外所有被跳过的测试及原因。"""
+def _is_optional_dependency_skip(classname: str, reason: str) -> bool:
+    if classname == _EXTERNAL_EXAMPLE_TEST:
+        return True
+    return classify_skip_reason(reason).startswith("optional_dependency:")
+
+
+def unexpected_skips(
+    report_path: Path, *, allow_optional_dependencies: bool = False
+) -> list[str]:
+    """返回不应出现的被跳过测试及原因。
+
+    生产门禁默认零 skip（仅仓库外 video_samples 示例豁免）；本地 reduced 开发模式
+    可显式 ``allow_optional_dependencies=True`` 放行“可选依赖未安装”类 skip，
+    但缺测试 Redis 配置、Redis 不可用、平台差异与其他未知 skip 仍视为失败。
+    """
     root = ET.parse(report_path).getroot()
     skipped: list[str] = []
     for case in root.iter("testcase"):
@@ -40,8 +88,25 @@ def unexpected_skips(report_path: Path) -> list[str]:
             continue
         name = case.attrib.get("name", "<unknown>")
         reason = marker.attrib.get("message", "未提供原因")
+        if allow_optional_dependencies and _is_optional_dependency_skip(
+            classname, reason
+        ):
+            continue
         skipped.append(f"{classname}.{name}: {reason}")
     return skipped
+
+
+def missing_dependency_summary(report_path: Path) -> dict[str, int]:
+    """按类别汇总 skip 数量（确定性排序），用于在门禁日志中显式列出缺口。"""
+    root = ET.parse(report_path).getroot()
+    counts: Counter[str] = Counter()
+    for case in root.iter("testcase"):
+        marker = case.find("skipped")
+        if marker is None:
+            continue
+        reason = marker.attrib.get("message", "未提供原因")
+        counts[classify_skip_reason(reason)] += 1
+    return dict(sorted(counts.items()))
 
 
 def junit_summary(report_path: Path) -> dict[str, Any]:
@@ -80,7 +145,7 @@ def junit_summary(report_path: Path) -> dict[str, Any]:
     }
 
 
-def _run_pytest() -> int:
+def _run_pytest(*, allow_optional_dependencies: bool = False) -> int:
     with tempfile.TemporaryDirectory(prefix="task_engine_quality_") as directory:
         report = Path(directory) / "junit.xml"
         code = _run(
@@ -99,7 +164,10 @@ def _run_pytest() -> int:
             print("质量门禁错误：pytest 成功但未生成 JUnit 报告", file=sys.stderr)
             return 2
         try:
-            skipped = unexpected_skips(report)
+            skipped = unexpected_skips(
+                report, allow_optional_dependencies=allow_optional_dependencies
+            )
+            dependency_gaps = missing_dependency_summary(report)
         except (ET.ParseError, OSError) as exc:
             print(f"质量门禁错误：无法解析 JUnit 报告：{exc}", file=sys.stderr)
             return 2
@@ -113,6 +181,13 @@ def _run_pytest() -> int:
         )
         if summary["skip_reasons"]:
             print(f"skip 原因分布：{summary['skip_reasons']}")
+        if dependency_gaps:
+            print(f"缺失依赖/前置清单（按类别）：{dependency_gaps}")
+        if allow_optional_dependencies:
+            print(
+                "提示：已启用 --allow-optional-skips（本地 reduced 开发模式）；"
+                "缺测试 Redis 配置/平台/未知 skip 仍为失败，生产门禁不得使用该选项。"
+            )
         if skipped:
             print("质量门禁失败：金融/核心测试不得以 SKIP 代替验证：", file=sys.stderr)
             for item in skipped:
@@ -123,7 +198,12 @@ def _run_pytest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args(argv)
+    parser.add_argument(
+        "--allow-optional-skips",
+        action="store_true",
+        help="仅本地 reduced 开发模式：允许缺失可选依赖（redis-py/pynng/video_samples）的 skip；不得用于生产门禁",
+    )
+    args = parser.parse_args(argv)
     if not os.environ.get("TASK_ENGINE_TEST_REDIS_URL"):
         print(
             "质量门禁错误：缺少 TASK_ENGINE_TEST_REDIS_URL，禁止以 skip 代替真实 Redis 验证",
@@ -145,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         if code != 0:
             failures.append((name, code))
 
-    code = _run_pytest()
+    code = _run_pytest(allow_optional_dependencies=args.allow_optional_skips)
     if code != 0:
         failures.append(("full pytest", code))
 

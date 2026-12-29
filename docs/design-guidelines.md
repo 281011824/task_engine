@@ -141,6 +141,7 @@ XADD
 - **OPS-06 结构化脱敏日志**：生产文件日志默认单行 JSON（`TASK_ENGINE_LOG_FORMAT=text` 可切文本），字段含 `asctime/level/logger/thread/request_id/trace_id/message` 与显式结构化 `extra`；所有字段与异常文本复用 `common.redaction` 脱敏，禁止明文 `Authorization`/`token`/`password`/cookie/连接串密码。
 - **OPS-07 协调层失败可见**：`core/coordination/` 不得 `except Exception: pass` 或静默降级；关键失败至少 `WARNING`（附 `exc_info=True`）并保留原有安全返回/关闭语义，禁止因日志缺失导致脑裂/租约异常不可诊断。
 - **OPS-08 关键 SLO 告警入部署清单**：交易订单流（不可用/critical/warning）、控制面过载拒绝、认证失败限速等告警规则在 `scripts/deploy/alerts.yml.example` 维护，并经交易/可观测负责人评审后写入 `docs/deployment_checklist.md`；阈值不得为“消警”而放宽。
+- **OPS-05~08 细化模板**：统一日志字段/禁止字段/脱敏、12 条告警指标映射与缺口、容量规划输入与评审栏统一见 `docs/observability-and-capacity-template.md`；演练节奏、证据命名与结论模板见 `docs/drill-cadence.md`；本地容量汇总见 `scripts/capacity_report.py`。本文件不再复制会漂移的字段列表。
 
 ## 5. 标准设计模式
 

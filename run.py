@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -118,10 +119,8 @@ def _configure_file_logging(
     )
     rotating.setFormatter(_file_formatter())
     root.addHandler(rotating)
-    try:
+    with contextlib.suppress(OSError):
         log_path.chmod(0o640)
-    except OSError:
-        pass
     return log_path
 
 
@@ -176,7 +175,11 @@ def _port_owner_pids(port: int) -> list[int] | None:
     """端口占用者 PID；空列表 = 空闲；None = fuser 不可用，无法判定。"""
     try:
         result = subprocess.run(
-            ["fuser", f"{port}/tcp"], capture_output=True, text=True, timeout=5
+            ["fuser", f"{port}/tcp"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return None
@@ -227,10 +230,8 @@ def _kill_port(port: int, desc: str, *, expected_pid: int | None) -> bool:
     log.warning(
         "%s 端口 %d 被旧引擎进程 %d 占用，正在终止 ...", desc, port, expected_pid
     )
-    try:
+    with contextlib.suppress(OSError):
         os.kill(expected_pid, signal.SIGTERM)
-    except OSError:
-        pass
     for _ in range(25):
         time.sleep(0.1)
         remaining = _port_owner_pids(port)
@@ -241,10 +242,8 @@ def _kill_port(port: int, desc: str, *, expected_pid: int | None) -> bool:
             log.info("端口 %d 已释放", port)
             return True
     log.warning("端口 %d SIGTERM 未释放，发送 SIGKILL", port)
-    try:
+    with contextlib.suppress(OSError):
         os.kill(expected_pid, signal.SIGKILL)
-    except OSError:
-        pass
     time.sleep(1)
     remaining = _port_owner_pids(port)
     if remaining is None or remaining:
@@ -274,10 +273,8 @@ def _prepare_ports(http_port: int, api_port: int, *, daemon: bool, once: bool) -
         # 清理旧 PID 文件（与 cli.py 共用同一个临时目录）
         old_pid = Path(tempfile.gettempdir()) / f"task_engine_{http_port}.pid"
         if old_pid.exists():
-            try:
+            with contextlib.suppress(OSError):
                 old_pid.unlink()
-            except OSError:
-                pass
         return 0
     # 前台模式：只警告，让用户自己决定是否先停
     for p in (http_port, api_port):
@@ -285,7 +282,11 @@ def _prepare_ports(http_port: int, api_port: int, *, daemon: bool, once: bool) -
             continue
         try:
             r = subprocess.run(
-                ["fuser", f"{p}/tcp"], capture_output=True, text=True, timeout=3
+                ["fuser", f"{p}/tcp"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
             )
             if r.returncode == 0 and r.stdout.strip():
                 log.warning(
@@ -1035,6 +1036,7 @@ def _git_describe() -> str:
             cwd=Path(__file__).resolve().parent,
             capture_output=True,
             text=True,
+            check=False,
             timeout=2,
         )
     except (OSError, subprocess.SubprocessError):

@@ -495,6 +495,7 @@ def test_in_place_runner_generates_project_from_its_own_dir(tmp_path: Path) -> N
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert first.returncode == 0, first.stdout + first.stderr
     assert (root / "__main__.py").is_file()
@@ -510,6 +511,7 @@ def test_in_place_runner_generates_project_from_its_own_dir(tmp_path: Path) -> N
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert second.returncode == 0, second.stdout + second.stderr
     assert "已跳过" in second.stdout
@@ -529,6 +531,7 @@ def test_in_place_runner_forwards_extra_args(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "计划生成" in proc.stdout

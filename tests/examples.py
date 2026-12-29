@@ -37,6 +37,8 @@ logging.basicConfig(
 )
 
 # 导入 task_engine 核心
+import contextlib
+
 from task_engine import (
     APIServer,
     HealthServer,
@@ -705,10 +707,8 @@ def case_7_runner_new_integration() -> None:
 
     if not started:
         print("⚠️ 15 秒内 HealthServer 没起来 — 跳过案例 7")
-        try:
+        with contextlib.suppress(Exception):
             proc.kill()
-        except Exception:
-            pass
         return
 
     # ----- 3. 验证 /status /ready /metrics -----

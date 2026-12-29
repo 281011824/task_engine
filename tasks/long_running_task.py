@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import multiprocessing as mp
 import time
@@ -50,10 +51,8 @@ class LongRunningTask(ThreadService):
         self._prime_limit = prime_limit
         self._process_timeout = process_timeout
         # Windows 下 multiprocessing 需要 spawn，设个启动方式
-        try:
+        with contextlib.suppress(RuntimeError):
             mp.set_start_method("spawn", force=False)
-        except RuntimeError:
-            pass  # 已经设过了就忽略
 
     def run_once(self):
         """把子进程启动 + 结果取回放在 ThreadService 的线程里。"""

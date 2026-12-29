@@ -1,7 +1,7 @@
 # 生产整改后续任务总表与执行节奏（2026-12-27）
 
 > 本文件是《financial-production-guidance.md》的**执行计划附件**，不替代台账；状态与验收结论仍以台账 §0.2 / §5 / §6 为准。
-> 基线：**2026-12-29 M-P2-02 接入与灰度演练后复验**，全量统一质量门禁 **1034 passed / 0 skipped**、Ruff lint 通过、**249 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 **21 包** sha256 校验与 `--check-installed` 通过（含 `protobuf==6.33.6`）；常驻引擎 `/ready` 200 五项 true、`X-Request-ID` 回显与 JSON 结构化日志字段实测通过；`go_readiness.py --json` 仍为 `ready=true`（仅材料齐备，真实 CI/现场核查/真实集群仍需人工确认）。
+> 基线：**2026-12-29 BATCH-41 质量与安全默认值收口后复验**，全量统一质量门禁 **1048 passed / 0 skipped**、Ruff lint 通过、**254 文件**格式通过、core/生产包 mypy **0 errors / 0 files（required 0）**、audit mypy 8 文件通过；依赖锁 **21 包** sha256 校验与 `--check-installed` 通过（含 `protobuf==6.33.6`）；常驻引擎 `/ready` 200 五项 true、`X-Request-ID` 回显与 JSON 结构化日志字段实测通过；`go_readiness.py --json` 仍为 `ready=true`（仅材料齐备，真实 CI/现场核查/真实集群仍需人工确认）。
 > 当前工作树状态：BATCH-30/31/32、2026-12-28 台账更新与 BATCH-33 已获用户授权本地提交（`063c60f`，不 push，未改动 `--jobs` 排除边界）；BATCH-34 `H-P1-01`、BATCH-35（`E-02/E-03`、`A-06`、`C-03`）、BATCH-36（`Q-P2-01`、`C-04/F-05`，HEAD `3aaa60b`）与 BATCH-37（`P-03/P-04`、`F-04/P-05`，本地提交 `94b071eb77c7`，`artifact_id=task-engine-94b071eb77c7-4338cb0f2725`）均已获授权本地提交并重新生成 SBOM/`artifact.json`/签名且验签/验真通过（产物在忽略目录 `task_io_logs/release/`，不入库避免摘要自引用）。**BATCH-38（`F-P2-01`、`Q-P2-02`、`M-P2-01`：JobRunner 固定线程池、`common/` 公共组件、`messages/` ProtoBuf 协议）已按用户 2026-12-29 授权本地提交（不 push）并重新生成 SBOM/`artifact.json`/签名且验签/验真通过**；**BATCH-39（`M-06/M-08`、`O-01`）收尾与 R11 15 项调整优化已完成并经用户 2026-12-29 授权本地提交 `7e6356b`（不 push；全量 980 passed / 0 skipped / 238 文件，记录见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`），主提交 `7c9d654` 已推送 `origin/main`；当前 `task_io_logs/release/artifact.json` 仍绑定 BATCH-38 `3091a786a207`，待重新冻结验真；后续 P-06 连接速率限制子项已实现，P-06 连接速率限制子项已提交 `8283832`（不 push）**；旧 BATCH-37 制品归档 `archive/94b071e/`，最新参数以 `git rev-parse HEAD`、`task_io_logs/release/artifact.json` 与 `BATCH38_FREEZE_RECORD.json` 为准；既有证据清单 17 文件仍绑定 `b8b7178` 且校验通过。
 
 ## 1. 分级口径（三维度合并规则）
@@ -249,6 +249,17 @@
 - **验证**：全量门禁 **764 passed / 0 skipped**、**194 文件**格式、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件；干跑 `outcome=dry_run_only`、`cluster_touched=false`、rollback 超时 180s；真实子进程超时限制与假 kubectl 成功/失败/超时/摘要不符/回滚失败路径通过。
 - **边界**：本机无 kubectl/真实集群，未执行 `kubectl apply --dry-run=server`、真实多 AZ/滚动回滚/PDB 排空演练，未伪造；`H-P1-01` 保持 `CLOSED-PENDING-REVIEW`；BATCH-34 已获用户 2026-12-28 授权本地提交（不 push），并在干净提交上重新生成 SBOM/制品/签名且验签/验真通过（产物位于忽略目录 `task_io_logs/release/`）。
 
+### 3.11 BATCH-41 标准化任务台账（质量与安全默认值收口，2026-12-29）
+
+| 任务ID | 优先级 | 工作内容 | 责任人角色 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| `R12-P1-1` | P1 | 特征化 API 契约测试；抽离模块级 `APIHandler` + 路由表；拆分 `APIServer.__init__` | 架构/核心负责人 + AI 实施；QA 回归 | 端点/鉴权/审计行为不变；无嵌套 `_Handler`；`__init__` ≤150 行；定向与全量门禁通过、0 skip | CLOSED-PENDING-REVIEW |
+| `R12-P2-2` | P2 | 接入 `E9`/`PLW1510`/`SIM105` Ruff 扩展规则并修复全部告警；验证规则会触发 | 核心/安全负责人 + AI | `ruff check .`/`ruff format --check .` 零违规；无无理由 noqa/全局 ignore | CLOSED-PENDING-REVIEW |
+| `R12-P2-3` | P2 | 修复 `or 1`、`class_path or ""`、sha1 模块别名、任务全局随机、`subprocess.run` 显式 check | 核心/安全负责人 + AI | 定向测试覆盖 0/False/空值/固定种子/退出码；全量门禁通过 | CLOSED-PENDING-REVIEW |
+| `R12-P2-4` | P2 | 豆包审核筛选采纳：`BoundedThreadingHTTPServer._expire_request` 增加兜底唤醒；测试过期释放槽位 | 核心/可观测负责人 + AI | `test_http_total_deadline.py` 通过且不改变正常请求；Windows 待真实 Runner 复验 | CLOSED-PENDING-REVIEW |
+| `R11-F11` | P1 安全 | 生产/K8s 模板 `panel.allow_engine_control` 默认 `false`；显式开启文档/测试 | 安全/平台负责人 + AI | 生产/K8s 模板默认 false；模板/配置测试通过；开发默认兼容不破坏 | CLOSED-PENDING-REVIEW |
+| `R11-N1` | P2 运维 | systemd 模板增加 `StartLimitIntervalSec=60`/`StartLimitBurst=5` | 平台/发布负责人 + AI | 模板含限制且静态测试通过；部署清单记录 | CLOSED-PENDING-REVIEW |
+
 ## 4. 执行顺序与迭代节奏
 
 ### 4.1 严格优先级顺序
@@ -273,6 +284,7 @@
 | BATCH-38 | 2026-12-29（**结构规范化批已完成，已按用户授权本地提交/重冻结，见 §4.13**） | `F-P2-01` JobRunner 固定有界线程池；`Q-P2-02` `common/` 公共组件层；`M-P2-01` `messages/` ProtoBuf 协议真源（含 protobuf 依赖锁 21 包） | 核心/架构 + AI 实施 | 全量 919 passed / 0 skipped / 222 文件 / core·生产 mypy 0/0 / audit mypy 8 / 依赖锁 21 包 / `/ready` 200；已本地提交并重冻结（不 push），验签/验真通过；状态 `CLOSED-PENDING-REVIEW`（待人工复核） |
 | BATCH-39 | 2026-12-29（**消息可靠性与可观测性批开发/测试/文档收尾完成；主提交 `7c9d654` 已推送，收尾增量待授权提交/重冻结，见 §4.14 与 §6.37**） | `M-06/M-08` 关键业务 RELIABLE+Redis/SLA/outbox 示例及边界测试；`O-01` request-id/trace、API+健康端点结构化访问日志、JSON 脱敏日志、协调层告警、12 条 SLO 告警与部署清单；并按用户要求清理未使用的队列引用 | 架构/可观测 + AI 实施 | 全量 **954 passed / 0 skipped / 226 文件** / core·生产 mypy 0/0 / audit mypy 8 / 依赖锁 21 包 / `/ready` 200；状态 `CLOSED-PENDING-REVIEW`（开发/测试/文档完成；待提交收尾增量/重冻结与人工复核） |
 | BATCH-40+ | 2027-02 ~ 03 | `M-P2-02` 旧 JSON 协议向 `messages/` 兼容迁移；P3：`Q-P3-01`、`M-01~M-05` | 各负责人 | 按 §3.4 验收标准与迁移/兼容窗口逐项关闭 |
+| BATCH-41 | 2026-12-29（**插入批，实施/验证完成，未提交**） | `R12-P1-1` API Handler/路由表/init 拆分；`R12-P2-2` Ruff 扩展规则；`R12-P2-3` 残余健壮性；`R12-P2-4` deadline 过期唤醒兜底（豆包审核筛选采纳）；`R11-F11` 模板最小权限；`R11-N1` systemd StartLimit；同步台账与记录 | 架构/核心/安全/平台 + AI | 见 §3.11 各任务验收；全量 `quality_gate.py` **1048 passed / 0 skipped / 254 文件**；台账/记录同步；状态 `CLOSED-PENDING-REVIEW`；未授权不 commit/重冻结 |
 
 ### 4.3 每批固定闭环流程
 
@@ -557,6 +569,13 @@
 - **验证**：停引擎后全量 `quality_gate.py`（真实 Redis 库 2）：**954 passed / 0 skipped / 226 文件**、Ruff lint/format 通过、core/生产 mypy **0 errors / 0 files**、audit mypy 8 文件；依赖锁 `--check --check-installed` 21 包通过；恢复引擎 `/ready` HTTP 200、API/健康端点 `X-Request-ID` 回显、日志文件 JSON 行含 `request_id`/`trace_id`/`method`/`path`/`status`；健康端点结构化访问日志、outbox 边界/dead-letter/竞态、旧库迁移与 12 条告警结构测试通过；YAML 语法因环境无 PyYAML/`promtool` 未外部验证（不伪造，已由结构/表达式/规则名测试覆盖）。详见 `docs/BATCH39_TEST_VERIFICATION_REPORT.md`。
 - **状态/边界**：`M-06/M-08`、`O-01` → `CLOSED-PENDING-REVIEW / BATCH-39（2026-12-29 开发/测试/文档收尾完成；主提交 `7c9d654` 已推送 `origin/main`；收尾增量待授权提交/重冻结与人工复核）`；未实现全业务统一事务性 outbox 自动补偿；旧 JSON 协议未迁移（`M-P2-02`）；告警阈值需交易/可观测负责人评审；当前收尾增量未提交，`artifact.json` 仍绑定 BATCH-38 `3091a786a207`，授权提交后须重新生成 SBOM/制品/签名并验真；整体仍 **NO-GO**。
 - **下一步**：① R12 P0/P1 与 F-06 已本地提交（`132886d`/`6da738b`），待推送与重冻结；② 继续 `P-06` 剩余总请求 deadline，随后 `M-P2-02` 兼容迁移与 P3（`Q-P3-01`、`M-01~M-05`）；③ 轨道 A 外部门禁持续并行。详见 `docs/BATCH40_ROADMAP.md` §8。
+
+### 4.15 BATCH-41 质量与安全默认值收口（2026-12-29，实施/验证完成，CLOSED-PENDING-REVIEW）
+
+- **依据与筛选**：见 `docs/BATCH41_QUALITY_CLOSURE_RECORD.md`；采纳 R12 `P1-1/P2-2/P2-3`、R11 `F11/N1` 与豆包审核 S1-1（`R12-P2-4`）；豆包其余条目（证据目录统一/manifest 入库、依赖 skip 归一、`release_check.py`、Windows 类型）登记下一迭代候选，不在本轮混改。
+- **实施记录**：新增 `api_handler.py`/`api_routes.py`；`api_server.py` 2556→1726 行、`__init__` 145 行、无嵌套 `_Handler`；Ruff 接入 `E9/PLW1510/SIM105` 并清零告警；修复 truthiness/class_path/sha1/全局随机/subprocess check；`bounded_server` 增 `settimeout(0.0)` 兜底；生产/K8s 模板默认 `allow_engine_control=false`；systemd 增 `StartLimitIntervalSec=60`/`StartLimitBurst=5`；新增 3 个测试文件 14 例。
+- **验证**：`ruff check`/`format --check` 通过（254 文件）；core/生产 mypy 0/0；audit mypy 8；`quality_gate.py`（隔离真实 Redis 库 2）**1048 passed / 0 skipped**；详细见 `docs/BATCH41_QUALITY_CLOSURE_RECORD.md`。状态 `CLOSED-PENDING-REVIEW`（未提交/未重冻结）。
+- **边界**：未授权不 commit/push/重冻结；制品仍绑定 `3091a78`；真实 CI/集群/掉电/WORM/NNG 现场/真实 Redis 7.2/4h soak/人工签字仍待完成，整体仍 **NO-GO**。
 
 ## 5. 验证命令与完成定义（DoD）
 

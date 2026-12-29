@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sqlite3
@@ -141,19 +142,15 @@ class StorageGuard:
                 unlock_exclusive(state.fd)
             except OSError:
                 logger.warning("释放 SQLite 写者锁失败：%s", self.lock_path)
-            try:
+            with contextlib.suppress(OSError):
                 os.close(state.fd)
-            except OSError:
-                pass
 
     def close(self) -> None:
         self.release()
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.release()
-        except Exception:
-            pass
 
 
 def acquire_storage_guard(
@@ -197,10 +194,8 @@ def acquire_storage_guard(
             lock_exclusive_nonblocking(fd)
         except OSError as exc:
             holder = _read_lock_holder(lock_path)
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
             raise StorageGuardError(
                 f"SQLite 单写者锁已被其他进程占用：{lock_path}（db={resolved}，"
                 f"持有信息：{holder or 'unknown'}）；禁止多 PID 写者/多实例共享 SQLite，"

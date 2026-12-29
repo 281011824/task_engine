@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -279,18 +280,14 @@ class NngControlTask(ThreadService):
 
         # 2) 关 PUB socket
         if self._pub is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._pub.close()
-            except Exception:
-                pass
             self._pub = None
 
         # 3) 关 REP socket
         if self._rep is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._rep.close()
-            except Exception:
-                pass
             self._rep = None
 
         super().stop()

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -828,10 +829,8 @@ def _parse_kwargs(raw: list[str] | None) -> dict | None:
                 f"--kwargs 需形如 key=value，收到 '{item}'"
             )
         k, v = item.split("=", 1)
-        try:
+        with contextlib.suppress(Exception):
             v = json.loads(v)  # 支持 --kwargs count=42 / name="hi" / list=[1,2]
-        except Exception:
-            pass  # 非 JSON 则保留字符串
         out[k] = v
     return out
 
@@ -904,10 +903,8 @@ def cmd_stop(args, client: EngineClient) -> int:
 
                 # 超时 → SIGKILL
                 print("⚠️  SIGTERM 超时 10s，发送 SIGKILL 强制终止")
-                try:
+                with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
                 time.sleep(1)
                 pid_file.unlink(missing_ok=True)
                 if not client.health_ok():
@@ -919,26 +916,25 @@ def cmd_stop(args, client: EngineClient) -> int:
     # --- 路径 2：端口查找（fuser / ss） ---
     print(f"🔍  未找到 PID 文件，尝试从端口 {health_port} 查找进程 ...")
     pids: list[int] = []
-    try:
+    with contextlib.suppress(subprocess.TimeoutExpired, FileNotFoundError):
         result = subprocess.run(
             ["fuser", f"{health_port}/tcp"],
             capture_output=True,
             text=True,
             timeout=5,
+            check=False,
         )
         if result.returncode == 0:
             pids = [int(p) for p in result.stdout.strip().split() if p.isdigit()]
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
-
     if not pids:
         # 再试 ss
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired, FileNotFoundError):
             result = subprocess.run(
                 ["ss", "-tlnp"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                check=False,
             )
             for line in result.stdout.splitlines():
                 if f":{health_port}" in line and "pid=" in line:
@@ -947,9 +943,6 @@ def cmd_stop(args, client: EngineClient) -> int:
                     match = re.search(r"pid=(\d+)", line)
                     if match:
                         pids.append(int(match.group(1)))
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
-
     if not pids:
         print("❌  找不到引擎进程")
         print(f"    PID 文件：{pid_file}（不存在）")
@@ -959,20 +952,16 @@ def cmd_stop(args, client: EngineClient) -> int:
 
     print(f"📤  向进程 {pids} 发送 SIGTERM")
     for pid in pids:
-        try:
+        with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
     time.sleep(3)
 
     survivors = [p for p in pids if _is_pid_alive(p)]
     if survivors:
         print(f"⚠️  {len(survivors)} 个进程未退出，发送 SIGKILL")
         for pid in survivors:
-            try:
+            with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
         time.sleep(1)
 
     if not client.health_ok():
@@ -1040,6 +1029,8 @@ _GLOBAL_CMDS = frozenset(
 
 # 生成器命令：本地文件操作，不需要引擎在跑；参数由子命令自己的 parser 解析
 _SCAFFOLD_CMDS = frozenset(["create"])
+# 本地运维命令：读取本地配置/环境做自检，不需要引擎在跑
+_LOCAL_CMDS = frozenset(["doctor"])
 # 已废弃的旧入口：保留识别，给出迁移指引而不是静默改行为
 _DEPRECATED_CMDS = frozenset(["new-project", "new_project"])
 
@@ -1059,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
   python cli.py status              引擎就绪检查 + 服务列表
   python cli.py types               列出所有可用任务类
   python cli.py discover            强制热扫描
+  python cli.py doctor              单命令环境自检（依赖/配置/secret/端口/磁盘/Redis）
   python cli.py create project --name demo
                                     创建独立进程运行的项目（packages/projects/）
   python cli.py create module --name demo
@@ -1134,6 +1126,13 @@ def main(argv: list[str] | None = None) -> int:
 
         extra = ([args.arg2] if args.arg2 else []) + list(unknown)
         return create_main(extra)
+
+    # --- doctor：本地环境自检，不依赖引擎运行 ---
+    if args.arg1 in _LOCAL_CMDS:
+        from task_engine.scripts.doctor import main as doctor_main
+
+        extra = ([args.arg2] if args.arg2 else []) + list(unknown)
+        return doctor_main(extra)
 
     # --- new-project：已废弃，只给出迁移指引 ---
     if args.arg1 in _DEPRECATED_CMDS:

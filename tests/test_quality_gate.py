@@ -58,7 +58,7 @@ def test_quality_gate_aggregates_failed_checks(monkeypatch) -> None:
         return int("ruff" in command and "check" in command)
 
     monkeypatch.setattr(gate, "_run", fake_run)
-    monkeypatch.setattr(gate, "_run_pytest", lambda: 0)
+    monkeypatch.setattr(gate, "_run_pytest", lambda **kwargs: 0)
 
     assert gate.main([]) == 1
     assert len(calls) == 5
@@ -74,7 +74,7 @@ def test_quality_gate_blocks_format_drift(monkeypatch) -> None:
         return int("format" in command)
 
     monkeypatch.setattr(gate, "_run", fake_run)
-    monkeypatch.setattr(gate, "_run_pytest", lambda: 0)
+    monkeypatch.setattr(gate, "_run_pytest", lambda **kwargs: 0)
 
     assert gate.main([]) == 1
     assert any("format" in command and "--check" in command for command in calls)
@@ -90,7 +90,7 @@ def test_quality_gate_blocks_production_type_debt(monkeypatch) -> None:
         return int("--production" in command)
 
     monkeypatch.setattr(gate, "_run", fake_run)
-    monkeypatch.setattr(gate, "_run_pytest", lambda: 0)
+    monkeypatch.setattr(gate, "_run_pytest", lambda **kwargs: 0)
 
     assert gate.main([]) == 1
     assert any("--production" in command for command in calls)
@@ -124,3 +124,73 @@ def test_ci_has_one_fail_closed_aggregate_gate() -> None:
         '&& "$SUPPLY_RESULT" == "success" && "$WINDOWS_RESULT" == "success" ]]'
         in workflow
     )
+
+
+def test_skip_reasons_are_classified_and_summarized(tmp_path: Path) -> None:
+    gate = _load_gate()
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite tests="5">
+  <testcase classname="tests.test_drill_scripts" name="nng">
+    <skipped message="需要 pynng 才能跑真实 NNG 传输"/></testcase>
+  <testcase classname="tests.test_order_stream_retention" name="redis">
+    <skipped message="需要 TASK_ENGINE_TEST_REDIS_URL 才能验证真实 Redis 订单流归档裁剪"/></testcase>
+  <testcase classname="tests.test_pytest_core" name="unix">
+    <skipped message="AF_UNIX 仅 Unix 支持"/></testcase>
+  <testcase classname="tests.test_other" name="misc">
+    <skipped message="dependency unavailable"/></testcase>
+</testsuite></testsuites>
+""",
+        encoding="utf-8",
+    )
+
+    assert gate.classify_skip_reason("需要 pynng 才能跑真实 NNG 传输") == (
+        "optional_dependency:pynng"
+    )
+    assert (
+        gate.classify_skip_reason("redis-py 未安装") == "optional_dependency:redis-py"
+    )
+    assert gate.classify_skip_reason("dependency unavailable") == "other"
+    assert gate.missing_dependency_summary(report) == {
+        "missing_env:TASK_ENGINE_TEST_REDIS_URL": 1,
+        "optional_dependency:pynng": 1,
+        "other": 1,
+        "platform:non_unix": 1,
+    }
+
+    strict = gate.unexpected_skips(report)
+    assert len(strict) == 4
+    reduced = gate.unexpected_skips(report, allow_optional_dependencies=True)
+    assert len(reduced) == 3
+    assert all("pynng" not in item for item in reduced)
+
+
+def test_quality_gate_reduced_mode_is_explicit_only(monkeypatch) -> None:
+    gate = _load_gate()
+    monkeypatch.setenv("TASK_ENGINE_TEST_REDIS_URL", "redis://localhost:6379/2")
+    seen: list[dict[str, object]] = []
+
+    def fake_pytest(**kwargs: object) -> int:
+        seen.append(dict(kwargs))
+        return 0
+
+    monkeypatch.setattr(gate, "_run", lambda command: 0)
+    monkeypatch.setattr(gate, "_run_pytest", fake_pytest)
+
+    assert gate.main([]) == 0
+    assert seen[-1] == {"allow_optional_dependencies": False}
+    assert gate.main(["--allow-optional-skips"]) == 0
+    assert seen[-1] == {"allow_optional_dependencies": True}
+
+
+def test_windows_job_runs_production_type_gate() -> None:
+    workflow = _WORKFLOW.read_text(encoding="utf-8")
+    assert "Run production type gate on Windows" in workflow
+    assert 'PYTHONUTF8: "1"' in workflow
+    assert "python scripts/type_gate.py --production" in workflow
+
+
+def test_quality_job_checks_doctor() -> None:
+    workflow = _WORKFLOW.read_text(encoding="utf-8")
+    assert "python cli.py doctor --skip-ports --json" in workflow

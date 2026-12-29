@@ -6,6 +6,7 @@ accepted/rejected/active/max_active，供 /metrics 与峰值 SLO 压测证据使
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import socket
 import sys
@@ -32,6 +33,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """并发有界的 HTTP 服务端；槽位在请求线程结束时归还。"""
 
     daemon_threads = True
+    api_server: Any = None
     allow_reuse_address = True
 
     def __init__(
@@ -204,14 +206,13 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             "HTTP request exceeded total deadline %ss; closing slow connection",
             self._total_request_timeout,
         )
-        try:
+        # 兜底唤醒：部分平台 shutdown 不保证打断阻塞读，切非阻塞促使 recv 抛错退出
+        with contextlib.suppress(OSError):
+            state.request.settimeout(0.0)
+        with contextlib.suppress(OSError):
             state.request.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
+        with contextlib.suppress(OSError):
             state.request.close()
-        except OSError:
-            pass
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]

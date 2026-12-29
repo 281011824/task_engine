@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import platform
@@ -56,13 +57,11 @@ def _percentile(data: list[float], p: float) -> float:
 def _proc_status() -> dict[str, float]:
     """读取本进程 RSS/HWM（KB → MB）。"""
     values: dict[str, float] = {}
-    try:
+    with contextlib.suppress(OSError):
         for line in Path("/proc/self/status").read_text().splitlines():
             if line.startswith(("VmRSS:", "VmHWM:")):
                 key, raw = line.split(":", 1)
                 values[key] = round(float(raw.strip().split()[0]) / 1024.0, 2)
-    except OSError:
-        pass
     return {"rss_mb": values.get("VmRSS", 0.0), "peak_rss_mb": values.get("VmHWM", 0.0)}
 
 
@@ -316,17 +315,13 @@ def bench_message_throughput(
         transport_any.dispatch = real_dispatch
         stop.set()
         for c in consumers:
-            try:
+            with contextlib.suppress(Exception):  # noqa: BLE001 - 清理失败不应掩盖基准结果
                 c.stop()
-            except Exception:  # noqa: BLE001 - 清理失败不应掩盖基准结果
-                pass
         if shared_ledger is not None:
             shared_ledger.close()
         for key in (stream, result_stream):
-            try:
+            with contextlib.suppress(Exception):  # noqa: BLE001
                 client.delete(key)
-            except Exception:  # noqa: BLE001
-                pass
 
 
 # ------------------------------------------------------------ 台账写入延迟

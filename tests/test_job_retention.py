@@ -107,6 +107,7 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=30,
         env=env,
+        check=False,
     )
 
 

@@ -121,7 +121,7 @@ class DesiredState:
             class_name=d.get("class_name") or None,
             version=str(d.get("version", "")),
             kwargs=kwargs,
-            replicas=_as_int(d.get("replicas"), 1) or 1,
+            replicas=max(1, _as_int(d.get("replicas"), 1)),
             isolation=_as_bool(d.get("isolation"), True),
             status=str(d.get("status", TASK_STATUS_ACTIVE)),
             generation=_as_int(d.get("generation"), 0),

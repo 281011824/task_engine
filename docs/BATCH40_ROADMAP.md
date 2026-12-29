@@ -39,7 +39,7 @@
 
 | 任务 | 内容 | 责任人 | 时间节点 | 验收标准 | 建议优化方案 |
 |---|---|---|---|---|---|
-| `P-06` | HTTP 慢连接总请求 deadline/连接速率限制 | 性能/可观测负责人 | 2027-02-05 | 可配置请求总 deadline 提前驱逐释放槽位；连接速率限制；单元+真实 socket 测试且默认 p99 不退化；部署文档默认值 | **IN PROGRESS（2026-12-29）**：连接速率限制已落地并提交 `8283832`（`BoundedThreadingHTTPServer` token bucket、429、`TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND`、真实 socket 测试）；**剩余：慢连接总请求 deadline 驱逐与部署文档默认值** |
+| `P-06` | HTTP 慢连接总请求 deadline/连接速率限制 | 性能/可观测负责人 | 2027-02-05 | 可配置请求总 deadline 提前驱逐释放槽位；连接速率限制；单元+真实 socket 测试且默认 p99 不退化；部署文档默认值 | **CLOSED-PENDING-REVIEW（2026-12-29）**：连接速率限制 `8283832` + 总请求 deadline（`TASK_ENGINE_HTTP_TOTAL_TIMEOUT_SECONDS`）已落地，真实 socket 测试通过；待人工复核。**BATCH-41 `R12-P2-4` 已补过期唤醒兜底（CLOSED-PENDING-REVIEW；Windows 待真实 Runner 复验）**，详见 `docs/BATCH41_QUALITY_CLOSURE_RECORD.md` |
 | `F-06` | JobRunner 执行线程硬超时/取消与失败标记 | 核心研发负责人 | 2027-01-27 | 明确长任务路由约束或硬超时/取消语义；超时/取消回归；失败可见、租约不悬挂 | **CLOSED-PENDING-REVIEW（2026-12-29，提交 `6da738b`）**：per-job timeout watchdog 标记失败并释放调度槽、late result/failure 忽略、`current_job_cancel_event()` 协作取消事件、`timeout_stats` API 快照、`TASK_ENGINE_JOB_TIMEOUT_SECONDS`；阻塞线程无法强杀，长任务需协作检查或迁移进程隔离 |
 
 ## 4. 横向优化建议（按优先级）
@@ -84,3 +84,9 @@ BoundedProcessPool 本轮已补充安全批处理入口（`map_collect`：逐项
 - 代码：`messages/compat.py` 桥接函数；HTTP `POST /api/v1/messaging/channels/<topic>/publish` 与 `/protocol` 运行期灰度/回滚；`RedisStreamAdapter`/`NngAdapter`/`LocalAdapter` 支持 `protocol` + `protocol_overrides` 与运行时 override；配置 `read_config`/`create_bus` 校验并透传。
 - 演练（`tests/test_protocol_gray_integration.py` 5 passed）：真实 HTTP server 双轨请求与 422；真实 Redis 6.0.16 JSON→protobuf.v1→JSON 混合写入与逐条解码；真实 TCP NNG socket 灰度/回滚接收；LocalAdapter 同步验证。
 - 边界：Redis 6.0.16 无 XAUTOCLAIM，完整消费组接管语义需生产 Redis 7.2/集群演练；外部现场与人工复核未完成，整体仍 NO-GO。
+
+## 10. BATCH-41 插入批（质量与安全默认值收口，2026-12-29）
+
+- 台账依据：R12 审核遗留 `R12-P1-1`（巨型嵌套 Handler 拆分）、`R12-P2-2`（Ruff 扩展规则）、`R12-P2-3`（残余健壮性）、R11 直接采纳项 `R11-F11`（生产/K8s 模板 `allow_engine_control` 默认 false）、`R11-N1`（systemd `StartLimit*`），以及豆包审核筛选采纳的 `R12-P2-4`（deadline 过期唤醒兜底）。
+- 顺序与状态：BATCH-41 先于 BATCH-40 剩余 P3 执行；**2026-12-29 已实施/验证完成并转 `CLOSED-PENDING-REVIEW`（1048 passed / 0 skipped / 254 文件；未提交待人工复核）**；均已更新 guidance §6.38、执行计划 §3.11/§4.15、本文件与 `docs/BATCH41_QUALITY_CLOSURE_RECORD.md`。
+- 豆包审核其余条目（证据目录统一/manifest 入库/依赖 skip 归一/`release_check.py`/Windows 类型）登记为下一迭代候选，不在本轮混改。

@@ -99,6 +99,7 @@ def _run_python(code: str, *args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=20,
         env=env,
+        check=False,
     )
 
 

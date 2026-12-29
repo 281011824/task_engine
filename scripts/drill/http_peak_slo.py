@@ -41,6 +41,8 @@ from typing import Any
 # 项目根目录（/opt/plugins）加入导入路径
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent.parent))
 
+import contextlib
+
 from task_engine.network.http.api_server import APIServer  # noqa: E402
 
 DEFAULT_TOKEN = "drill-http-peak-token"
@@ -293,10 +295,8 @@ def _slow_connection_scenario(
         wait_for_close_s = round(time.monotonic() - started, 3)
     finally:
         for sock in sockets:
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
 
     settled = _wait_active_zero(server, timeout=read_timeout + 3.0)
     after = server.budget_stats()

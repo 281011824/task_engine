@@ -225,37 +225,77 @@ class LeaderReconciler(BackgroundService):
         capacity: dict[str, int],
         load: dict[str, int],
     ) -> None:
-        store = self._store
         task = desired.task
         target = max(1, int(desired.replicas))
+        assigned = self._assigned_alive(task, alive_ids)
+        if assigned is None:
+            return
+        observed = self._observed_for(task)
+        running_new, old, rolling = self._classify_versions(
+            desired.version, assigned, observed, target
+        )
+
+        changed = False
+        for result in (
+            self._reconcile_assign(
+                desired, assigned, alive_ids, capacity, load, target
+            ),
+            self._reconcile_surge(
+                task,
+                alive_ids,
+                assigned,
+                capacity,
+                load,
+                target,
+                old,
+                running_new,
+                rolling,
+            ),
+            self._reconcile_drain_old(task, assigned, load, target, old, running_new),
+            self._reconcile_scale_down(task, assigned, load, target, old, rolling),
+        ):
+            if result is None:
+                return  # epoch fencing 拒绝：已清 _is_leader，停止本轮
+            changed = changed or result
+        if changed:
+            self.wake()  # 立即再对一轮，加速收敛
+
+    def _assigned_alive(self, task: str, alive_ids: list[str]) -> set[str] | None:
         try:
-            assigned_all = store.get_assignment(task)
+            assigned_all = self._store.get_assignment(task)
         except Exception:
             logger.warning(
                 "leader: get_assignment %s failed in reconcile",
                 task,
                 exc_info=True,
             )
-            return
-        assigned = assigned_all & set(alive_ids)
+            return None
+        return assigned_all & set(alive_ids)
 
-        # 观测：哪些实例已经在跑 desired.version
+    def _observed_for(self, task: str) -> list[Any]:
         try:
-            observed = store.list_observed(task)
+            return self._store.list_observed(task)
         except Exception:
             logger.warning(
                 "leader: list_observed %s failed in reconcile",
                 task,
                 exc_info=True,
             )
-            observed = []
+            return []
+
+    @staticmethod
+    def _classify_versions(
+        desired_version: Any,
+        assigned: set[str],
+        observed: list[Any],
+        target: int,
+    ) -> tuple[set[str], set[str], bool]:
         obs_by_inst = {o.instance_id: o for o in observed}
-        # 已在目标版本运行
         running_new = {
             iid
             for iid in assigned
             if (o := obs_by_inst.get(iid)) is not None
-            and o.version == desired.version
+            and o.version == desired_version
             and o.status == OBS_RUNNING
         }
         # 真正的"旧版本"：观测到在跑、但版本不同。
@@ -266,128 +306,151 @@ class LeaderReconciler(BackgroundService):
             for iid in assigned
             if (o := obs_by_inst.get(iid)) is not None
             and o.status == OBS_RUNNING
-            and o.version != desired.version
+            and o.version != desired_version
         }
-        # 滚动窗口：确有旧版本在跑且新版本未达标
         rolling = bool(old) and len(running_new) < target
+        return running_new, old, rolling
 
-        changed = False
-
-        # 1) 副本不足 → 补分配
-        if len(assigned) < target:
-            need = target - len(assigned)
-            candidates = self._pick_candidates(
-                alive_ids,
-                assigned,
-                capacity,
-                load,
-                need,
+    def _reconcile_assign(
+        self,
+        desired: DesiredState,
+        assigned: set[str],
+        alive_ids: list[str],
+        capacity: dict[str, int],
+        load: dict[str, int],
+        target: int,
+    ) -> bool | None:
+        """副本不足时补分配；None 表示 epoch fencing 失败。"""
+        if len(assigned) >= target:
+            return False
+        need = target - len(assigned)
+        candidates = self._pick_candidates(alive_ids, assigned, capacity, load, need)
+        if not candidates:
+            return False
+        logger.info(
+            "leader: assign %s -> %s (need %d, have %d)",
+            desired.task,
+            candidates,
+            need,
+            len(assigned),
+        )
+        ok, _ = self._store.assign_with_epoch(
+            desired.task, candidates, self._leader_epoch
+        )
+        if not ok:
+            logger.warning(
+                "leader: assign %s rejected by epoch fencing (epoch=%d)",
+                desired.task,
+                self._leader_epoch,
             )
-            if candidates:
-                logger.info(
-                    "leader: assign %s -> %s (need %d, have %d)",
-                    task,
-                    candidates,
-                    need,
-                    len(assigned),
-                )
-                ok, new_assigned = store.assign_with_epoch(
-                    task, candidates, self._leader_epoch
-                )
-                if not ok:
-                    logger.warning(
-                        "leader: assign %s rejected by epoch fencing (epoch=%d)",
-                        task,
-                        self._leader_epoch,
-                    )
-                    self._is_leader = False  # epoch 不匹配 → 不再是 Leader
-                    return
-                for c in candidates:
-                    load[c] = load.get(c, 0) + 1
-                assigned.update(candidates)
-                changed = True
+            self._is_leader = False  # epoch 不匹配 → 不再是 Leader
+            return None
+        for candidate in candidates:
+            load[candidate] = load.get(candidate, 0) + 1
+        assigned.update(candidates)
+        return True
 
-        # 2) 滚动升级 surge：确有旧版本在跑且新版本就绪不足 → 临时加一个
-        if rolling and len(assigned) < target + self._max_surge:
-            surge = self._pick_candidates(
-                alive_ids,
-                assigned,
-                capacity,
-                load,
-                1,
-            )
-            if surge:
-                logger.info(
-                    "leader: rolling surge %s -> %s (old=%s, ready_new=%d/%d)",
-                    task,
-                    surge,
-                    old,
-                    len(running_new),
-                    target,
-                )
-                ok, _ = store.assign_with_epoch(task, surge, self._leader_epoch)
-                if not ok:
-                    logger.warning(
-                        "leader: surge assign %s rejected by epoch fencing", task
-                    )
-                    self._is_leader = False
-                    return
-                for c in surge:
-                    load[c] = load.get(c, 0) + 1
-                assigned.update(surge)
-                changed = True
+    def _reconcile_surge(
+        self,
+        task: str,
+        alive_ids: list[str],
+        assigned: set[str],
+        capacity: dict[str, int],
+        load: dict[str, int],
+        target: int,
+        old: set[str],
+        running_new: set[str],
+        rolling: bool,
+    ) -> bool | None:
+        """滚动升级 surge：确有旧版本在跑且新版本就绪不足 → 临时加一个。"""
+        if not rolling or len(assigned) >= target + self._max_surge:
+            return False
+        surge = self._pick_candidates(alive_ids, assigned, capacity, load, 1)
+        if not surge:
+            return False
+        logger.info(
+            "leader: rolling surge %s -> %s (old=%s, ready_new=%d/%d)",
+            task,
+            surge,
+            old,
+            len(running_new),
+            target,
+        )
+        ok, _ = self._store.assign_with_epoch(task, surge, self._leader_epoch)
+        if not ok:
+            logger.warning("leader: surge assign %s rejected by epoch fencing", task)
+            self._is_leader = False
+            return None
+        for candidate in surge:
+            load[candidate] = load.get(candidate, 0) + 1
+        assigned.update(surge)
+        return True
 
-        # 3) 新版本已达标 → 摘除所有旧版本实例
-        if old and len(running_new) >= target:
-            logger.info(
-                "leader: drain old versions %s from %s (ready_new=%d/%d)",
-                old,
-                task,
-                len(running_new),
-                target,
-            )
-            ok, _ = store.unassign_with_epoch(task, list(old), self._leader_epoch)
-            if not ok:
-                logger.warning(
-                    "leader: unassign old %s rejected by epoch fencing", task
-                )
-                self._is_leader = False
-                return
-            for iid in old:
-                load[iid] = max(0, load.get(iid, 0) - 1)
-            assigned -= old
-            changed = True
+    def _reconcile_drain_old(
+        self,
+        task: str,
+        assigned: set[str],
+        load: dict[str, int],
+        target: int,
+        old: set[str],
+        running_new: set[str],
+    ) -> bool | None:
+        """新版本已达标时摘除所有旧版本实例。"""
+        if not old or len(running_new) < target:
+            return False
+        logger.info(
+            "leader: drain old versions %s from %s (ready_new=%d/%d)",
+            old,
+            task,
+            len(running_new),
+            target,
+        )
+        ok, _ = self._store.unassign_with_epoch(task, list(old), self._leader_epoch)
+        if not ok:
+            logger.warning("leader: unassign old %s rejected by epoch fencing", task)
+            self._is_leader = False
+            return None
+        for iid in old:
+            load[iid] = max(0, load.get(iid, 0) - 1)
+        assigned -= old
+        return True
 
-        # 4) 副本超额 → 缩容（优先摘旧版本，再摘负载最高的）
+    def _reconcile_scale_down(
+        self,
+        task: str,
+        assigned: set[str],
+        load: dict[str, int],
+        target: int,
+        old: set[str],
+        rolling: bool,
+    ) -> bool | None:
+        """副本超额时缩容（优先摘旧版本，再摘负载最高的）；滚动窗口内不动。"""
         # 滚动窗口内不动：target+max_surge 是 surge 的预期状态，提前摘会把新分配踢掉又重来。
-        if not rolling and len(assigned) > target:
-            excess_n = len(assigned) - target
-            pool = list(old) + sorted(
-                [i for i in assigned if i not in old],
-                key=lambda i: (-load.get(i, 0), i),
-            )
-            drain = pool[:excess_n]
-            if drain:
-                logger.info(
-                    "leader: scale down %s, drain %s (have %d, target %d)",
-                    task,
-                    drain,
-                    len(assigned),
-                    target,
-                )
-                ok, _ = store.unassign_with_epoch(task, drain, self._leader_epoch)
-                if not ok:
-                    logger.warning(
-                        "leader: scale down %s rejected by epoch fencing", task
-                    )
-                    self._is_leader = False
-                    return
-                for d in drain:
-                    load[d] = max(0, load.get(d, 0) - 1)
-                changed = True
-
-        if changed:
-            self.wake()  # 立即再对一轮，加速收敛
+        if rolling or len(assigned) <= target:
+            return False
+        excess_n = len(assigned) - target
+        pool = list(old) + sorted(
+            [i for i in assigned if i not in old],
+            key=lambda i: (-load.get(i, 0), i),
+        )
+        drain = pool[:excess_n]
+        if not drain:
+            return False
+        logger.info(
+            "leader: scale down %s, drain %s (have %d, target %d)",
+            task,
+            drain,
+            len(assigned),
+            target,
+        )
+        ok, _ = self._store.unassign_with_epoch(task, drain, self._leader_epoch)
+        if not ok:
+            logger.warning("leader: scale down %s rejected by epoch fencing", task)
+            self._is_leader = False
+            return None
+        for iid in drain:
+            load[iid] = max(0, load.get(iid, 0) - 1)
+        return True
 
     @staticmethod
     def _pick_candidates(

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from string import Template
@@ -210,10 +211,8 @@ def write_runner(
     path.write_text(
         render_runner(engine_dir, config_name=config_name), encoding="utf-8"
     )
-    try:
+    with contextlib.suppress(OSError):  # Windows 上 chmod 语义有限，失败不影响运行
         path.chmod(0o755)
-    except OSError:  # Windows 上 chmod 语义有限，失败不影响运行
-        pass
     return True
 
 

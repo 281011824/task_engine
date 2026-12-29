@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -91,10 +92,8 @@ class AsyncIOTask(ThreadService):
             await asyncio.wait_for(reader.read(), timeout=self._timeout)
         finally:
             writer.close()
-            try:
+            with contextlib.suppress(ConnectionError, OSError):
                 await writer.wait_closed()
-            except (ConnectionError, OSError):
-                pass
         elapsed_ms = (time.perf_counter() - started) * 1000
         parts = status_line.split(maxsplit=2)
         status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0

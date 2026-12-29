@@ -54,6 +54,7 @@ def init_resource(root: Path) -> None:
         capture_output=True,
         text=True,
         timeout=180,
+        check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -160,6 +161,7 @@ def test_scaffold_check_reports_mountable_services(workspace: Path) -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -186,6 +188,7 @@ def test_init_rejects_blank_message_topics(workspace: Path) -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
 
     assert proc.returncode != 0
@@ -207,6 +210,7 @@ def test_init_requires_explicit_command(
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
     assert proc.returncode != 0

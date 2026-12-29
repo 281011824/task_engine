@@ -27,6 +27,7 @@ payload（数千个实体 × 数十字段）也不能靠进程内字典传递，
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -173,10 +174,8 @@ class LocalTransport:
         with self._lock:
             if topic in self._subscriptions:
                 return
-            try:
+            with contextlib.suppress(ValueError):
                 self._bus.register_topic(topic)
-            except ValueError:
-                pass  # 已注册则复用
             subscription = self._bus.subscribe(topic)
             if subscription is None:
                 raise TransportError(f"订阅 {topic} 失败：已达订阅上限")
@@ -186,10 +185,8 @@ class LocalTransport:
         if not isinstance(payload, dict):
             raise TypeError(f"payload must be dict, got {type(payload).__name__}")
         with self._lock:
-            try:
+            with contextlib.suppress(ValueError):
                 self._bus.register_topic(topic)
-            except ValueError:
-                pass
             self._bus.publish(topic, payload)
             self._stats.published += 1
             self._stats.bytes_out += len(json.dumps(payload, ensure_ascii=False))
@@ -327,10 +324,8 @@ class NngTransport:
         with self._lock:
             for socket in (self._sub, self._pub):
                 if socket is not None:
-                    try:
+                    with contextlib.suppress(Exception):  # pragma: no cover - 关闭幂等
                         socket.close()
-                    except Exception:  # pragma: no cover - 关闭幂等
-                        pass
             self._sub = None
             self._pub = None
 

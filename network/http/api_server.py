@@ -48,9 +48,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import itertools
-import json
 import logging
 import math
 import threading
@@ -58,15 +58,11 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
 from task_engine.common.logging_utils import (
-    LogContext,
-    bind_log_context,
-    normalize_request_id,
     request_log_context,
 )
 from task_engine.core.coordination.models import (
@@ -91,16 +87,13 @@ from task_engine.core.process_service import ProcessService
 from task_engine.core.security.secrets import (
     SecretError,
     parse_token_ring,
-    token_matches,
 )
+from task_engine.network.http.api_handler import APIHandler
 from task_engine.network.http.bounded_server import BoundedThreadingHTTPServer
 from task_engine.network.http.handlers import (
     handle_create_service_coord,
     handle_panel,
     handle_run_once,
-)
-from task_engine.network.http.handlers import (
-    resolve_task_level as _resolve_task_level,
 )
 from task_engine.network.messaging.dataplane import parse_report
 
@@ -261,51 +254,16 @@ class APIServer:
         auth_lockout_seconds: float = 60.0,
     ) -> None:
         self._services = services  # 共享引用（与 HealthServer 共用同一份 list）
-        if (
-            isinstance(max_concurrent_requests, bool)
-            or not isinstance(max_concurrent_requests, int)
-            or max_concurrent_requests < 1
-        ):
-            raise ValueError(
-                f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
-            )
-        if max_connections_per_second is not None and (
-            isinstance(max_connections_per_second, bool)
-            or not isinstance(max_connections_per_second, (int, float))
-            or max_connections_per_second <= 0
-        ):
-            raise ValueError(
-                "max_connections_per_second must be > 0 or None, "
-                f"got {max_connections_per_second!r}"
-            )
-        if total_request_timeout_seconds is not None and (
-            isinstance(total_request_timeout_seconds, bool)
-            or not isinstance(total_request_timeout_seconds, (int, float))
-            or total_request_timeout_seconds <= 0
-        ):
-            raise ValueError(
-                "total_request_timeout_seconds must be > 0 or None, "
-                f"got {total_request_timeout_seconds!r}"
-            )
-        if (
-            isinstance(auth_failure_limit, bool)
-            or not isinstance(auth_failure_limit, int)
-            or auth_failure_limit < 1
-        ):
-            raise ValueError(
-                f"auth_failure_limit must be a positive int, got {auth_failure_limit!r}"
-            )
-        for name, value in (
-            ("read_timeout_seconds", read_timeout_seconds),
-            ("auth_failure_window_seconds", auth_failure_window_seconds),
-            ("auth_lockout_seconds", auth_lockout_seconds),
-        ):
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or value <= 0
-            ):
-                raise ValueError(f"{name} must be > 0, got {value!r}")
+        self._validate_limits(
+            max_concurrent_requests=max_concurrent_requests,
+            max_connections_per_second=max_connections_per_second,
+            total_request_timeout_seconds=total_request_timeout_seconds,
+            auth_failure_limit=auth_failure_limit,
+            auth_failure_window_seconds=auth_failure_window_seconds,
+            auth_lockout_seconds=auth_lockout_seconds,
+            read_timeout_seconds=read_timeout_seconds,
+            max_pending_runs=max_pending_runs,
+        )
         self._max_concurrent_requests = max_concurrent_requests
         self._read_timeout_seconds = float(read_timeout_seconds)
         self._max_connections_per_second = (
@@ -323,13 +281,6 @@ class APIServer:
             window_seconds=float(auth_failure_window_seconds),
             lockout_seconds=float(auth_lockout_seconds),
         )
-        # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），写错直接拒绝启动
-        if isinstance(max_pending_runs, bool) or not isinstance(max_pending_runs, int):
-            raise ValueError(
-                f"max_pending_runs must be an int, got {max_pending_runs!r}"
-            )
-        if max_pending_runs < 1:
-            raise ValueError(f"max_pending_runs must be >= 1, got {max_pending_runs}")
         # 🆕 统一配置目录（None = 未启用面板/配置端点）
         self._config_store = config_store
         settings = dict(panel_settings or {})
@@ -410,6 +361,9 @@ class APIServer:
         self._futures: set[Future] = set()  # M-2: 停机时有界等待在跑任务
         self._inflight_lock = threading.Lock()
 
+        self._init_http_server(host, port)
+
+    def _init_http_server(self, host: str, port: int) -> None:
         # 🔒 H-1 修复：空 token 只允许绑定回环地址，避免控制面裸奔
         if not self._auth_tokens and not _is_loopback_host(host):
             logger.critical(
@@ -420,857 +374,11 @@ class APIServer:
             self._httpd = None
             return
 
-        # 用闭包绑定 self 到 Handler（避免类属性多实例污染）
-        server_ref = self
-
-        class _Handler(BaseHTTPRequestHandler):
-            # 读请求行/请求体最长等待；超时由 BaseHTTPRequestHandler 关闭连接
-            timeout = server_ref._read_timeout_seconds
-            request_id = ""
-
-            def end_headers(self) -> None:
-                mark = getattr(self.server, "mark_response_started", None)
-                if callable(mark):
-                    mark(self.connection)
-                super().end_headers()
-
-            def parse_request(self) -> bool:
-                previous = getattr(self, "_log_context", None)
-                if isinstance(previous, LogContext):
-                    previous.reset()
-                self._log_context = None
-                if not super().parse_request():
-                    self.request_id = ""
-                    return False
-                supplied = self.headers.get("X-Request-ID")
-                rid = normalize_request_id(supplied)
-                trace_header = self.headers.get("X-Trace-ID")
-                self.request_id = rid
-                self._log_context = bind_log_context(
-                    rid,
-                    trace_id=trace_header if trace_header else rid,
-                    reuse_current_trace=False,
-                )
-                return True
-
-            def finish(self) -> None:
-                try:
-                    super().finish()
-                finally:
-                    context = getattr(self, "_log_context", None)
-                    if isinstance(context, LogContext):
-                        context.reset()
-                        self._log_context = None
-
-            def log_message(self, fmt, *args):  # noqa: A002
-                logger.debug("api: " + fmt % args)
-
-            def _log_response(self, status: int) -> None:
-                logger.info(
-                    "api request",
-                    extra={
-                        "method": getattr(self, "command", "") or "",
-                        "path": str(getattr(self, "path", "")).split("?", 1)[0],
-                        "status": status,
-                        "remote": self._client_ip(),
-                    },
-                )
-
-            def _is_authenticated(self) -> bool:
-                """🔒 鉴权检查：auth_token 空串 = 跳过（开发态）。
-
-                接受两种方式：
-                  - Header: X-API-Token: <token>
-                  - Header: Authorization: Bearer <token>
-                """
-                ring = server_ref._auth_tokens
-                if not ring:
-                    return True
-                header_val = self.headers.get("X-API-Token") or ""
-                if not header_val:
-                    auth = self.headers.get("Authorization", "")
-                    if auth.startswith("Bearer "):
-                        header_val = auth[7:]
-                # 恒时比较 ring 中每个 token，支持旧/新 token 灰度轮换
-                return token_matches(header_val, ring)
-
-            def _request_token(self) -> str:
-                """取请求携带的 token（X-API-Token 优先，其次 Bearer）。"""
-                token = self.headers.get("X-API-Token") or ""
-                if token:
-                    return token
-                auth = self.headers.get("Authorization", "")
-                return auth[7:] if auth.startswith("Bearer ") else ""
-
-            def _client_ip(self) -> str:
-                return str(self.client_address[0]) if self.client_address else "-"
-
-            def _guard(self, path: str, method: str) -> bool:
-                """鉴权 + RBAC + 审批 + 审计的单一入口；返回是否放行。
-
-                - 未配置 ``security``：保持旧的单 token 行为（兼容）；
-                - 已配置：主体由 token 映射解析，未知 token 一律 401；
-                  角色不足或审批无效一律 403 并写审计；
-                - 认证失败按 IP 限速：达到阈值后锁定期内返回 429 + Retry-After。
-                """
-                client_ip = self._client_ip()
-                retry_after = server_ref._auth_limiter.retry_after(client_ip)
-                if retry_after > 0:
-                    server_ref._auth_limiter.record_throttled()
-                    self._send_json(
-                        429,
-                        {
-                            "error": "too many failed authentication attempts",
-                            "retry_after": retry_after,
-                        },
-                        headers={"Retry-After": str(retry_after)},
-                    )
-                    return False
-                gate = server_ref._security
-                if gate is None:
-                    # 写请求一律鉴权，不因扩展路由不在 /api/v1 前缀下而裸奔
-                    if (
-                        method != "GET" or path.startswith("/api/v1/")
-                    ) and not self._is_authenticated():
-                        server_ref._auth_limiter.record_failure(client_ip)
-                        self._send_auth_required()
-                        return False
-                    server_ref._auth_limiter.record_success(client_ip)
-                    return True
-                decision = gate.evaluate(
-                    method=method,
-                    path=path,
-                    token=self._request_token(),
-                    approval_id=self.headers.get("X-Approval-Id", ""),
-                    target=path,
-                )
-                if decision.allowed:
-                    server_ref._auth_limiter.record_success(client_ip)
-                    return True
-                if decision.status == 401:
-                    server_ref._auth_limiter.record_failure(client_ip)
-                    self._send_auth_required()
-                else:
-                    server_ref._auth_limiter.record_success(client_ip)
-                    self._send_json(
-                        403,
-                        {
-                            "error": "forbidden",
-                            "action": decision.action,
-                            "reason": decision.reason,
-                        },
-                    )
-                return False
-
-            def _send_auth_required(self) -> None:
-                self._send_json(401, {"error": "authentication required"})
-
-            def _send_json(
-                self,
-                status: int,
-                payload: Any,
-                headers: dict[str, str] | None = None,
-            ) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                if self.request_id:
-                    self.send_header("X-Request-ID", self.request_id)
-                for key, value in (headers or {}).items():
-                    self.send_header(key, value)
-                self.send_header("Content-Length", str(len(body)))
-                self._log_response(status)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _send_text(self, status: int, text: str, content_type: str) -> None:
-                body = text.encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                if self.request_id:
-                    self.send_header("X-Request-ID", self.request_id)
-                self.send_header("Content-Length", str(len(body)))
-                self._log_response(status)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _content_length(self) -> int | None:
-                """解析 Content-Length；缺失视为 0，非法/负数返回 None（拒绝请求）。"""
-                raw = (self.headers.get("Content-Length") or "0").strip() or "0"
-                try:
-                    length = int(raw)
-                except ValueError:
-                    return None
-                if length < 0:
-                    return None
-                return length
-
-            def _read_json(self) -> tuple[bool, Any]:
-                """读取 + 解析 JSON body。返回 (ok, payload_or_error_dict)。"""
-                length = self._content_length()
-                if length is None:
-                    self.close_connection = True
-                    return False, {"error": "invalid Content-Length"}
-                if length == 0:
-                    return False, {"error": "empty body"}
-                if length > _MAX_PAYLOAD:
-                    self.close_connection = True
-                    return False, {
-                        "error": f"payload too large ({length}>{_MAX_PAYLOAD})"
-                    }
-                raw = self.rfile.read(length)
-                try:
-                    return True, json.loads(raw.decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
-                    return False, {"error": f"invalid json: {msg}"}
-
-            def _read_json_optional(self) -> tuple[bool, Any]:
-                """允许空 body 的路由：空 body 视为 {}。"""
-                length = self._content_length()
-                if length is None:
-                    self.close_connection = True
-                    return False, {"error": "invalid Content-Length"}
-                if length == 0:
-                    return True, {}
-                return self._read_json()
-
-            # ---------------------------------------------------------- GET
-            def do_GET(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-
-                # 🔒 H-2 修复：读接口同样需要鉴权（防止 last_result / 任务结果泄露）
-                #    仅保留 /api /api/v1 /api/v1/ 三个无数据的发现入口公开
-                if path.startswith("/api/v1/") and path != "/api/v1/":
-                    if not self._guard(path, "GET"):
-                        return
-
-                # /api/v1/audit → 审计事件 + 链完整性（需要 approver 及以上）
-                if path == "/api/v1/audit":
-                    server_ref._handle_audit(self)
-                    return
-
-                # /api/v1/workers → Worker 池视图（Phase 2）
-                if path == "/api/v1/workers":
-                    server_ref._handle_workers(self)
-                    return
-
-                # /api/v1/history?service=xxx&limit=20 → 持久化运行历史
-                if path == "/api/v1/history":
-                    server_ref._handle_history(self)
-                    return
-
-                # /api/v1/services          → 列表
-                # /api/v1/services/{name}   → 详情
-                if path == "/api/v1/services":
-                    if server_ref._coordination:
-                        self._send_json(200, server_ref._coord_list_view())
-                        return
-                    items = []
-                    # M-3：持锁取快照，避免与 POST/DELETE 并发修改冲突
-                    with server_ref._list_lock:
-                        services_snapshot = list(server_ref._services)
-                    for svc in services_snapshot:
-                        snap = svc.snapshot()
-                        items.append(
-                            {
-                                "name": svc.name,
-                                "alive": svc.alive,
-                                "snapshot": snap,
-                                "last_result": snap.get(
-                                    "last_result"
-                                ),  # 从 snapshot 安全取
-                            }
-                        )
-                    self._send_json(200, {"services": items, "count": len(items)})
-
-                elif path.startswith("/api/v1/services/"):
-                    name = path[len("/api/v1/services/") :]
-                    if server_ref._coordination:
-                        view = server_ref._coord_detail_view(name)
-                        if view is None:
-                            self._send_json(
-                                404, {"error": "desired not found", "name": name}
-                            )
-                        else:
-                            self._send_json(200, view)
-                        return
-                    found = server_ref._find_service(name)
-                    if found is None:
-                        self._send_json(
-                            404, {"error": "service not found", "name": name}
-                        )
-                    else:
-                        snap = found.snapshot()
-                        self._send_json(
-                            200,
-                            {
-                                "name": found.name,
-                                "alive": found.alive,
-                                "snapshot": snap,
-                                "last_result": snap.get(
-                                    "last_result"
-                                ),  # 从 snapshot 安全取
-                            },
-                        )
-
-                # /api/v1/run/{task_id}     → 查一次性任务结果
-                elif path.startswith("/api/v1/run/"):
-                    task_id = path[len("/api/v1/run/") :]
-                    entry = None
-                    if server_ref._job_store is not None:
-                        entry = server_ref._job_store.get(task_id)
-                    if entry is None:
-                        with server_ref._task_lock:
-                            entry = server_ref._task_results.get(task_id)
-                    if entry is None:
-                        self._send_json(
-                            404, {"error": "task not found", "task_id": task_id}
-                        )
-                    else:
-                        self._send_json(200, entry)
-
-                # 🆕 /api/v1/jobs → 持久队列最近任务（含死信）
-                elif path == "/api/v1/jobs":
-                    if server_ref._job_store is None:
-                        self._send_json(404, {"error": "job queue not enabled"})
-                    else:
-                        try:
-                            query = server_ref._parse_query(self)
-                            limit = int(query.get("limit", "50"))
-                            status = query.get("status") or None
-                            jobs = server_ref._job_store.list(limit, status=status)
-                        except (ValueError, TypeError) as exc:
-                            self._send_json(400, {"error": str(exc)})
-                        else:
-                            jobs_payload: dict[str, Any] = {
-                                "jobs": jobs,
-                                "count": len(jobs),
-                                "pending": server_ref._job_store.pending_count(),
-                            }
-                            if server_ref._job_runner is not None:
-                                jobs_payload["runner_pool"] = (
-                                    server_ref._job_runner.pool_stats()
-                                )
-                                jobs_payload["runner_timeout"] = (
-                                    server_ref._job_runner.timeout_stats()
-                                )
-                            self._send_json(200, jobs_payload)
-
-                # /api/v1/task-types        → 列出可用的任务类
-                elif path == "/api/v1/task-types":
-                    if server_ref._registry is not None:
-                        self._send_json(
-                            200,
-                            {
-                                "task_types": server_ref._registry.list(
-                                    include_history=True
-                                ),
-                                "stats": server_ref._registry.stats(),
-                                "source": "hot_registry",
-                            },
-                        )
-                    else:
-                        self._send_json(
-                            200,
-                            {
-                                "task_types": server_ref._list_task_types(),
-                                "modules": server_ref._preload_modules,
-                                "source": "reflection",
-                            },
-                        )
-
-                # 🆕 /api/v1/tasks           → TaskManager 运行中 task_id + 外部任务租约
-                elif path == "/api/v1/tasks":
-                    tasks = (
-                        server_ref._task_manager.list_tasks()
-                        if server_ref._task_manager is not None
-                        else []
-                    )
-                    payload: dict[str, Any] = {"tasks": tasks, "count": len(tasks)}
-                    if server_ref._external is not None:
-                        external = server_ref._external.snapshot()
-                        payload["external"] = external
-                        payload["external_count"] = external["count"]
-                    if server_ref._task_manager is None and not payload.get(
-                        "external_count"
-                    ):
-                        self._send_json(
-                            404,
-                            {
-                                "error": "task_manager not configured",
-                                "hint": "external tasks are served here only when registered",
-                            },
-                        )
-                    else:
-                        self._send_json(200, payload)
-
-                # 🆕 /api/v1/tasks/{id}      → TaskManager 查询单个 task（可选）
-                elif path.startswith("/api/v1/tasks/"):
-                    task_id = path[len("/api/v1/tasks/") :]
-                    if server_ref._task_manager is None:
-                        self._send_json(404, {"error": "task_manager not configured"})
-                    else:
-                        t = server_ref._task_manager.get_task(task_id)
-                        if t is None:
-                            self._send_json(
-                                404, {"error": "task not found", "task_id": task_id}
-                            )
-                        else:
-                            self._send_json(200, t)
-
-                # 🆕 统一面板与配置目录
-                elif path in ("/panel", "/panel/"):
-                    server_ref._handle_panel(self)
-
-                elif path == "/api/v1/panel/state":
-                    server_ref._handle_panel_state(self)
-
-                elif path == "/api/v1/config":
-                    server_ref._handle_config(self)
-
-                elif path.startswith("/api/v1/config/tasks/"):
-                    server_ref._handle_config_task(
-                        self, path[len("/api/v1/config/tasks/") :]
-                    )
-
-                # 🆕 /api/v1/external/tasks[/{id}[/commands]] → 外部任务租约
-                elif path == "/api/v1/external/tasks":
-                    server_ref._handle_external_list(self)
-
-                elif path.startswith("/api/v1/external/tasks/"):
-                    rest = path[len("/api/v1/external/tasks/") :]
-                    if rest.endswith("/commands"):
-                        server_ref._handle_external_commands(
-                            self, rest[: -len("/commands")]
-                        )
-                    elif "/commands/" in rest:
-                        task_id, command_id = rest.split("/commands/", 1)
-                        server_ref._handle_external_command_detail(
-                            self, task_id, command_id
-                        )
-                    else:
-                        server_ref._handle_external_detail(self, rest)
-
-                # 根路径：发现入口
-                elif path in ("/api", "/api/v1", "/api/v1/"):
-                    self._send_json(
-                        200,
-                        {
-                            "version": "v1",
-                            "endpoints": [
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/services",
-                                    "desc": "List running services",
-                                },
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/services/{name}",
-                                    "desc": "Get service status + last_result",
-                                },
-                                {
-                                    "method": "POST",
-                                    "path": "/api/v1/services",
-                                    "desc": "Register + start a new service",
-                                },
-                                {
-                                    "method": "DELETE",
-                                    "path": "/api/v1/services/{name}",
-                                    "desc": "Stop + remove a service",
-                                },
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/run/{task_id}",
-                                    "desc": "Query one-shot task result",
-                                },
-                                {
-                                    "method": "POST",
-                                    "path": "/api/v1/run",
-                                    "desc": "Execute one-shot task immediately",
-                                },
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/task-types",
-                                    "desc": "List available task class names",
-                                },
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/jobs",
-                                    "desc": "List durable jobs + JobRunner thread pool",
-                                },
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/workers",
-                                    "desc": "Worker process pool + JobRunner thread pool",
-                                },
-                                {
-                                    "method": "GET",
-                                    "path": "/api/v1/external/tasks",
-                                    "desc": "List external task leases",
-                                },
-                            ],
-                        },
-                    )
-                elif server_ref._dispatch_extension(self, path):
-                    return
-                else:
-                    self._send_json(404, {"error": "not found", "path": path})
-
-            # ---------------------------------------------------------- POST
-            def do_POST(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-
-                # 🔒 State-changing endpoint — auth + RBAC + approval + audit
-                if not self._guard(path, "POST"):
-                    return
-
-                # 业务扩展路由（自行读取 body）；未命中再走内置路由
-                if server_ref._dispatch_extension(self, path):
-                    return
-
-                # 🆕 配置写入与引擎控制（面板 / 运维脚本共用）
-                if path.startswith("/api/v1/config/tasks/"):
-                    ok, payload = self._read_json()
-                    if not ok:
-                        self._send_json(400, payload)
-                        return
-                    server_ref._handle_config_task_save(
-                        self, path[len("/api/v1/config/tasks/") :], payload
-                    )
-                    return
-                if path in ("/api/v1/engine/stop", "/api/v1/engine/restart"):
-                    server_ref._handle_engine_control(self, path.rsplit("/", 1)[-1])
-                    return
-                if path.startswith("/api/v1/services/") and path.endswith("/restart"):
-                    name = path[len("/api/v1/services/") : -len("/restart")]
-                    server_ref._handle_restart_service(self, name)
-                    return
-
-                # 🆕 外部任务租约：注册 / 心跳 / 控制指令（body 均可选，自行读取）
-                if path == "/api/v1/external/tasks":
-                    ok, payload = self._read_json()
-                    if not ok:
-                        self._send_json(400, payload)
-                        return
-                    server_ref._handle_external_register(self, payload)
-                    return
-                if path.startswith("/api/v1/external/tasks/"):
-                    rest = path[len("/api/v1/external/tasks/") :]
-                    if rest.endswith("/heartbeat"):
-                        ok, payload = self._read_json_optional()
-                        if not ok:
-                            self._send_json(400, payload)
-                            return
-                        server_ref._handle_external_heartbeat(
-                            self, rest[: -len("/heartbeat")], payload
-                        )
-                        return
-                    if "/commands/" in rest and rest.endswith("/ack"):
-                        task_id, command_id = rest[: -len("/ack")].split(
-                            "/commands/", 1
-                        )
-                        ok, payload = self._read_json()
-                        if not ok:
-                            self._send_json(400, payload)
-                            return
-                        server_ref._handle_external_command_ack(
-                            self, task_id, command_id, payload
-                        )
-                        return
-                    for suffix, command in (
-                        ("/pause", "pause"),
-                        ("/resume", "resume"),
-                        ("/terminate", "stop"),
-                        ("/stop", "stop"),
-                    ):
-                        if rest.endswith(suffix):
-                            ok, payload = self._read_json_optional()
-                            if not ok:
-                                self._send_json(400, payload)
-                                return
-                            server_ref._handle_external_control(
-                                self, rest[: -len(suffix)], command, payload
-                            )
-                            return
-
-                # 🆕 POST /api/v1/services/{name}/pause|resume|terminate 允许空 body
-                #    先处理这些路由（不需要 JSON body）
-                if path.startswith("/api/v1/services/"):
-                    rest = path[len("/api/v1/services/") :]
-                    # 协调模式：pause/resume 仅作用于本机实例；terminate 写全局 stopped
-                    if server_ref._coordination:
-                        for _act in ("/terminate", "/pause", "/resume"):
-                            if rest.endswith(_act):
-                                _name = rest[: -len(_act)]
-                                if _act == "/terminate":
-                                    server_ref._handle_delete_service_coord(self, _name)
-                                    return
-                                _agent = server_ref._agent
-                                if _agent is None:
-                                    self._send_json(
-                                        501,
-                                        {
-                                            "error": "agent not available on this instance"
-                                        },
-                                    )
-                                    return
-                                _ok = (
-                                    _agent.pause_task(_name)
-                                    if _act == "/pause"
-                                    else _agent.resume_task(_name)
-                                )
-                                if not _ok:
-                                    self._send_json(
-                                        404,
-                                        {
-                                            "error": "task not running on this instance",
-                                            "name": _name,
-                                            "hint": "it may be assigned to another instance; check GET /api/v1/services/{name}",
-                                        },
-                                    )
-                                else:
-                                    self._send_json(
-                                        200,
-                                        {
-                                            "status": "paused"
-                                            if _act == "/pause"
-                                            else "running",
-                                            "name": _name,
-                                            "instance_id": server_ref._instance_id,
-                                        },
-                                    )
-                                return
-                    if rest.endswith("/pause"):
-                        name = rest[: -len("/pause")]
-                        svc = server_ref._find_service(name)
-                        if svc is None:
-                            self._send_json(
-                                404, {"error": "service not found", "name": name}
-                            )
-                        else:
-                            svc.pause()
-                            self._send_json(
-                                200,
-                                {
-                                    "status": "paused",
-                                    "name": name,
-                                    "snapshot": svc.snapshot(),
-                                },
-                            )
-                        return
-                    elif rest.endswith("/resume"):
-                        name = rest[: -len("/resume")]
-                        svc = server_ref._find_service(name)
-                        if svc is None:
-                            self._send_json(
-                                404, {"error": "service not found", "name": name}
-                            )
-                        else:
-                            svc.resume()
-                            self._send_json(
-                                200,
-                                {
-                                    "status": "running",
-                                    "name": name,
-                                    "snapshot": svc.snapshot(),
-                                },
-                            )
-                        return
-                    elif rest.endswith("/terminate"):
-                        name = rest[: -len("/terminate")]
-                        svc = server_ref._find_service(name)
-                        if svc is None:
-                            self._send_json(
-                                404, {"error": "service not found", "name": name}
-                            )
-                            return
-                        # 先停止并确认线程真正退出，再摘表：stop 超时后旧线程仍在跑，
-                        # 不能返回 terminated 让运维误以为交易/任务已停，也不能隐藏它。
-                        svc.stop()
-                        if svc.alive:
-                            self._send_json(
-                                409,
-                                {
-                                    "error": "service still running after stop timeout",
-                                    "name": name,
-                                    "alive": True,
-                                    "status": "stop_timeout",
-                                },
-                            )
-                            return
-                        with server_ref._list_lock:  # AF-01 fix
-                            if svc in server_ref._services:
-                                server_ref._services.remove(svc)
-                        self._send_json(200, {"status": "terminated", "name": name})
-                        return
-
-                # POST /api/v1/discover → 立即扫描任务目录（无需 body）
-                if path == "/api/v1/discover":
-                    if server_ref._registry is None:
-                        self._send_json(501, {"error": "hot registry not enabled"})
-                    else:
-                        diff = server_ref._registry.refresh()
-                        self._send_json(
-                            200,
-                            {
-                                "status": "ok",
-                                "diff": diff,
-                                "stats": server_ref._registry.stats(),
-                            },
-                        )
-                    return
-
-                # 其余 POST 路由：body 可选（空 body 视为 {}，字段校验在各分支内）
-                # 动作类端点（jobs/{id}/retry、services/{name}/pause 等）本来就没有 body，
-                # 一律要求非空会把这些合法调用误判成 400。
-                ok, payload = self._read_json_optional()
-                if not ok:
-                    self._send_json(400, payload)
-                    return
-
-                # POST /api/v1/services → 动态注册
-                if path == "/api/v1/services":
-                    try:
-                        server_ref._handle_create_service(self, payload)
-                    except ValueError as exc:
-                        # 统一把 ValueError 转 400，而不是让 stdlib 直接断连
-                        err_msg = str(exc)
-                        if "already registered" in err_msg.lower():
-                            self._send_json(
-                                409,
-                                {
-                                    "error": "task_id conflict",
-                                    "detail": err_msg,
-                                    "hint": "provide a unique task_id or use POST /api/v1/run",
-                                },
-                            )
-                        else:
-                            self._send_json(
-                                400,
-                                {
-                                    "error": "invalid field value",
-                                    "detail": err_msg,
-                                    "hint": "check replicas/generation/isolation/range values",
-                                },
-                            )
-                    return
-
-                # POST /api/v1/run → 一次性执行
-                elif path == "/api/v1/run":
-                    try:
-                        server_ref._handle_run_once(self, payload)
-                    except ValueError as exc:
-                        self._send_json(
-                            400,
-                            {
-                                "error": "invalid field value",
-                                "detail": str(exc),
-                            },
-                        )
-                    return
-
-                # POST /api/v1/jobs/{id}/retry   → 死信重新入队
-                # POST /api/v1/jobs/{id}/priority → 调整待执行任务优先级
-                elif path.startswith("/api/v1/jobs/"):
-                    if server_ref._job_store is None:
-                        self._send_json(404, {"error": "job queue not enabled"})
-                        return
-                    rest = path[len("/api/v1/jobs/") :]
-                    if rest.endswith("/retry"):
-                        job_id = rest[: -len("/retry")]
-                        if not job_id:
-                            self._send_json(400, {"error": "job id required"})
-                            return
-                        if not server_ref._job_store.requeue(job_id):
-                            self._send_json(
-                                409,
-                                {
-                                    "error": "job is not in dead state",
-                                    "task_id": job_id,
-                                },
-                            )
-                            return
-                        if server_ref._job_runner is not None:
-                            server_ref._job_runner.wake()
-                        self._send_json(
-                            200,
-                            {
-                                "task_id": job_id,
-                                "status": "pending",
-                                "requeued": True,
-                            },
-                        )
-                        return
-                    if rest.endswith("/priority"):
-                        job_id = rest[: -len("/priority")]
-                        if not job_id:
-                            self._send_json(400, {"error": "job id required"})
-                            return
-                        try:
-                            level, priority = _resolve_task_level(
-                                payload, required=True
-                            )
-                        except ValueError as exc:
-                            self._send_json(400, {"error": str(exc)})
-                            return
-                        if not server_ref._job_store.reprioritize(
-                            job_id, priority, level=level
-                        ):
-                            self._send_json(
-                                409,
-                                {
-                                    "error": "job is not pending",
-                                    "task_id": job_id,
-                                },
-                            )
-                            return
-                        if server_ref._job_runner is not None:
-                            server_ref._job_runner.wake()
-                        self._send_json(
-                            200,
-                            {
-                                "task_id": job_id,
-                                "status": "pending",
-                                "level": level,
-                                "priority": priority,
-                                "updated": True,
-                            },
-                        )
-                        return
-                    self._send_json(404, {"error": "not found", "path": path})
-                    return
-
-                else:
-                    self._send_json(404, {"error": "not found", "path": path})
-
-            # ---------------------------------------------------------- DELETE
-            def do_DELETE(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-
-                # 🔒 State-changing endpoint — auth + RBAC + approval + audit
-                if not self._guard(path, "DELETE"):
-                    return
-
-                if path.startswith("/api/v1/external/tasks/"):
-                    task_id = path[len("/api/v1/external/tasks/") :]
-                    server_ref._handle_external_delete(self, task_id)
-                elif path.startswith("/api/v1/config/tasks/"):
-                    name = path[len("/api/v1/config/tasks/") :]
-                    server_ref._handle_config_task_delete(self, name)
-                elif path.startswith("/api/v1/services/"):
-                    name = path[len("/api/v1/services/") :]
-                    server_ref._handle_delete_service(self, name)
-                elif server_ref._dispatch_extension(self, path):
-                    return
-                else:
-                    self._send_json(404, {"error": "not found"})
-
         # 创建 HTTP Server（带并发预算与读超时）
         try:
             self._httpd = BoundedThreadingHTTPServer(
                 (host, port),
-                _Handler,
+                APIHandler,
                 max_concurrent_requests=self._max_concurrent_requests,
                 max_connections_per_second=self._max_connections_per_second,
                 total_request_timeout_seconds=self._total_request_timeout_seconds,
@@ -1279,8 +387,74 @@ class APIServer:
             logger.warning("APIServer bind %s:%s failed: %s", host, port, exc)
             self._httpd = None
             return
+        self._httpd.api_server = self
         self._actual_port = self._httpd.server_address[1]
         self._thread = None
+
+    @staticmethod
+    def _validate_limits(
+        *,
+        max_concurrent_requests: int,
+        max_connections_per_second: float | None,
+        total_request_timeout_seconds: float | None,
+        auth_failure_limit: int,
+        auth_failure_window_seconds: float,
+        auth_lockout_seconds: float,
+        read_timeout_seconds: float,
+        max_pending_runs: int,
+    ) -> None:
+        if (
+            isinstance(max_concurrent_requests, bool)
+            or not isinstance(max_concurrent_requests, int)
+            or max_concurrent_requests < 1
+        ):
+            raise ValueError(
+                f"max_concurrent_requests must be a positive int, got {max_concurrent_requests!r}"
+            )
+        if max_connections_per_second is not None and (
+            isinstance(max_connections_per_second, bool)
+            or not isinstance(max_connections_per_second, (int, float))
+            or max_connections_per_second <= 0
+        ):
+            raise ValueError(
+                "max_connections_per_second must be > 0 or None, "
+                f"got {max_connections_per_second!r}"
+            )
+        if total_request_timeout_seconds is not None and (
+            isinstance(total_request_timeout_seconds, bool)
+            or not isinstance(total_request_timeout_seconds, (int, float))
+            or total_request_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "total_request_timeout_seconds must be > 0 or None, "
+                f"got {total_request_timeout_seconds!r}"
+            )
+        if (
+            isinstance(auth_failure_limit, bool)
+            or not isinstance(auth_failure_limit, int)
+            or auth_failure_limit < 1
+        ):
+            raise ValueError(
+                f"auth_failure_limit must be a positive int, got {auth_failure_limit!r}"
+            )
+        for name, value in (
+            ("read_timeout_seconds", read_timeout_seconds),
+            ("auth_failure_window_seconds", auth_failure_window_seconds),
+            ("auth_lockout_seconds", auth_lockout_seconds),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be > 0, got {value!r}")
+        # M-4：一次性执行的待处理上限（有界队列 + 拒绝策略），写错直接拒绝启动
+        if isinstance(max_pending_runs, bool) or not isinstance(max_pending_runs, int):
+            raise ValueError(
+                f"max_pending_runs must be an int, got {max_pending_runs!r}"
+            )
+        if max_pending_runs < 1:
+            raise ValueError(f"max_pending_runs must be >= 1, got {max_pending_runs}")
 
     # ==================================================================
     # 外部接口
@@ -1359,10 +533,8 @@ class APIServer:
         self._mark_unfinished_as_error("server shutting down")
         # ThreadingHTTPServer.shutdown() 必须在 serve_forever 运行时才返回 —— 未 start 时跳过
         if self._httpd is not None and self._thread is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._httpd.shutdown()
-            except Exception:
-                pass
             self._httpd.server_close()
             self._httpd = None
 
@@ -1381,10 +553,8 @@ class APIServer:
     def _on_future_done(self, future: Future) -> None:
         with self._inflight_lock:
             self._futures.discard(future)
-        try:
+        with contextlib.suppress(ValueError):
             self._run_slots.release()
-        except ValueError:
-            pass  # 已释放（例如提交失败手工释放过）
 
     def _mark_unfinished_as_error(self, reason: str) -> None:
         """M-2：停机时把仍未完成的一次性任务标记为 error，避免永久 pending。"""

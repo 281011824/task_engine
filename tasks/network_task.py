@@ -48,9 +48,11 @@ class NetworkTask(ThreadService):
         request_timeout: float = 2.0,
         simulate_flake: bool = True,
         flake_probability: float = 0.3,
+        rng: random.Random | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self._rng = rng if rng is not None else random.Random()
         # 默认用几个稳定的公共端点做示例
         self.urls = [
             validate_fetch_url(url)
@@ -90,7 +92,7 @@ class NetworkTask(ThreadService):
         # 模拟一个"不稳定"的服务，30% 概率让其中一个 URL 失败 — 演示退避
         if (
             self._simulate_flake
-            and random.random() < self._flake_probability
+            and self._rng.random() < self._flake_probability
             and len(self.urls) > 0
         ):
             # 抛异常让引擎的指数退避接管

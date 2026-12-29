@@ -8,7 +8,7 @@ target-version = "py310"
 extend-exclude = ["*.md", "scaffold/templates", "messages/*_pb2.py"]
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "B", "C4", "UP"]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "E9", "PLW1510", "SIM105"]
 # 行宽由 ruff format 负责换行；E501 仅剩中文表格/长 URL 等无法自动折行的行，故关闭。
 ignore = ["E501"]
 # 默认正则会放过所有 _ 前缀名，导致 F811/F841 对私有名失效；

@@ -11,6 +11,7 @@ Redis 用例在 Redis 不可用时自动 skip（保持本地纯内存也能跑�
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
@@ -496,14 +497,10 @@ def test_leader_failover_on_dead_instance():
         )
     finally:
         leader.stop()
-        try:
+        with contextlib.suppress(Exception):
             agentA.stop()
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             agentB.stop()
-        except Exception:
-            pass
         store.close()
 
 

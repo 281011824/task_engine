@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -213,10 +214,8 @@ class RedisConsumerTask(ThreadService):
                 socket_timeout=3.0,
             )
             # 确保 Stream + Group 存在（XGROUP CREATE 会在已存在时报错 → ignore）
-            try:
+            with contextlib.suppress(redis.ResponseError):
                 self._redis.xgroup_create(self._stream, self._group, mkstream=True)
-            except redis.ResponseError:
-                pass  # group 已存在
             # 能力预检 fail-closed：Redis 6.0 没有 XAUTOCLAIM，必须显式切到
             # XPENDING+XCLAIM 等价回收路径；两者都不可用则启动失败。
             self._server_version = self._read_server_version()

@@ -389,102 +389,57 @@ class TimedTask(ThreadService):
         self._pending_missed = 0
         self._pending_backfill = []
 
-        # 台账登记：窗口触发才登记；手动触发不登记（避免与窗口 fire_id 冲突）
-        if self._ledger is not None and not is_manual:
-            window_start = fire_id  # fire_id 就是 window_start（ISO 格式）
-            outcome = self._ledger.begin_window(self._task_key, window_start)
-            if outcome == "applied":
-                self.logger.info(
-                    "timed_task: window %s already applied, skipping", window_start
-                )
-                result: dict[str, Any] = {
-                    "mode": "interval" if self._interval is not None else "cron",
-                    "triggered_at": fired_at.isoformat(timespec="seconds"),
-                    "fire_id": fire_id,
-                    "scheduled_at": fire_id,
-                    "trigger_count": self._trigger_count,
-                    "label": self._label,
-                    "missed_windows": 0,
-                    "misfire_policy": self._misfire_policy,
-                    "skipped": True,
-                    "reason": "already_applied",
-                    "next_schedule": (
-                        self._next_fire_at.isoformat(timespec="seconds")
-                        if self._next_fire_at
-                        else None
-                    ),
-                }
-                self.last_result = result
-                return dict(result)
-            if outcome == "skipped":
-                self.logger.info(
-                    "timed_task: window %s already skipped, not re-executing",
-                    window_start,
-                )
-                result = {
-                    "mode": "interval" if self._interval is not None else "cron",
-                    "triggered_at": fired_at.isoformat(timespec="seconds"),
-                    "fire_id": fire_id,
-                    "scheduled_at": fire_id,
-                    "trigger_count": self._trigger_count,
-                    "label": self._label,
-                    "missed_windows": 0,
-                    "misfire_policy": self._misfire_policy,
-                    "skipped": True,
-                    "reason": "already_skipped",
-                    "next_schedule": (
-                        self._next_fire_at.isoformat(timespec="seconds")
-                        if self._next_fire_at
-                        else None
-                    ),
-                }
-                self.last_result = result
-                return dict(result)
+        duplicate = self._duplicate_window_result(fire_id, fired_at, is_manual)
+        if duplicate is not None:
+            self.last_result = duplicate
+            return dict(duplicate)
 
-        # 执行 backfill（如果有）：业务钩子与窗口登记成对执行，失败记 failed
-        backfill_results: list[dict[str, Any]] = []
-        if backfill and self._ledger is not None:
-            for bf_id in backfill:
-                bf_outcome = self._ledger.begin_window(self._task_key, bf_id)
-                if bf_outcome == "new":
-                    self._trigger_count += 1
-                    bf_result = {
-                        "fire_id": bf_id,
-                        "trigger_count": self._trigger_count,
-                        "backfill": True,
-                    }
-                    try:
-                        business_result = self.execute_window(bf_id)
-                    except Exception as exc:
-                        self._ledger.fail_window(
-                            self._task_key, bf_id, f"{type(exc).__name__}: {exc}"
-                        )
-                        raise
-                    if business_result is not None:
-                        bf_result["business_result"] = business_result
-                    self._ledger.complete_window(self._task_key, bf_id, bf_result)
-                    backfill_results.append(bf_result)
-                else:
-                    self.logger.info(
-                        "timed_task: backfill window %s already %s", bf_id, bf_outcome
-                    )
-
+        backfill_results = self._run_backfill(backfill)
         self._last_fire_id = fire_id
         self._trigger_count += 1
+        business_result = self._execute_main_window(fire_id, is_manual)
+        result = self._build_window_result(
+            fired_at, fire_id, missed, business_result, backfill_results
+        )
+        self._complete_ledger_window(fire_id, result, is_manual)
+        self.last_result = result
+        return dict(result)
 
-        # 真实业务执行：在 complete_window 之前；失败落 failed 并上抛
-        if self._ledger is not None and not is_manual:
-            try:
-                business_result = self.execute_window(fire_id)
-            except Exception as exc:
-                self._ledger.fail_window(
-                    self._task_key, fire_id, f"{type(exc).__name__}: {exc}"
-                )
-                raise
-        else:
-            business_result = self.execute_window(fire_id)
+    def _duplicate_window_result(
+        self, fire_id: str, fired_at: datetime, is_manual: bool
+    ) -> dict[str, Any] | None:
+        """台账已记录 applied/skipped 时返回幂等跳过结果；否则返回 None。"""
+        if self._ledger is None or is_manual:
+            return None
+        window_start = fire_id  # fire_id 就是 window_start（ISO 格式）
+        outcome = self._ledger.begin_window(self._task_key, window_start)
+        if outcome == "applied":
+            self.logger.info(
+                "timed_task: window %s already applied, skipping", window_start
+            )
+            return self._window_base_result(
+                fired_at, fire_id, 0, skipped=True, reason="already_applied"
+            )
+        if outcome == "skipped":
+            self.logger.info(
+                "timed_task: window %s already skipped, not re-executing",
+                window_start,
+            )
+            return self._window_base_result(
+                fired_at, fire_id, 0, skipped=True, reason="already_skipped"
+            )
+        return None
 
-        result = {
+    def _window_base_result(
+        self,
+        fired_at: datetime,
+        fire_id: str,
+        missed: int,
+        *,
+        skipped: bool = False,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
             "mode": "interval" if self._interval is not None else "cron",
             "triggered_at": fired_at.isoformat(timespec="seconds"),
             "fire_id": fire_id,
@@ -493,12 +448,69 @@ class TimedTask(ThreadService):
             "label": self._label,
             "missed_windows": missed,
             "misfire_policy": self._misfire_policy,
-            "next_schedule": (
-                self._next_fire_at.isoformat(timespec="seconds")
-                if self._next_fire_at
-                else None
-            ),
         }
+        if skipped:
+            result["skipped"] = True
+            result["reason"] = reason
+        result["next_schedule"] = (
+            self._next_fire_at.isoformat(timespec="seconds")
+            if self._next_fire_at
+            else None
+        )
+        return result
+
+    def _run_backfill(self, backfill: list[str]) -> list[dict[str, Any]]:
+        """执行 backfill：业务钩子与窗口登记成对执行，失败记 failed。"""
+        backfill_results: list[dict[str, Any]] = []
+        if not backfill or self._ledger is None:
+            return backfill_results
+        for bf_id in backfill:
+            bf_outcome = self._ledger.begin_window(self._task_key, bf_id)
+            if bf_outcome == "new":
+                self._trigger_count += 1
+                bf_result: dict[str, Any] = {
+                    "fire_id": bf_id,
+                    "trigger_count": self._trigger_count,
+                    "backfill": True,
+                }
+                try:
+                    business_result = self.execute_window(bf_id)
+                except Exception as exc:
+                    self._ledger.fail_window(
+                        self._task_key, bf_id, f"{type(exc).__name__}: {exc}"
+                    )
+                    raise
+                if business_result is not None:
+                    bf_result["business_result"] = business_result
+                self._ledger.complete_window(self._task_key, bf_id, bf_result)
+                backfill_results.append(bf_result)
+            else:
+                self.logger.info(
+                    "timed_task: backfill window %s already %s", bf_id, bf_outcome
+                )
+        return backfill_results
+
+    def _execute_main_window(self, fire_id: str, is_manual: bool) -> Any:
+        """执行主窗口业务：台账模式先落 failed 并上抛，手动触发不登记。"""
+        if self._ledger is not None and not is_manual:
+            try:
+                return self.execute_window(fire_id)
+            except Exception as exc:
+                self._ledger.fail_window(
+                    self._task_key, fire_id, f"{type(exc).__name__}: {exc}"
+                )
+                raise
+        return self.execute_window(fire_id)
+
+    def _build_window_result(
+        self,
+        fired_at: datetime,
+        fire_id: str,
+        missed: int,
+        business_result: Any,
+        backfill_results: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        result = self._window_base_result(fired_at, fire_id, missed)
         if business_result is not None:
             result["business_result"] = business_result
         if backfill_results:
@@ -510,19 +522,21 @@ class TimedTask(ThreadService):
             result["schedule_type"] = self._schedule
         if self._timezone_name is not None:
             result["timezone"] = self._timezone_name
+        return result
 
-        # 台账确认：先落 applied，再返回结果；手动触发不登记
-        if self._ledger is not None and not is_manual:
-            completed = self._ledger.complete_window(self._task_key, fire_id, result)
-            if not completed:
-                # 窗口记录不存在：begin_window 未正确创建，fail-loud
-                raise RuntimeError(
-                    f"timed_task: complete_window failed for {fire_id} "
-                    "(window record missing after begin_window)"
-                )
-
-        self.last_result = result
-        return dict(result)
+    def _complete_ledger_window(
+        self, fire_id: str, result: dict[str, Any], is_manual: bool
+    ) -> None:
+        """台账确认：先落 applied，再返回结果；手动触发不登记。"""
+        if self._ledger is None or is_manual:
+            return
+        completed = self._ledger.complete_window(self._task_key, fire_id, result)
+        if not completed:
+            # 窗口记录不存在：begin_window 未正确创建，fail-loud
+            raise RuntimeError(
+                f"timed_task: complete_window failed for {fire_id} "
+                "(window record missing after begin_window)"
+            )
 
     # ------------------------------------------------------------ 观测与生命周期
     def idle_seconds(self) -> float:

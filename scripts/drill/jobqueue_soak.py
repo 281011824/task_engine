@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -1471,10 +1472,8 @@ def run_soak(
                         )
                     except Exception:  # noqa: BLE001 - 清理失败保留原始错误
                         cleanup_remaining = -1
-                try:
+                with contextlib.suppress(Exception):  # noqa: BLE001
                     client.close()
-                except Exception:  # noqa: BLE001
-                    pass
             metrics = {}
             executed = time.monotonic() - start
             base_evidence.update(
@@ -1618,10 +1617,8 @@ def run_soak(
             if store is not None:
                 store.close()
             if client is not None:
-                try:
+                with contextlib.suppress(Exception):  # noqa: BLE001 - 关闭失败不覆盖主结果
                     client.close()
-                except Exception:  # noqa: BLE001 - 关闭失败不覆盖主结果
-                    pass
     finally:
         tmpdir.cleanup()
     if samples:
@@ -1925,11 +1922,9 @@ def run_redis_catchup(
             errors_total += 1
             last_error = _sanitize_error(exc, redis_url)
             if client is not None:
-                try:
+                with contextlib.suppress(Exception):  # noqa: BLE001 - 状态探测失败不覆盖原始错误
                     result["pending_after"] = _pending_count(client, stream, group)
                     result["lag_after"] = _group_lag(client, stream, group)
-                except Exception:  # noqa: BLE001 - 状态探测失败不覆盖原始错误
-                    pass
         result["errors_total"] = errors_total
         if last_error:
             result["error"] = last_error
@@ -1942,10 +1937,8 @@ def run_redis_catchup(
                 last_error = last_error or _sanitize_error(exc, redis_url)
                 result["error"] = last_error
                 remaining = -1
-            try:
+            with contextlib.suppress(Exception):  # noqa: BLE001 - 关闭失败不覆盖主结果
                 client.close()
-            except Exception:  # noqa: BLE001 - 关闭失败不覆盖主结果
-                pass
     result["cleanup_removed_keys"] = removed
     result["cleanup_remaining_keys"] = remaining
     result["checks"] = evaluate_redis_catchup(result, catchup_cfg)

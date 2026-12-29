@@ -69,6 +69,7 @@ def run_mypy(target: str = TARGET) -> dict[str, int]:
         cwd=cwd,
         capture_output=True,
         text=True,
+        check=False,
     )
     if proc.returncode not in (0, 1):
         print(proc.stdout or proc.stderr, file=sys.stderr)

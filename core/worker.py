@@ -13,6 +13,7 @@ Worker 子进程承载实际任务线程；两者通过 ``multiprocessing.Pipe``
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import multiprocessing as mp
@@ -184,10 +185,8 @@ class WorkerProcess:
         self._fail_pending("worker stopping")
         conn = self._conn
         if conn is not None:
-            try:
+            with contextlib.suppress(OSError, EOFError):
                 conn.send({"cmd": "shutdown"})
-            except (OSError, EOFError):
-                pass
         proc = self._proc
         if proc is not None:
             proc.join(20.0)
@@ -358,10 +357,8 @@ class WorkerProcess:
         parent_conn, child_conn = self._ctx.Pipe(duplex=True)
         old_conn = self._conn
         if old_conn is not None:
-            try:
+            with contextlib.suppress(OSError):
                 old_conn.close()
-            except OSError:
-                pass
         specs = [dict(spec) for spec in self._specs.values()]
         proc = self._ctx.Process(
             target=_worker_main,
@@ -489,10 +486,8 @@ def _load_class_from_file(file_path: str, class_name: str) -> type[ThreadService
     path = Path(file_path).resolve()
     if not path.is_file():
         raise ValueError(f"task file not found: {path}")
-    # 仅用于从文件路径派生模块别名，非安全用途（unsafe hash 无需安全强度）
-    digest = hashlib.sha1(str(path).encode("utf-8"), usedforsecurity=False).hexdigest()[
-        :12
-    ]
+    # 仅用于从文件路径派生私有模块别名（非安全边界）；统一 sha256 便于审计与扫描
+    digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
     module_name = f"_worker_task_{digest}"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
@@ -546,10 +541,8 @@ def _worker_main(
 
     def send(message: dict[str, Any]) -> None:
         with send_lock:
-            try:
+            with contextlib.suppress(OSError, EOFError):
                 conn.send(message)
-            except (OSError, EOFError):
-                pass
 
     deps = _build_deps()
     services: dict[str, ThreadService] = {}
@@ -729,10 +722,8 @@ def _worker_main(
         except Exception:
             log.exception("worker stop %s failed", name)
     send({"type": "stopped"})
-    try:
+    with contextlib.suppress(OSError):
         conn.close()
-    except OSError:
-        pass
 
 
 def _run_async(send: Any, req_id: str, func: Any, request_id: str = "") -> None:

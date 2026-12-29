@@ -1,6 +1,9 @@
 [Unit]
 Description=task_engine single-node task runtime
 After=network.target
+# 崩溃循环防护：60 秒内最多启动 5 次，避免无限重启打满 CPU/日志
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 # 必须 Type=notify：run.py 在服务全部起来后发 READY=1，并按 WATCHDOG_USEC 喂狗

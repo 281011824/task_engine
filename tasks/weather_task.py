@@ -22,17 +22,21 @@ class WeatherTask(ThreadService):
         city: str = "beijing",
         simulate_flake: bool = True,
         flake_probability: float = 0.3,
+        rng: random.Random | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self._rng = rng if rng is not None else random.Random()
         self.api = weather_api  # 依赖注入（registry 反射匹配同名参数）
+        if self.api is None:
+            self.api = _MockWeatherAPI(rng=self._rng)
         self.city = city
         self._simulate_flake = simulate_flake
         self._flake_probability = flake_probability
 
     def run_once(self):
         # 30% 概率抛异常，演示指数退避
-        if self._simulate_flake and random.random() < self._flake_probability:
+        if self._simulate_flake and self._rng.random() < self._flake_probability:
             raise RuntimeError(f"weather api timeout for {self.city}")
 
         temp = self.api.fetch(self.city)
@@ -46,5 +50,8 @@ class WeatherTask(ThreadService):
 class _MockWeatherAPI:
     """模拟的外部 API（实际项目里换成真 HTTP/DB 调用）。"""
 
+    def __init__(self, rng: random.Random | None = None) -> None:
+        self._rng = rng if rng is not None else random.Random()
+
     def fetch(self, city: str) -> float:
-        return 10 + random.random() * 20
+        return 10 + self._rng.random() * 20

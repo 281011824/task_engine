@@ -45,7 +45,7 @@
   "panel": {
     "enabled": true,
     "refresh_interval": 1.0,
-    "allow_engine_control": true
+    "allow_engine_control": false
   },
   "external": {
     "heartbeat_interval": 5.0,

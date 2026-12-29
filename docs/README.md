@@ -22,6 +22,11 @@ task_engine 文档各有定位，互不替代：
 | `docs/STRUCTURE.md` | `task_engine/docs/` | 目录职责、依赖方向与落位规范 | 要新增文件、判断代码归属的人 |
 | `docs/design-guidelines.md` | `task_engine/docs/` | 长期设计目标与通信/存储开发准则 | 设计新消息链路、选择存储或评审架构的人 |
 | `docs/financial-production-guidance.md` | `task_engine/docs/` | 金融生产 NO-GO 结论、模块边界、整改台账与分批验收 | 架构评审、整改负责人、运维与发布审批人 |
+| `docs/review-queue.md` | `task_engine/docs/` | `CLOSED-PENDING-REVIEW` 逐项人工复核队列（签字栏留空） | 各责任角色复核人 |
+| `docs/observability-and-capacity-template.md` | `task_engine/docs/` | 统一日志字段、12 条告警指标映射与容量规划模板 | 可观测/运维/交易负责人 |
+| `docs/drill-cadence.md` | `task_engine/docs/` | 季度演练计划、证据命名与结论模板（真实演练待外部执行） | 运维/平台/合规 |
+| `docs/dependency-governance.md` | `task_engine/docs/` | 锁/SBOM 巡检、升级回滚与非 POSIX 评估 | 发布/安全/平台 |
+| `docs/external-evidence-plan.md` | `task_engine/docs/` | M12 外部取证 E1–E9 与空白检查单（`BLOCKED-EXTERNAL`） | 平台/基础设施/合规/安全/业务负责人 |
 
 **读取建议**：先看 `docs/architecture.html` 建立脑图 → 再读本文档深入细节 → 新增文件前查 `docs/STRUCTURE.md` → 需要快速查 API 时翻 `README.md`；接入方直接读 `docs/developer-guide.html`。
 

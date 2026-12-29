@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import uuid
 from typing import Any
@@ -190,185 +191,31 @@ def handle_run_once(server: Any, handler: Any, payload: dict[str, Any]) -> None:
 
     客户端应该 GET /api/v1/run/{task_id} 查结果。
     """
-    service_name = payload.get("service")
-    class_path = payload.get("class")
-    kwargs = payload.get("kwargs") or {}
-    try:
-        level, priority = resolve_task_level(payload)
-    except ValueError as exc:
-        handler._send_json(400, {"error": str(exc)})
+    parsed = _parse_run_request(handler, payload)
+    if parsed is None:
         return
+    service_name, class_path, kwargs, level, priority = parsed
 
-    # 🔒 H-1：kwargs 必须是对象，避免非 dict 结构被 ** 展开
-    if not isinstance(kwargs, dict):
-        handler._send_json(400, {"error": "kwargs must be object"})
-        return
-
-    if not service_name and not class_path:
-        handler._send_json(400, {"error": "need 'service' or 'class'"})
-        return
-
-    # service 语义是"执行已注册实例的 run_once()"，不重建实例；
-    # 需要覆盖参数时走 class 路径，避免 kwargs 被静默忽略。
-    if service_name and kwargs:
-        handler._send_json(
-            400,
-            {
-                "error": "kwargs not supported with 'service'",
-                "hint": "use 'class' for a one-off instance with custom params",
-            },
-        )
-        return
-
-    # 🆕 Phase 3：优先写入持久队列，Manager/Worker 崩溃后可恢复
     if server._job_store is not None:
-        if service_name:
-            if server._find_service(str(service_name)) is None:
-                handler._send_json(
-                    404,
-                    {
-                        "error": "service not found",
-                        "name": service_name,
-                    },
-                )
-                return
-            label = f"service:{service_name}"
-        else:
-            cls = server._load_task_class(str(class_path))
-            if cls is None:
-                handler._send_json(
-                    400,
-                    {
-                        "error": "unknown task class",
-                        "class": class_path,
-                    },
-                )
-                return
-            schema = cls.params_schema
-            if kwargs and schema is not None:
-                try:
-                    build_params(schema, kwargs)
-                except (TypeError, ValueError) as exc:
-                    handler._send_json(
-                        400,
-                        {
-                            "error": "bad kwargs",
-                            "detail": str(exc),
-                        },
-                    )
-                    return
-            label = f"class:{str(class_path).split('.')[-1]}"
-        if server._job_store.pending_count() >= server._max_pending_runs:
-            handler._send_json(
-                429,
-                {
-                    "error": "too many pending tasks",
-                    "limit": server._max_pending_runs,
-                    "retry_after": 1,
-                },
-            )
-            return
-        try:
-            job_id = server._job_store.enqueue(
-                class_path=str(class_path) if class_path else None,
-                service_name=str(service_name) if service_name else None,
-                kwargs=kwargs,
-                label=label,
-                request_id=getattr(handler, "request_id", "") or current_request_id(),
-                max_attempts=server._job_max_attempts,
-                priority=priority,
-                level=level,
-            )
-        except QueueFull as exc:
-            # 容量背压是明确的可重试错误，不能混进 503 "队列不可用"
-            handler._send_json(
-                429,
-                {
-                    "error": "job queue is full",
-                    "pending": exc.pending,
-                    "limit": exc.limit,
-                    "retry_after": 1,
-                },
-            )
-            return
-        except Exception:
-            logger.exception("api: enqueue durable job failed")
-            handler._send_json(503, {"error": "job queue unavailable"})
-            return
-        if server._job_runner is not None:
-            server._job_runner.wake()
-        handler._send_json(
-            202,
-            {
-                "task_id": job_id,
-                "status": "pending",
-                "label": label,
-                "level": level,
-                "priority": priority,
-                "durable": True,
-                "request_id": handler.request_id or current_request_id(),
-                "hint": f"GET /api/v1/run/{job_id} for result",
-            },
+        _handle_durable_run(
+            server,
+            handler,
+            service_name=service_name,
+            class_path=class_path,
+            kwargs=kwargs,
+            level=level,
+            priority=priority,
         )
         return
+
+    resolved = _build_in_memory_target(
+        server, handler, service_name, class_path, kwargs
+    )
+    if resolved is None:
+        return
+    target, label = resolved
 
     task_id = str(uuid.uuid4())
-
-    # 构造目标函数
-    if server._worker is not None:
-        if service_name:
-            if server._find_service(service_name) is None:
-                handler._send_json(
-                    404,
-                    {
-                        "error": "service not found",
-                        "name": service_name,
-                    },
-                )
-                return
-            target = lambda: server._worker.run_service_once(service_name)  # noqa: E731
-            label = f"service:{service_name}"
-        else:
-            class_path_str = class_path or ""
-            cls = server._load_task_class(class_path_str)
-            if cls is None:
-                handler._send_json(
-                    400,
-                    {
-                        "error": "unknown task class",
-                        "class": class_path,
-                    },
-                )
-                return
-            target = lambda: server._worker.run_class_once(class_path_str, kwargs)  # noqa: E731
-            label = f"class:{class_path_str.split('.')[-1]}"
-    elif service_name:
-        svc = server._find_service(service_name)
-        if svc is None:
-            handler._send_json(
-                404, {"error": "service not found", "name": service_name}
-            )
-            return
-        target = svc.execute_once
-        label = f"service:{service_name}"
-    else:
-        class_path_str = class_path or ""
-        cls = server._load_task_class(class_path_str)
-        if cls is None:
-            handler._send_json(
-                400, {"error": "unknown task class", "class": class_path}
-            )
-            return
-        try:
-            temp = cls(**kwargs)
-        except (TypeError, ValueError) as exc:
-            logger.error("api: bad kwargs for %s: %s", class_path, exc)
-            handler._send_json(400, {"error": "bad kwargs", "detail": str(exc)})
-            return
-        target = temp.execute_once
-        label = f"class:{class_path_str.split('.')[-1]}"
-
-    # M-4：有界队列——待处理任务达到上限直接拒绝，避免 Future 无限堆积
     if not server._run_slots.acquire(blocking=False):
         handler._send_json(
             429,
@@ -379,8 +226,228 @@ def handle_run_once(server: Any, handler: Any, payload: dict[str, Any]) -> None:
             },
         )
         return
+    _register_pending_task(server, task_id, label)
+    try:
+        request_id = getattr(handler, "request_id", "") or current_request_id()
+        server._submit_task(task_id, target, label, request_id=request_id)
+    except Exception:
+        with contextlib.suppress(ValueError):
+            server._run_slots.release()
+        with server._task_lock:
+            server._task_results.pop(task_id, None)
+        logger.exception("api: submit task failed")
+        handler._send_json(503, {"error": "executor unavailable"})
+        return
+    handler._send_json(
+        202,
+        {
+            "task_id": task_id,
+            "status": "pending",
+            "label": label,
+            "request_id": handler.request_id or current_request_id(),
+            "hint": f"GET /api/v1/run/{task_id} for result",
+        },
+    )
 
-    # 初始化 task entry
+
+def _parse_run_request(
+    handler: Any, payload: dict[str, Any]
+) -> tuple[str | None, str | None, dict[str, Any], str, int] | None:
+    service_name = payload.get("service")
+    class_path = payload.get("class")
+    kwargs = payload.get("kwargs") or {}
+    try:
+        level, priority = resolve_task_level(payload)
+    except ValueError as exc:
+        handler._send_json(400, {"error": str(exc)})
+        return None
+
+    # 🔒 H-1：kwargs 必须是对象，避免非 dict 结构被 ** 展开
+    if not isinstance(kwargs, dict):
+        handler._send_json(400, {"error": "kwargs must be object"})
+        return None
+    if not service_name and not class_path:
+        handler._send_json(400, {"error": "need 'service' or 'class'"})
+        return None
+    if not service_name:
+        if not isinstance(class_path, str) or not class_path.strip():
+            handler._send_json(
+                400,
+                {
+                    "error": "invalid class_path",
+                    "hint": "'class' must be a non-empty string",
+                },
+            )
+            return None
+        class_path = class_path.strip()
+    # service 语义是"执行已注册实例的 run_once()"，不重建实例；
+    # 需要覆盖参数时走 class 路径，避免 kwargs 被静默忽略。
+    if service_name and kwargs:
+        handler._send_json(
+            400,
+            {
+                "error": "kwargs not supported with 'service'",
+                "hint": "use 'class' for a one-off instance with custom params",
+            },
+        )
+        return None
+    return (
+        str(service_name) if service_name else None,
+        str(class_path) if class_path else None,
+        kwargs,
+        level,
+        priority,
+    )
+
+
+def _handle_durable_run(
+    server: Any,
+    handler: Any,
+    *,
+    service_name: str | None,
+    class_path: str | None,
+    kwargs: dict[str, Any],
+    level: str,
+    priority: int,
+) -> None:
+    label = _resolve_durable_label(server, handler, service_name, class_path, kwargs)
+    if label is None:
+        return
+    if server._job_store.pending_count() >= server._max_pending_runs:
+        handler._send_json(
+            429,
+            {
+                "error": "too many pending tasks",
+                "limit": server._max_pending_runs,
+                "retry_after": 1,
+            },
+        )
+        return
+    try:
+        job_id = server._job_store.enqueue(
+            class_path=class_path,
+            service_name=service_name,
+            kwargs=kwargs,
+            label=label,
+            request_id=getattr(handler, "request_id", "") or current_request_id(),
+            max_attempts=server._job_max_attempts,
+            priority=priority,
+            level=level,
+        )
+    except QueueFull as exc:
+        # 容量背压是明确的可重试错误，不能混进 503 "队列不可用"
+        handler._send_json(
+            429,
+            {
+                "error": "job queue is full",
+                "pending": exc.pending,
+                "limit": exc.limit,
+                "retry_after": 1,
+            },
+        )
+        return
+    except Exception:
+        logger.exception("api: enqueue durable job failed")
+        handler._send_json(503, {"error": "job queue unavailable"})
+        return
+    if server._job_runner is not None:
+        server._job_runner.wake()
+    handler._send_json(
+        202,
+        {
+            "task_id": job_id,
+            "status": "pending",
+            "label": label,
+            "level": level,
+            "priority": priority,
+            "durable": True,
+            "request_id": handler.request_id or current_request_id(),
+            "hint": f"GET /api/v1/run/{job_id} for result",
+        },
+    )
+
+
+def _resolve_durable_label(
+    server: Any,
+    handler: Any,
+    service_name: str | None,
+    class_path: str | None,
+    kwargs: dict[str, Any],
+) -> str | None:
+    if service_name:
+        if server._find_service(service_name) is None:
+            handler._send_json(
+                404,
+                {"error": "service not found", "name": service_name},
+            )
+            return None
+        return f"service:{service_name}"
+    cls = server._load_task_class(str(class_path))
+    if cls is None:
+        handler._send_json(
+            400,
+            {"error": "unknown task class", "class": class_path},
+        )
+        return None
+    schema = cls.params_schema
+    if kwargs and schema is not None:
+        try:
+            build_params(schema, kwargs)
+        except (TypeError, ValueError) as exc:
+            handler._send_json(400, {"error": "bad kwargs", "detail": str(exc)})
+            return None
+    return f"class:{str(class_path).split('.')[-1]}"
+
+
+def _build_in_memory_target(
+    server: Any,
+    handler: Any,
+    service_name: str | None,
+    class_path: str | None,
+    kwargs: dict[str, Any],
+) -> tuple[Any, str] | None:
+    if server._worker is not None:
+        if service_name:
+            if server._find_service(service_name) is None:
+                handler._send_json(
+                    404, {"error": "service not found", "name": service_name}
+                )
+                return None
+            target = lambda: server._worker.run_service_once(service_name)  # noqa: E731
+            return target, f"service:{service_name}"
+        class_path_str = str(class_path)
+        cls = server._load_task_class(class_path_str)
+        if cls is None:
+            handler._send_json(
+                400,
+                {"error": "unknown task class", "class": class_path},
+            )
+            return None
+        target = lambda: server._worker.run_class_once(class_path_str, kwargs)  # noqa: E731
+        return target, f"class:{class_path_str.split('.')[-1]}"
+    if service_name:
+        svc = server._find_service(service_name)
+        if svc is None:
+            handler._send_json(
+                404, {"error": "service not found", "name": service_name}
+            )
+            return None
+        return svc.execute_once, f"service:{service_name}"
+    class_path_str = class_path or ""
+    cls = server._load_task_class(class_path_str)
+    if cls is None:
+        handler._send_json(400, {"error": "unknown task class", "class": class_path})
+        return None
+    try:
+        temp = cls(**kwargs)
+    except (TypeError, ValueError) as exc:
+        logger.error("api: bad kwargs for %s: %s", class_path, exc)
+        handler._send_json(400, {"error": "bad kwargs", "detail": str(exc)})
+        return None
+    return temp.execute_once, f"class:{class_path_str.split('.')[-1]}"
+
+
+def _register_pending_task(server: Any, task_id: str, label: str) -> None:
     with server._task_lock:
         server._cleanup_task_results()  # AF-02 fix: 写入前检查上限
         now_iso = utc_ms_now()
@@ -396,29 +463,3 @@ def handle_run_once(server: Any, handler: Any, payload: dict[str, Any]) -> None:
             "heartbeat_at": now_iso,
             "finished_at": None,
         }
-
-    # 异步执行（M-2：由 _submit_task 统一登记 future + 释放槽位）
-    try:
-        request_id = getattr(handler, "request_id", "") or current_request_id()
-        server._submit_task(task_id, target, label, request_id=request_id)
-    except Exception:
-        try:
-            server._run_slots.release()
-        except ValueError:
-            pass
-        with server._task_lock:
-            server._task_results.pop(task_id, None)
-        logger.exception("api: submit task failed")
-        handler._send_json(503, {"error": "executor unavailable"})
-        return
-
-    handler._send_json(
-        202,
-        {
-            "task_id": task_id,
-            "status": "pending",
-            "label": label,
-            "request_id": handler.request_id or current_request_id(),
-            "hint": f"GET /api/v1/run/{task_id} for result",
-        },
-    )

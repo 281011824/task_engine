@@ -292,9 +292,41 @@ def validate_manifest(manifest: Any) -> list[str]:
         return problems
     workload = workloads[0]
     kind = str(workload.get("kind"))
+    annotations, spec, replicas = _validate_workload_metadata(workload, kind, problems)
+    selector_labels = _validate_selector_and_pod_labels(spec, problems)
+
+    template = _as_dict(spec.get("template"))
+    pod_labels = _as_dict(_as_dict(template.get("metadata")).get("labels"))
+    pod_spec = _as_dict(template.get("spec"))
+    _validate_pod_spreading(pod_spec, pod_labels, problems)
+    volume_list, config_map_refs = _validate_pod_security_and_volumes(
+        pod_spec, problems
+    )
+    container = _select_container(pod_spec, problems)
+    if container is None:
+        return problems
+    env_map, container_digest = _validate_container(container, annotations, problems)
+    _validate_statefulset_claims(kind, spec, container, problems)
+    if container_digest is None and "task-engine/image-digest" not in annotations:
+        problems.append("缺少 task-engine/image-digest 注解")
+    _validate_services(items, kind, selector_labels, spec, problems)
+    _validate_pdb(items, pod_labels, replicas, problems)
+    _validate_config_maps(
+        items,
+        volume_list,
+        config_map_refs,
+        container,
+        env_map,
+        problems,
+    )
+    return problems
+
+
+def _validate_workload_metadata(
+    workload: dict[str, Any], kind: str, problems: list[str]
+) -> tuple[dict[str, Any], dict[str, Any], int | None]:
     if workload.get("apiVersion") != "apps/v1":
         problems.append(f"{kind} apiVersion 必须为 apps/v1")
-
     meta = _as_dict(workload.get("metadata"))
     name = meta.get("name")
     namespace = meta.get("namespace")
@@ -309,79 +341,95 @@ def validate_manifest(manifest: Any) -> list[str]:
     spec = _as_dict(workload.get("spec"))
     replicas = _int_value(spec.get("replicas"), "spec.replicas", problems, minimum=2)
     if kind == "StatefulSet":
-        _int_value(
-            spec.get("minReadySeconds"), "spec.minReadySeconds", problems, minimum=1
-        )
-        _int_value(
-            spec.get("revisionHistoryLimit"),
-            "spec.revisionHistoryLimit",
-            problems,
-            minimum=2,
-        )
-        service_name = spec.get("serviceName")
-        if not isinstance(service_name, str) or not service_name:
-            problems.append("StatefulSet 必须设置非空 spec.serviceName")
-        update = _as_dict(spec.get("updateStrategy"))
-        if update.get("type") != "RollingUpdate":
-            problems.append("StatefulSet updateStrategy.type 必须为 RollingUpdate")
-        rolling = _as_dict(update.get("rollingUpdate"))
-        if "maxUnavailable" not in rolling:
-            problems.append(
-                "StatefulSet 缺少 updateStrategy.rollingUpdate.maxUnavailable"
-            )
-        else:
-            _concurrency_value(
-                rolling.get("maxUnavailable"),
-                "statefulset maxUnavailable",
-                problems,
-                replicas=replicas,
-                allow_zero=False,
-            )
-        if "partition" not in rolling:
-            problems.append("StatefulSet 缺少 updateStrategy.rollingUpdate.partition")
+        _validate_statefulset_update_policy(spec, replicas, problems)
     else:
-        progress = spec.get("progressDeadlineSeconds")
-        if isinstance(progress, bool) or not isinstance(progress, int) or progress <= 0:
-            problems.append("Deployment 必须设置正整数 progressDeadlineSeconds")
-        strategy = _as_dict(spec.get("strategy"))
-        if strategy.get("type") != "RollingUpdate":
-            problems.append("Deployment strategy.type 必须为 RollingUpdate")
-        rolling = _as_dict(strategy.get("rollingUpdate"))
-        if "maxUnavailable" not in rolling:
-            problems.append("Deployment 缺少 strategy.rollingUpdate.maxUnavailable")
-        else:
-            _concurrency_value(
-                rolling.get("maxUnavailable"),
-                "deployment maxUnavailable",
-                problems,
-                replicas=replicas,
-                allow_zero=True,
-            )
-        if "maxSurge" not in rolling:
-            problems.append("Deployment 缺少 strategy.rollingUpdate.maxSurge")
-        else:
-            _concurrency_value(
-                rolling.get("maxSurge"),
-                "deployment maxSurge",
-                problems,
-                replicas=None,
-                allow_zero=False,
-            )
+        _validate_deployment_update_policy(spec, replicas, problems)
+    return annotations, spec, replicas
 
+
+def _validate_statefulset_update_policy(
+    spec: dict[str, Any], replicas: int | None, problems: list[str]
+) -> None:
+    _int_value(spec.get("minReadySeconds"), "spec.minReadySeconds", problems, minimum=1)
+    _int_value(
+        spec.get("revisionHistoryLimit"),
+        "spec.revisionHistoryLimit",
+        problems,
+        minimum=2,
+    )
+    service_name = spec.get("serviceName")
+    if not isinstance(service_name, str) or not service_name:
+        problems.append("StatefulSet 必须设置非空 spec.serviceName")
+    update = _as_dict(spec.get("updateStrategy"))
+    if update.get("type") != "RollingUpdate":
+        problems.append("StatefulSet updateStrategy.type 必须为 RollingUpdate")
+    rolling = _as_dict(update.get("rollingUpdate"))
+    if "maxUnavailable" not in rolling:
+        problems.append("StatefulSet 缺少 updateStrategy.rollingUpdate.maxUnavailable")
+    else:
+        _concurrency_value(
+            rolling.get("maxUnavailable"),
+            "statefulset maxUnavailable",
+            problems,
+            replicas=replicas,
+            allow_zero=False,
+        )
+    if "partition" not in rolling:
+        problems.append("StatefulSet 缺少 updateStrategy.rollingUpdate.partition")
+
+
+def _validate_deployment_update_policy(
+    spec: dict[str, Any], replicas: int | None, problems: list[str]
+) -> None:
+    progress = spec.get("progressDeadlineSeconds")
+    if isinstance(progress, bool) or not isinstance(progress, int) or progress <= 0:
+        problems.append("Deployment 必须设置正整数 progressDeadlineSeconds")
+    strategy = _as_dict(spec.get("strategy"))
+    if strategy.get("type") != "RollingUpdate":
+        problems.append("Deployment strategy.type 必须为 RollingUpdate")
+    rolling = _as_dict(strategy.get("rollingUpdate"))
+    if "maxUnavailable" not in rolling:
+        problems.append("Deployment 缺少 strategy.rollingUpdate.maxUnavailable")
+    else:
+        _concurrency_value(
+            rolling.get("maxUnavailable"),
+            "deployment maxUnavailable",
+            problems,
+            replicas=replicas,
+            allow_zero=True,
+        )
+    if "maxSurge" not in rolling:
+        problems.append("Deployment 缺少 strategy.rollingUpdate.maxSurge")
+    else:
+        _concurrency_value(
+            rolling.get("maxSurge"),
+            "deployment maxSurge",
+            problems,
+            replicas=None,
+            allow_zero=False,
+        )
+
+
+def _validate_selector_and_pod_labels(
+    spec: dict[str, Any], problems: list[str]
+) -> dict[str, Any]:
     selector = _as_dict(spec.get("selector"))
     selector_labels = _as_dict(selector.get("matchLabels"))
     if not selector_labels:
         problems.append("Workload 缺少 spec.selector.matchLabels")
-
-    template = _as_dict(spec.get("template"))
-    pod_meta = _as_dict(template.get("metadata"))
-    pod_labels = _as_dict(pod_meta.get("labels"))
+    pod_labels = _as_dict(
+        _as_dict(_as_dict(spec.get("template")).get("metadata")).get("labels")
+    )
     if selector_labels and not all(
         pod_labels.get(key) == value for key, value in selector_labels.items()
     ):
         problems.append("template.metadata.labels 与 spec.selector.matchLabels 不一致")
-    pod_spec = _as_dict(template.get("spec"))
+    return selector_labels
 
+
+def _validate_pod_spreading(
+    pod_spec: dict[str, Any], pod_labels: dict[str, Any], problems: list[str]
+) -> None:
     spreads = pod_spec.get("topologySpreadConstraints")
     if not isinstance(spreads, list) or not spreads:
         problems.append("缺少 topologySpreadConstraints（跨可用区/节点打散）")
@@ -433,13 +481,16 @@ def validate_manifest(manifest: Any) -> list[str]:
         if not host_anti_ok:
             problems.append("podAntiAffinity 缺少 hostname 拓扑约束")
 
-    termination = _int_value(
+
+def _validate_pod_security_and_volumes(
+    pod_spec: dict[str, Any], problems: list[str]
+) -> tuple[list[Any], set[str]]:
+    _int_value(
         pod_spec.get("terminationGracePeriodSeconds"),
         "terminationGracePeriodSeconds",
         problems,
         minimum=1,
     )
-    _ = termination
     if pod_spec.get("automountServiceAccountToken") is not False:
         problems.append("必须设置 automountServiceAccountToken: false")
     for forbidden in ("hostNetwork", "hostPID", "hostIPC"):
@@ -460,10 +511,16 @@ def validate_manifest(manifest: Any) -> list[str]:
         config_map_ref = _as_dict(raw.get("configMap"))
         if isinstance(config_map_ref.get("name"), str):
             config_map_refs.add(str(config_map_ref["name"]))
+    return volume_list, config_map_refs
 
+
+def _select_container(
+    pod_spec: dict[str, Any], problems: list[str]
+) -> dict[str, Any] | None:
     containers = pod_spec.get("containers")
     if not isinstance(containers, list) or not containers:
-        return problems + ["Pod 缺少 containers"]
+        problems.append("Pod 缺少 containers")
+        return None
     container: dict[str, Any] = {}
     for raw in containers:
         if isinstance(raw, dict) and raw.get("name") == "task-engine":
@@ -474,8 +531,14 @@ def validate_manifest(manifest: Any) -> list[str]:
         if isinstance(first, dict):
             container = first
     if not container:
-        return problems + ["Pod containers[0] 类型非法"]
+        problems.append("Pod containers[0] 类型非法")
+        return None
+    return container
 
+
+def _validate_container(
+    container: dict[str, Any], annotations: dict[str, Any], problems: list[str]
+) -> tuple[dict[str, dict[str, Any]], str | None]:
     port_names: dict[str, int] = {}
     ports = container.get("ports")
     if isinstance(ports, list):
@@ -508,6 +571,15 @@ def validate_manifest(manifest: Any) -> list[str]:
         required=False,
     )
 
+    _validate_container_security(container, problems)
+    container_digest = _validate_container_image(container, annotations, problems)
+    env_map = _validate_container_env(container, problems)
+    return env_map, container_digest
+
+
+def _validate_container_security(
+    container: dict[str, Any], problems: list[str]
+) -> None:
     container_security = _as_dict(container.get("securityContext"))
     if container_security.get("allowPrivilegeEscalation") is not False:
         problems.append("容器 securityContext.allowPrivilegeEscalation 必须为 false")
@@ -517,6 +589,10 @@ def validate_manifest(manifest: Any) -> list[str]:
     if not isinstance(drop_caps, list) or "ALL" not in drop_caps:
         problems.append("容器 capabilities.drop 必须包含 ALL")
 
+
+def _validate_container_image(
+    container: dict[str, Any], annotations: dict[str, Any], problems: list[str]
+) -> str | None:
     image = container.get("image")
     container_digest: str | None = None
     if not isinstance(image, str) or not IMAGE_RE.match(image):
@@ -530,7 +606,12 @@ def validate_manifest(manifest: Any) -> list[str]:
             problems.append(
                 "注解 task-engine/image-digest 必须与容器镜像 digest 一致（代码/镜像摘要绑定）"
             )
+    return container_digest
 
+
+def _validate_container_env(
+    container: dict[str, Any], problems: list[str]
+) -> dict[str, dict[str, Any]]:
     env_entries = container.get("env")
     env_map: dict[str, dict[str, Any]] = {}
     if isinstance(env_entries, list):
@@ -553,62 +634,78 @@ def validate_manifest(manifest: Any) -> list[str]:
         env_map["TASK_ENGINE_AUTH_TOKEN"]
     ):
         problems.append("TASK_ENGINE_AUTH_TOKEN 必须通过 secretKeyRef 注入")
+    return env_map
 
-    if kind == "StatefulSet":
-        claim_templates = spec.get("volumeClaimTemplates")
-        if not isinstance(claim_templates, list) or not claim_templates:
+
+def _validate_statefulset_claims(
+    kind: str,
+    spec: dict[str, Any],
+    container: dict[str, Any],
+    problems: list[str],
+) -> None:
+    if kind != "StatefulSet":
+        return
+    claim_templates = spec.get("volumeClaimTemplates")
+    if not isinstance(claim_templates, list) or not claim_templates:
+        problems.append(
+            "StatefulSet 必须提供 volumeClaimTemplates（每 Pod 本地独立 SQLite PVC）"
+        )
+        return
+    for index, raw in enumerate(claim_templates):
+        if not isinstance(raw, dict):
+            problems.append(f"volumeClaimTemplates[{index}] 必须是 object")
+            continue
+        claim_name = _as_dict(raw.get("metadata")).get("name")
+        if not isinstance(claim_name, str) or not claim_name:
+            problems.append(f"volumeClaimTemplates[{index}] 缺少 metadata.name")
+            continue
+        claim_spec = _as_dict(raw.get("spec"))
+        _validate_claim_access_modes(claim_name, claim_spec, problems)
+        storage_class = claim_spec.get("storageClassName")
+        if (
+            not isinstance(storage_class, str)
+            or not STORAGE_CLASS_RE.match(storage_class)
+            or PLACEHOLDER_RE.search(storage_class)
+        ):
             problems.append(
-                "StatefulSet 必须提供 volumeClaimTemplates（每 Pod 本地独立 SQLite PVC）"
+                f"volumeClaimTemplates[{claim_name}] 必须显式指定可用区感知 storageClassName"
             )
-        else:
-            for index, raw in enumerate(claim_templates):
-                if not isinstance(raw, dict):
-                    problems.append(f"volumeClaimTemplates[{index}] 必须是 object")
-                    continue
-                claim_name = _as_dict(raw.get("metadata")).get("name")
-                if not isinstance(claim_name, str) or not claim_name:
-                    problems.append(f"volumeClaimTemplates[{index}] 缺少 metadata.name")
-                    continue
-                claim_spec = _as_dict(raw.get("spec"))
-                access_modes = claim_spec.get("accessModes")
-                if not isinstance(access_modes, list) or not access_modes:
-                    problems.append(
-                        f"volumeClaimTemplates[{claim_name}] 缺少 accessModes"
-                    )
-                else:
-                    for mode in access_modes:
-                        if mode == "ReadWriteMany":
-                            problems.append(
-                                "SQLite 单写者禁止 ReadWriteMany 共享卷（含 NFS/CIFS）"
-                            )
-                        elif mode not in ("ReadWriteOnce", "ReadWriteOncePod"):
-                            problems.append(
-                                f"不支持的 accessMode: {mode!r}（仅允许 ReadWriteOnce/ReadWriteOncePod）"
-                            )
-                storage_class = claim_spec.get("storageClassName")
-                if (
-                    not isinstance(storage_class, str)
-                    or not STORAGE_CLASS_RE.match(storage_class)
-                    or PLACEHOLDER_RE.search(storage_class)
-                ):
-                    problems.append(
-                        f"volumeClaimTemplates[{claim_name}] 必须显式指定可用区感知 storageClassName"
-                    )
-                storage = _as_dict(
-                    _as_dict(claim_spec.get("resources")).get("requests")
-                ).get("storage")
-                if not isinstance(storage, str) or not STORAGE_RE.match(storage):
-                    problems.append(
-                        f"volumeClaimTemplates[{claim_name}].storage 非法: {storage!r}"
-                    )
-                if not _mount_at(container, claim_name, "/var/lib/task-engine"):
-                    problems.append(
-                        f"必须将 PVC {claim_name} 挂载到 /var/lib/task-engine（单写者本地 SQLite）"
-                    )
+        storage = _as_dict(_as_dict(claim_spec.get("resources")).get("requests")).get(
+            "storage"
+        )
+        if not isinstance(storage, str) or not STORAGE_RE.match(storage):
+            problems.append(
+                f"volumeClaimTemplates[{claim_name}].storage 非法: {storage!r}"
+            )
+        if not _mount_at(container, claim_name, "/var/lib/task-engine"):
+            problems.append(
+                f"必须将 PVC {claim_name} 挂载到 /var/lib/task-engine（单写者本地 SQLite）"
+            )
 
-    if container_digest is None and "task-engine/image-digest" not in annotations:
-        problems.append("缺少 task-engine/image-digest 注解")
 
+def _validate_claim_access_modes(
+    claim_name: str, claim_spec: dict[str, Any], problems: list[str]
+) -> None:
+    access_modes = claim_spec.get("accessModes")
+    if not isinstance(access_modes, list) or not access_modes:
+        problems.append(f"volumeClaimTemplates[{claim_name}] 缺少 accessModes")
+        return
+    for mode in access_modes:
+        if mode == "ReadWriteMany":
+            problems.append("SQLite 单写者禁止 ReadWriteMany 共享卷（含 NFS/CIFS）")
+        elif mode not in ("ReadWriteOnce", "ReadWriteOncePod"):
+            problems.append(
+                f"不支持的 accessMode: {mode!r}（仅允许 ReadWriteOnce/ReadWriteOncePod）"
+            )
+
+
+def _validate_services(
+    items: list[dict[str, Any]],
+    kind: str,
+    selector_labels: dict[str, Any],
+    spec: dict[str, Any],
+    problems: list[str],
+) -> None:
     services = [item for item in items if item.get("kind") == "Service"]
     service_ok = False
     headless_ok = kind != "StatefulSet"
@@ -637,8 +734,14 @@ def validate_manifest(manifest: Any) -> list[str]:
     if kind == "StatefulSet" and not headless_ok:
         problems.append("StatefulSet 需要与 serviceName 匹配的 headless Service")
 
+
+def _validate_pdb(
+    items: list[dict[str, Any]],
+    pod_labels: dict[str, Any],
+    replicas: int | None,
+    problems: list[str],
+) -> None:
     pdbs = [item for item in items if item.get("kind") == "PodDisruptionBudget"]
-    pdb_ok = False
     if not pdbs:
         problems.append("缺少 PodDisruptionBudget（节点排空/自愿驱逐保护）")
     for pdb in pdbs:
@@ -646,53 +749,76 @@ def validate_manifest(manifest: Any) -> list[str]:
         _labels_cover(
             pdb_spec.get("selector"), pod_labels, "PodDisruptionBudget", problems
         )
-        max_unavailable = pdb_spec.get("maxUnavailable")
-        min_available = pdb_spec.get("minAvailable")
-        if max_unavailable is not None:
-            if isinstance(max_unavailable, int) and not isinstance(
-                max_unavailable, bool
-            ):
-                if max_unavailable >= 1:
-                    pdb_ok = True
-                else:
-                    problems.append("PodDisruptionBudget.maxUnavailable 必须 >= 1")
-            elif isinstance(max_unavailable, str) and _valid_percent(max_unavailable):
-                if 1 <= int(max_unavailable[:-1]) <= 99:
-                    pdb_ok = True
-                else:
-                    problems.append(
-                        "PodDisruptionBudget.maxUnavailable 百分比必须为 1-99%"
-                    )
-            else:
-                problems.append("PodDisruptionBudget.maxUnavailable 类型非法")
-        elif min_available is not None:
-            if isinstance(min_available, int) and not isinstance(min_available, bool):
-                if replicas is not None and 1 <= min_available < replicas:
-                    pdb_ok = True
-                else:
-                    problems.append(
-                        "PodDisruptionBudget.minAvailable 必须 >=1 且小于副本数（允许至少一个副本被驱逐）"
-                    )
-            elif isinstance(min_available, str) and _valid_percent(min_available):
-                if 1 <= int(min_available[:-1]) <= 99:
-                    pdb_ok = True
-                else:
-                    problems.append(
-                        "PodDisruptionBudget.minAvailable 百分比必须为 1-99%"
-                    )
-            else:
-                problems.append("PodDisruptionBudget.minAvailable 类型非法")
-        else:
-            problems.append(
-                "PodDisruptionBudget 必须设置 maxUnavailable 或 minAvailable"
-            )
-    if pdbs and not pdb_ok:
-        # 具体原因已逐项记录
-        pass
+        _validate_pdb_availability(pdb_spec, replicas, problems)
 
+
+def _validate_pdb_availability(
+    pdb_spec: dict[str, Any], replicas: int | None, problems: list[str]
+) -> None:
+    max_unavailable = pdb_spec.get("maxUnavailable")
+    min_available = pdb_spec.get("minAvailable")
+    if max_unavailable is not None:
+        if isinstance(max_unavailable, int) and not isinstance(max_unavailable, bool):
+            if max_unavailable < 1:
+                problems.append("PodDisruptionBudget.maxUnavailable 必须 >= 1")
+        elif isinstance(max_unavailable, str) and _valid_percent(max_unavailable):
+            if not 1 <= int(max_unavailable[:-1]) <= 99:
+                problems.append("PodDisruptionBudget.maxUnavailable 百分比必须为 1-99%")
+        else:
+            problems.append("PodDisruptionBudget.maxUnavailable 类型非法")
+    elif min_available is not None:
+        if isinstance(min_available, int) and not isinstance(min_available, bool):
+            if replicas is None or not 1 <= min_available < replicas:
+                problems.append(
+                    "PodDisruptionBudget.minAvailable 必须 >=1 且小于副本数（允许至少一个副本被驱逐）"
+                )
+        elif isinstance(min_available, str) and _valid_percent(min_available):
+            if not 1 <= int(min_available[:-1]) <= 99:
+                problems.append("PodDisruptionBudget.minAvailable 百分比必须为 1-99%")
+        else:
+            problems.append("PodDisruptionBudget.minAvailable 类型非法")
+    else:
+        problems.append("PodDisruptionBudget 必须设置 maxUnavailable 或 minAvailable")
+
+
+def _validate_config_maps(
+    items: list[dict[str, Any]],
+    volume_list: list[Any],
+    config_map_refs: set[str],
+    container: dict[str, Any],
+    env_map: dict[str, dict[str, Any]],
+    problems: list[str],
+) -> None:
     config_maps = [item for item in items if item.get("kind") == "ConfigMap"]
-    engine_config: dict[str, Any] | None = None
-    config_map_name: str | None = None
+    engine_config, config_map_name = _find_engine_config(config_maps, problems)
+    if engine_config is None:
+        problems.append("缺少包含合法 engine.json 的 ConfigMap")
+        return
+    _validate_engine_config(engine_config, env_map, problems)
+    config_map_mounted = False
+    for raw in volume_list:
+        if not isinstance(raw, dict):
+            continue
+        config_map_ref = _as_dict(raw.get("configMap"))
+        vol_name = raw.get("name")
+        if (
+            isinstance(vol_name, str)
+            and config_map_ref.get("name") == config_map_name
+            and _mount_at(
+                container, vol_name, "/var/lib/task-engine/config/engine.json"
+            )
+        ):
+            config_map_mounted = True
+            break
+    if config_map_name is not None and config_map_name not in config_map_refs:
+        problems.append("ConfigMap 未作为卷引用")
+    if not config_map_mounted:
+        problems.append("ConfigMap 必须挂载到 /var/lib/task-engine/config/engine.json")
+
+
+def _find_engine_config(
+    config_maps: list[dict[str, Any]], problems: list[str]
+) -> tuple[dict[str, Any] | None, str | None]:
     for config_map in config_maps:
         data = _as_dict(config_map.get("data"))
         raw_engine = data.get("engine.json")
@@ -704,69 +830,46 @@ def validate_manifest(manifest: Any) -> list[str]:
             problems.append(f"ConfigMap engine.json 不是合法 JSON: {exc}")
             continue
         if isinstance(parsed, dict):
-            engine_config = parsed
             raw_name = _as_dict(config_map.get("metadata")).get("name")
             config_map_name = raw_name if isinstance(raw_name, str) else None
-            break
-    if engine_config is None:
-        problems.append("缺少包含合法 engine.json 的 ConfigMap")
-    else:
-        server = _as_dict(engine_config.get("server"))
-        auth_token = server.get("auth_token")
-        if not isinstance(auth_token, str) or not auth_token.startswith(
-            ("env:", "file:")
-        ):
-            problems.append(
-                "engine.json server.auth_token 必须是 env:/file: 引用（禁止明文）"
-            )
-        coordination = _as_dict(engine_config.get("coordination"))
-        if coordination.get("enabled") is not True:
-            problems.append("多实例多 AZ 模板必须启用 coordination.enabled=true")
-        redis_url = coordination.get("redis_url")
-        if not isinstance(redis_url, str) or not redis_url.startswith(
-            ("env:", "file:")
-        ):
-            problems.append(
-                "engine.json coordination.redis_url 必须是 env:/file: 引用（禁止明文）"
-            )
-        for field_label, raw_ref in (
-            ("auth_token", auth_token),
-            ("redis_url", redis_url),
-        ):
-            if isinstance(raw_ref, str) and raw_ref.startswith("env:"):
-                env_name = raw_ref.split(":", 1)[1].strip()
-                entry = env_map.get(env_name)
-                if entry is None:
-                    problems.append(
-                        f"engine.json {field_label} 引用的环境变量 {env_name} 未在容器 env 中定义"
-                    )
-                elif not _is_secret_ref(entry):
-                    problems.append(
-                        f"engine.json {field_label} 引用的环境变量 {env_name} 必须通过 secretKeyRef 注入"
-                    )
-        config_map_mounted = False
-        for raw in volume_list:
-            if not isinstance(raw, dict):
-                continue
-            config_map_ref = _as_dict(raw.get("configMap"))
-            vol_name = raw.get("name")
-            if (
-                isinstance(vol_name, str)
-                and config_map_ref.get("name") == config_map_name
-                and _mount_at(
-                    container, vol_name, "/var/lib/task-engine/config/engine.json"
-                )
-            ):
-                config_map_mounted = True
-                break
-        if config_map_name and config_map_name not in config_map_refs:
-            problems.append("ConfigMap 未作为卷引用")
-        if not config_map_mounted:
-            problems.append(
-                "ConfigMap 必须挂载到 /var/lib/task-engine/config/engine.json"
-            )
+            return parsed, config_map_name
+    return None, None
 
-    return problems
+
+def _validate_engine_config(
+    engine_config: dict[str, Any],
+    env_map: dict[str, dict[str, Any]],
+    problems: list[str],
+) -> None:
+    server = _as_dict(engine_config.get("server"))
+    auth_token = server.get("auth_token")
+    if not isinstance(auth_token, str) or not auth_token.startswith(("env:", "file:")):
+        problems.append(
+            "engine.json server.auth_token 必须是 env:/file: 引用（禁止明文）"
+        )
+    coordination = _as_dict(engine_config.get("coordination"))
+    if coordination.get("enabled") is not True:
+        problems.append("多实例多 AZ 模板必须启用 coordination.enabled=true")
+    redis_url = coordination.get("redis_url")
+    if not isinstance(redis_url, str) or not redis_url.startswith(("env:", "file:")):
+        problems.append(
+            "engine.json coordination.redis_url 必须是 env:/file: 引用（禁止明文）"
+        )
+    for field_label, raw_ref in (
+        ("auth_token", auth_token),
+        ("redis_url", redis_url),
+    ):
+        if isinstance(raw_ref, str) and raw_ref.startswith("env:"):
+            env_name = raw_ref.split(":", 1)[1].strip()
+            entry = env_map.get(env_name)
+            if entry is None:
+                problems.append(
+                    f"engine.json {field_label} 引用的环境变量 {env_name} 未在容器 env 中定义"
+                )
+            elif not _is_secret_ref(entry):
+                problems.append(
+                    f"engine.json {field_label} 引用的环境变量 {env_name} 必须通过 secretKeyRef 注入"
+                )
 
 
 def _validate_render_inputs(

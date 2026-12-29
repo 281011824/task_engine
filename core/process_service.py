@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
 import logging
@@ -195,10 +196,8 @@ def _child_main(
         cls = _load_task_class(spec)
         svc = cls(**spec.get("kwargs", {}))
     except Exception as exc:
-        try:
+        with contextlib.suppress(Exception):
             conn.send({"type": "fatal", "error": f"{type(exc).__name__}: {exc}"})
-        except Exception:
-            pass
         return
 
     state = {"paused": False}
@@ -241,10 +240,8 @@ def _child_main(
                 if exhausted:
                     message = f"task error budget exhausted: {reason}"
                     logger.error(message)
-                    try:
+                    with contextlib.suppress(Exception):
                         conn.send({"type": "fatal_error", "error": message})
-                    except Exception:
-                        pass
                     raise SystemExit(_ERROR_BUDGET_EXIT_CODE) from None
                 backoff = min(30.0, 2 ** min(consecutive_errors, 5))
                 if _sleep_responsive(conn, state, backoff):
@@ -259,10 +256,8 @@ def _child_main(
         if _sleep_responsive(conn, state, idle):
             break
 
-    try:
+    with contextlib.suppress(Exception):
         conn.send({"type": "stopped", "pid": os.getpid()})
-    except Exception:
-        pass
 
 
 # ======================================================================
