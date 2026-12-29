@@ -1,7 +1,7 @@
 # 后续执行路线图（BATCH-39 收尾后）
 
 > 日期：2026-12-29
-> 前置：BATCH-39 必需开发任务 `M-06/M-08`、`O-01` 已开发/测试/文档收尾完成；R11 15 项调整优化后全量复验 **980 passed / 0 skipped / 238 文件**（详见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`）；主提交 `7c9d654` 已推送 `origin/main`；本轮调整增量待授权提交/重冻结；整体仍 **NO-GO**。
+> 前置：BATCH-39 必需开发任务 `M-06/M-08`、`O-01` 已开发/测试/文档收尾完成；R11 15 项调整优化后全量复验 **985 passed / 0 skipped / 239 文件**（详见 `docs/R11_ADJUSTMENT_PROCESS_RECORD.md`）；主提交 `7c9d654` 已推送 `origin/main`；本轮调整增量待授权提交/重冻结；整体仍 **NO-GO**。
 
 ## 1. 阶段 0：BATCH-39 发布收尾（获得授权后立即执行）
 
@@ -39,7 +39,7 @@
 
 | 任务 | 内容 | 责任人 | 时间节点 | 验收标准 | 建议优化方案 |
 |---|---|---|---|---|---|
-| `P-06` | HTTP 慢连接总请求 deadline/连接速率限制 | 性能/可观测负责人 | 2027-02-05 | 可配置请求总 deadline 提前驱逐释放槽位；连接速率限制；单元+真实 socket 测试且默认 p99 不退化；部署文档默认值 | 在 `BoundedThreadingHTTPServer` 增加请求总预算与令牌桶；先观测后收紧默认阈值，避免误伤健康检查 |
+| `P-06` | HTTP 慢连接总请求 deadline/连接速率限制 | 性能/可观测负责人 | 2027-02-05 | 可配置请求总 deadline 提前驱逐释放槽位；连接速率限制；单元+真实 socket 测试且默认 p99 不退化；部署文档默认值 | **IN PROGRESS（2026-12-29）**：连接速率限制已落地并提交 `8283832`（`BoundedThreadingHTTPServer` token bucket、429、`TASK_ENGINE_HTTP_RATE_LIMIT_PER_SECOND`、真实 socket 测试）；**剩余：慢连接总请求 deadline 驱逐与部署文档默认值** |
 | `F-06` | JobRunner 执行线程硬超时/取消与失败标记 | 核心研发负责人 | 2027-01-27 | 明确长任务路由约束或硬超时/取消语义；超时/取消回归；失败可见、租约不悬挂 | 复用 `BoundedDaemonThreadPool` 增加 per-job deadline/协作取消；长任务迁移隔离进程执行，线程仅做协调 |
 
 ## 4. 横向优化建议（按优先级）
