@@ -28,8 +28,12 @@ class OutboxPublisher:
         *,
         max_batch: int = 50,
     ) -> None:
-        if not 1 <= max_batch <= 500:
-            raise ValueError(f"max_batch must be in [1, 500], got {max_batch}")
+        if (
+            isinstance(max_batch, bool)
+            or not isinstance(max_batch, int)
+            or not 1 <= max_batch <= 500
+        ):
+            raise ValueError(f"max_batch must be an int in [1, 500], got {max_batch!r}")
         self._journal = journal
         self._bus = bus
         self._max_batch = max_batch
@@ -48,7 +52,18 @@ class OutboxPublisher:
         self, *, limit: int | None = None, now: float | None = None
     ) -> dict[str, Any]:
         """尝试发布一批到期 pending 意图，逐条记录成功/失败，绝不静默吞错。"""
-        batch = self._max_batch if limit is None else limit
+        if limit is None:
+            batch = self._max_batch
+        else:
+            if (
+                isinstance(limit, bool)
+                or not isinstance(limit, int)
+                or not 1 <= limit <= self._max_batch
+            ):
+                raise ValueError(
+                    f"limit must be an int in [1, {self._max_batch}], got {limit!r}"
+                )
+            batch = limit
         pending = self._journal.pending_intents(batch, now=now)
         sent = 0
         failed = 0

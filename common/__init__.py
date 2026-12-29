@@ -24,7 +24,12 @@ from task_engine.common.logging_utils import (
     normalize_request_id,
     request_log_context,
 )
-from task_engine.common.process_pool import BoundedProcessPool, ProcessPoolError
+from task_engine.common.process_pool import (
+    BatchError,
+    BatchOutcome,
+    BoundedProcessPool,
+    ProcessPoolError,
+)
 from task_engine.common.queue import (
     LockedQueue,
     QueueClosed,
@@ -52,6 +57,8 @@ from task_engine.common.timeutils import utc_ms_now, utc_now
 __all__ = [
     "REDACTED",
     "SENSITIVE_KEY_PARTS",
+    "BatchError",
+    "BatchOutcome",
     "BoundedDaemonThreadPool",
     "BoundedProcessPool",
     "ContextTextFormatter",

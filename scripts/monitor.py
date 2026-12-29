@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 # scripts/monitor.py → 包根在上两级，两种 cwd 都支持
 _PKG_ROOT = Path(__file__).resolve().parents[2]
@@ -17,8 +18,13 @@ if str(_PKG_ROOT) not in sys.path:
 
 def fetch(path: str, base: str = "http://127.0.0.1:8765") -> dict:
     url = f"{base}{path}"
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return {"error": f"unsupported monitor url: {url}"}
     try:
-        with urllib.request.urlopen(url, timeout=2) as resp:
+        with urllib.request.urlopen(  # nosec B310 - http/https validated above
+            url, timeout=2
+        ) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.URLError as exc:
         return {"error": str(exc)}

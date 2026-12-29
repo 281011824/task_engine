@@ -31,6 +31,11 @@ EXPECTED = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _enable_video_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TASK_ENGINE_ENABLE_VIDEO_SAMPLES", "1")
+
+
 def test_referenced_tasks_are_discovered_in_default_package() -> None:
     names = {item.name for item in discover_services("task_engine.tasks")}
 

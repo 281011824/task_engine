@@ -1,0 +1,24 @@
+{
+  "conclusion_scope": "single-host local microbenchmark; store environment metadata with any capacity claim and re-run before comparing",
+  "environment": {
+    "clock": "time.perf_counter",
+    "cpu_count": 32,
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "python": "3.10.12",
+    "sqlite": "3.37.2"
+  },
+  "parameters": {
+    "journal_mode": "WAL",
+    "ops": 80,
+    "runs": 1
+  },
+  "runs": [
+    {
+      "claim_ops_per_second": 9133.47,
+      "claimed": 80.0,
+      "enqueue_ops_per_second": 6271.85
+    }
+  ],
+  "schema": "task_engine.sqlite_queue_benchmark",
+  "version": 1
+}

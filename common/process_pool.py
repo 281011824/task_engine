@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import multiprocessing
 import threading
+import time
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import CancelledError, Future, ProcessPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 R = TypeVar("R")
@@ -18,6 +21,25 @@ R = TypeVar("R")
 
 class ProcessPoolError(RuntimeError):
     """进程池生命周期/参数错误。"""
+
+
+@dataclass(frozen=True)
+class BatchError:
+    """批处理中的单条失败；索引与原始输入保持可追踪。"""
+
+    index: int
+    item: Any
+    error_type: str
+    error: str
+
+
+@dataclass
+class BatchOutcome(Generic[R]):
+    """``map_collect`` 结果：按输入顺序返回结果/错误，并显式标记是否完整。"""
+
+    results: list[R | None]
+    errors: list[BatchError]
+    complete: bool
 
 
 class BoundedProcessPool(Generic[R]):
@@ -43,6 +65,7 @@ class BoundedProcessPool(Generic[R]):
         self._submitted = 0
         self._completed = 0
         self._failed = 0
+        self._cancelled = 0
         self._last_error: str | None = None
 
     @property
@@ -94,6 +117,55 @@ class BoundedProcessPool(Generic[R]):
         futures = [self.submit(fn, item) for item in iterable]
         return [future.result(timeout=timeout) for future in futures]
 
+    def map_collect(
+        self,
+        fn: Callable[[Any], R],
+        iterable: Iterable[Any],
+        *,
+        timeout: float | None = None,
+    ) -> BatchOutcome[R]:
+        """按输入顺序收集结果与逐项错误；超时则取消未完成任务并标记不完整。"""
+        if timeout is not None and timeout <= 0:
+            raise ValueError(f"timeout must be > 0 or None, got {timeout}")
+        items = list(iterable)
+        futures = [self.submit(fn, item) for item in items]
+        results: list[R | None] = [None] * len(items)
+        errors: list[BatchError] = []
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for index, (item, future) in enumerate(zip(items, futures, strict=True)):
+            remaining = (
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            try:
+                results[index] = future.result(timeout=remaining)
+            except FuturesTimeoutError:
+                for pending in futures[index:]:
+                    pending.cancel()
+                for missing in range(index, len(items)):
+                    errors.append(
+                        BatchError(
+                            missing,
+                            items[missing],
+                            "TimeoutError",
+                            f"batch timed out after {timeout}s",
+                        )
+                    )
+                return BatchOutcome(results=results, errors=errors, complete=False)
+            except CancelledError:
+                errors.append(
+                    BatchError(index, item, "CancelledError", "future cancelled")
+                )
+            except BaseException as exc:
+                errors.append(
+                    BatchError(
+                        index,
+                        item,
+                        type(exc).__name__,
+                        str(exc),
+                    )
+                )
+        return BatchOutcome(results=results, errors=errors, complete=True)
+
     def shutdown(self, *, wait: bool = True, cancel_futures: bool = False) -> None:
         """关闭进程池；可重复调用。"""
         with self._lock:
@@ -114,10 +186,15 @@ class BoundedProcessPool(Generic[R]):
                 "submitted": self._submitted,
                 "completed": self._completed,
                 "failed": self._failed,
+                "cancelled": self._cancelled,
                 "last_error": self._last_error,
             }
 
     def _on_done(self, future: Future[R]) -> None:
+        if future.cancelled():
+            with self._lock:
+                self._cancelled += 1
+            return
         try:
             future.result()
         except BaseException as exc:
@@ -136,4 +213,4 @@ class BoundedProcessPool(Generic[R]):
         self.shutdown(wait=True)
 
 
-__all__ = ["BoundedProcessPool", "ProcessPoolError"]
+__all__ = ["BatchError", "BatchOutcome", "BoundedProcessPool", "ProcessPoolError"]

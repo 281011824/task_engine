@@ -78,12 +78,13 @@ cd $ENGINE
 | 4.5 | 就绪告警 | 停掉一个关键任务（`POST /api/v1/services/<name>/stop`） | `TaskEngineNotReady`（若影响 ready） |
 | 4.6 | request-id 透传 | `curl -si -H 'X-Request-ID: deploy-check-1' 127.0.0.1:8766/api/v1/services`；查最近日志 | 响应头回显 `X-Request-ID: deploy-check-1`；结构化日志含同一 `request_id`、`trace_id`、`method`、`path`、`status`；未带请求头时自动生成 32 位新 ID |
 | 4.7 | 结构化/脱敏日志 | 检查 `/var/log/task-engine/*.log`（默认 JSON 行；环境变量 `TASK_ENGINE_LOG_FORMAT=text` 可切文本） | 每行可 JSON 解析且包含 `asctime/level/logger/request_id/trace_id/message`；`Authorization`/`token`/`password`/cookie 等字段与异常文本已脱敏，不出现明文凭据 |
-| 4.8 | 关键 SLO 告警评审 | 对照 `alerts.yml.example` 第 8–12 条与业务/交易/可观测负责人评审 | 订单流不可用/critical/warning、控制面过载拒绝、认证限速规则已评审并纳入部署清单；`promtool check rules` 通过；告警路由到值班渠道 |
+| 4.8 | 关键 SLO 告警评审 | 对照 `alerts.yml.example` 第 8–12 条与业务/交易/可观测负责人评审 | 订单流不可用/critical/warning、控制面过载拒绝、认证限速规则已评审并纳入部署清单；`python scripts/validate_alerts.py --require-promtool scripts/deploy/alerts.yml.example` 通过；告警路由到值班渠道 |
 
 必配告警（规则文件已给）：`TaskEngineDown`、`TaskEngineNotReady`、`TaskServiceDead`、`TaskQueueBacklog`、
 `TaskDeadLetterGrowing`、`TaskExternalLost`、`TaskWorkerRestarting`、`TaskOrderStreamUnavailable`、
 `TaskOrderStreamCritical`、`TaskOrderStreamWarning`、`TaskControlApiShedding`、`TaskControlAuthThrottled`。
 2026-12-29（BATCH-39/O-01）评审补充：交易订单流三条规则（关键业务 RELIABLE Redis Stream）、控制面过载拒绝与认证失败限速两条规则；阈值按实际业务 SLA 由值班/交易负责人复核，不得放宽后静默处置。
+校验命令：`python scripts/validate_alerts.py scripts/deploy/alerts.yml.example`（本地结构/字段/规则名/表达式前缀）；CI 安装 `promtool` 后必须执行 `python scripts/validate_alerts.py --require-promtool scripts/deploy/alerts.yml.example` 完成官方语法校验，缺少 `promtool` 时 fail-closed，不得伪造通过。
 
 ---
 

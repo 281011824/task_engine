@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import logging
 import os
@@ -22,6 +21,13 @@ import re
 import threading
 import time
 from pathlib import Path
+
+from task_engine.core.platform_locks import (
+    apply_lock_file_mode,
+    lock_exclusive_nonblocking,
+    open_lock_fd,
+    unlock_exclusive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +125,7 @@ class ProcessLease:
             return
         unlock_error: OSError | None = None
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_exclusive(fd)
         except OSError as exc:
             unlock_error = exc
         os.close(fd)
@@ -136,9 +142,9 @@ def acquire(name: str, lease_dir: str | Path | None = None) -> ProcessLease:
     lock_path = directory / lease_filename(name)
     lock_path_str = str(lock_path)
 
-    fd = os.open(lock_path_str, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, _LOCK_FILE_MODE)
+    fd = open_lock_fd(lock_path, _LOCK_FILE_MODE)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_exclusive_nonblocking(fd)
     except OSError as exc:
         _close_fd(fd, lock_path_str)
         if exc.errno not in (errno.EACCES, errno.EAGAIN):
@@ -156,7 +162,7 @@ def acquire(name: str, lease_dir: str | Path | None = None) -> ProcessLease:
         ) from exc
 
     try:
-        os.fchmod(fd, _LOCK_FILE_MODE)
+        apply_lock_file_mode(fd, _LOCK_FILE_MODE)
         metadata = (
             f"pid={os.getpid()} name={name} acquired_at={time.time():.6f}\n"
         ).encode()
@@ -164,7 +170,7 @@ def acquire(name: str, lease_dir: str | Path | None = None) -> ProcessLease:
         os.write(fd, metadata)
     except OSError as exc:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_exclusive(fd)
         except OSError as unlock_exc:
             logger.error(
                 "回滚未完成租约时解锁失败：%s（%s）", lock_path_str, unlock_exc

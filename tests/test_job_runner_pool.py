@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -160,6 +161,62 @@ def test_job_runner_binds_request_id_from_job(tmp_path: Path) -> None:
         assert store.get(job_id)["request_id"] == "req-job-ctx-1"
     finally:
         runner.stop()
+        store.close()
+
+
+def test_job_queue_migrates_legacy_jobs_table_with_request_id(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_jobs.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE jobs (
+                id            TEXT PRIMARY KEY,
+                label         TEXT NOT NULL,
+                class_path    TEXT,
+                service_name  TEXT,
+                kwargs_json   TEXT NOT NULL,
+                status        TEXT NOT NULL,
+                attempts      INTEGER NOT NULL DEFAULT 0,
+                max_attempts  INTEGER NOT NULL DEFAULT 3,
+                available_at  REAL NOT NULL,
+                lease_until   REAL,
+                lease_token   TEXT,
+                created_at    REAL NOT NULL,
+                started_at    REAL,
+                finished_at   REAL,
+                result_json   TEXT,
+                error_type    TEXT,
+                error_text    TEXT
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO jobs
+                (id, label, class_path, kwargs_json, status, available_at, created_at)
+            VALUES ('legacy-1', 'old-job', 'x.Legacy', '{}', 'succeeded', 1, 1)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = JobQueueStore(str(db_path))
+    try:
+        with sqlite3.connect(db_path) as probe:
+            columns = {
+                row[1] for row in probe.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+        assert "request_id" in columns
+        legacy = store.get("legacy-1")
+        assert legacy is not None
+        assert legacy["request_id"] == ""
+        with_rid = store.enqueue(class_path="x.Job", request_id="req-legacy-migrate")
+        without_rid = store.enqueue(class_path="x.Job", request_id="")
+        assert store.get(with_rid)["request_id"] == "req-legacy-migrate"
+        assert store.get(without_rid)["request_id"] == ""
+    finally:
         store.close()
 
 

@@ -55,6 +55,11 @@ def _boom(value: int) -> int:
     raise ValueError(f"boom:{value}")
 
 
+def _slow(value: int) -> int:
+    time.sleep(0.3)
+    return value
+
+
 def test_locked_queue_blocking_timeout_and_close() -> None:
     queue: LockedQueue[int] = LockedQueue(maxsize=1)
     queue.put_nowait(1)
@@ -148,6 +153,43 @@ def test_process_pool_lifecycle_map_and_failure() -> None:
         BoundedProcessPool(0)
     with pytest.raises(TypeError):
         BoundedProcessPool(True)
+
+
+def test_process_pool_map_collect_collects_errors_and_timeout() -> None:
+    context = multiprocessing.get_context("fork")
+    pool: BoundedProcessPool[int] = BoundedProcessPool(2, mp_context=context)
+    with pool:
+        outcome = pool.map_collect(_square, [2, 3])
+        assert outcome.complete is True
+        assert outcome.results == [4, 9]
+        assert outcome.errors == []
+
+        with pytest.raises(ValueError):
+            pool.map_collect(_square, [1], timeout=0)
+
+    pool2: BoundedProcessPool[int] = BoundedProcessPool(1, mp_context=context)
+    pool2.start()
+    try:
+        broken = pool2.map_collect(_boom, [1, 2])
+        assert broken.complete is True
+        assert broken.results == [None, None]
+        assert [error.error_type for error in broken.errors] == [
+            "ValueError",
+            "ValueError",
+        ]
+        assert broken.errors[0].index == 0
+        assert broken.errors[0].item == 1
+    finally:
+        pool2.shutdown(wait=True)
+
+    pool3: BoundedProcessPool[int] = BoundedProcessPool(1, mp_context=context)
+    pool3.start()
+    try:
+        timed_out = pool3.map_collect(_slow, [1, 2], timeout=0.05)
+        assert timed_out.complete is False
+        assert any(error.error_type == "TimeoutError" for error in timed_out.errors)
+    finally:
+        pool3.shutdown(wait=True, cancel_futures=True)
 
 
 def test_common_exports_and_compatibility_shims() -> None:

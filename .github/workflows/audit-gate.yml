@@ -36,6 +36,12 @@ jobs:
         run: python -m pip install --require-hashes -r requirements.lock
       - name: Verify dependency lock matches environment
         run: python scripts/dependency_lock.py --check --check-installed
+      - name: Validate alert rules structure and promtool
+        run: |
+          python scripts/validate_alerts.py scripts/deploy/alerts.yml.example
+          sudo apt-get update
+          sudo apt-get install -y prometheus
+          python scripts/validate_alerts.py --require-promtool scripts/deploy/alerts.yml.example
       - name: Run unified quality gate
         env:
           PYTHONPATH: ..
@@ -53,6 +59,23 @@ jobs:
         with:
           name: quality-gate
           path: ${{ runner.temp }}/quality-gate.log
+
+  windows_portable:
+    name: Windows import + portable tests (dev loop)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install locked test and quality deps
+        run: python -m pip install --require-hashes -r requirements.lock
+      - name: Verify Windows import and portable tests
+        env:
+          PYTHONPATH: ..
+        run: |
+          python -c "import task_engine"
+          python -m pytest -q tests/test_platform_locks.py tests/test_common_messages.py
 
   gate_perf:
     name: SLO gate (full + jitter, self-hosted)
@@ -183,15 +206,16 @@ jobs:
 
   gate:
     name: Required quality gate
-    needs: [quality, gate_perf, supply_chain]
+    needs: [quality, windows_portable, gate_perf, supply_chain]
     if: always()
     runs-on: ubuntu-latest
     env:
       QUALITY_RESULT: ${{ needs.quality.result }}
+      WINDOWS_RESULT: ${{ needs.windows_portable.result }}
       PERF_RESULT: ${{ needs.gate_perf.result }}
       SUPPLY_RESULT: ${{ needs.supply_chain.result }}
     steps:
       - name: Fail unless every required check succeeded
         run: |
-          echo "quality=$QUALITY_RESULT gate_perf=$PERF_RESULT supply_chain=$SUPPLY_RESULT"
-          [[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" && "$SUPPLY_RESULT" == "success" ]]
+          echo "quality=$QUALITY_RESULT windows_portable=$WINDOWS_RESULT gate_perf=$PERF_RESULT supply_chain=$SUPPLY_RESULT"
+          [[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success" && "$SUPPLY_RESULT" == "success" && "$WINDOWS_RESULT" == "success" ]]

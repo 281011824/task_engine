@@ -150,6 +150,20 @@ class HealthServer:
             def log_message(self, fmt, *args):  # noqa: A002
                 logger.debug("health: " + fmt % args)
 
+            def _client_ip(self) -> str:
+                return str(self.client_address[0]) if self.client_address else "-"
+
+            def _log_response(self, status: int) -> None:
+                logger.info(
+                    "health request",
+                    extra={
+                        "method": getattr(self, "command", "") or "",
+                        "path": str(getattr(self, "path", "")).split("?", 1)[0],
+                        "status": status,
+                        "remote": self._client_ip(),
+                    },
+                )
+
             def _send_json(self, status: int, payload: dict) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
@@ -157,6 +171,7 @@ class HealthServer:
                 if self.request_id:
                     self.send_header("X-Request-ID", self.request_id)
                 self.send_header("Content-Length", str(len(body)))
+                self._log_response(status)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -172,6 +187,7 @@ class HealthServer:
                 if self.request_id:
                     self.send_header("X-Request-ID", self.request_id)
                 self.send_header("Content-Length", str(len(raw)))
+                self._log_response(status)
                 self.end_headers()
                 self.wfile.write(raw)
 

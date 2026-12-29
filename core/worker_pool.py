@@ -66,6 +66,7 @@ class WorkerPool:
         }
         self._workers: list[WorkerProcess] = []
         self._owner: dict[str, WorkerProcess] = {}
+        self._inflight: dict[int, int] = {}
         self._stop_event = threading.Event()
         self._autoscaler: threading.Thread | None = None
 
@@ -154,7 +155,17 @@ class WorkerPool:
     def run_class_once(self, class_path: str, kwargs: dict[str, Any]) -> Any:
         with self._lock:
             worker = self._least_loaded()
-        return worker.run_class_once(class_path, kwargs)
+            key = id(worker)
+            self._inflight[key] = self._inflight.get(key, 0) + 1
+        try:
+            return worker.run_class_once(class_path, kwargs)
+        finally:
+            with self._lock:
+                remaining = self._inflight.get(key, 0) - 1
+                if remaining > 0:
+                    self._inflight[key] = remaining
+                else:
+                    self._inflight.pop(key, None)
 
     def command(self, cmd: str, **payload: Any) -> dict[str, Any]:
         name = payload.get("name")
@@ -201,7 +212,14 @@ class WorkerPool:
     def _least_loaded(self) -> WorkerProcess:
         if not self._workers:
             raise RuntimeError("worker pool is not running")
-        return min(self._workers, key=lambda w: (len(w.alive_names()), w.pid or 0))
+        return min(
+            self._workers,
+            key=lambda w: (
+                self._inflight.get(id(w), 0),
+                len(w.alive_names()),
+                w.pid or 0,
+            ),
+        )
 
     def _forget(self, name: str) -> None:
         """API 删除服务时同步清理全局放置表。"""
@@ -387,6 +405,7 @@ class WorkerPool:
                 return
         with self._lock:
             self._workers.remove(victim)
+            self._inflight.pop(id(victim), None)
         victim.stop()
         self._last_scale_at = time.monotonic()
         logger.info("scale down complete: workers=%d", len(self._workers))

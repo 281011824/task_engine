@@ -14,7 +14,7 @@ from task_engine.network.messaging.config import (
     persist_override,
     read_config,
 )
-from task_engine.network.messaging.errors import CapabilityError
+from task_engine.network.messaging.errors import CapabilityError, MessagingError
 from task_engine.network.messaging.outbox import OutboxPublisher
 from task_engine.network.messaging.policy import (
     NNG_CAPABILITIES,
@@ -169,3 +169,140 @@ def test_messaging_config_rejects_unknown_backend_and_allows_lossy_channel(
     assert router.decision("market.ticks").policy.guarantee == Guarantee.REALTIME
     assert Scope.CROSS_PROCESS.value == "cross_process"
     assert Backend.AUTO.value == "auto"
+
+
+@pytest.mark.parametrize(
+    ("topic", "expected"),
+    [
+        ("trading.orders", True),
+        ("trading.", True),
+        ("trading", False),
+        ("trade.signal", True),
+        ("trader.signal", False),
+        ("order.created", True),
+        ("orders.cancelled", True),
+        ("orderx.created", False),
+        ("command.run", True),
+        ("commands.stop", True),
+        ("commandx.run", False),
+        ("task_engine.run_requests", True),
+        ("task_engine.run_requests.extra", False),
+        ("market.ticks", False),
+    ],
+)
+def test_is_critical_topic_prefix_boundaries(topic: str, expected: bool) -> None:
+    assert is_critical_topic(topic) is expected
+
+
+def test_critical_topic_missing_guarantee_and_override_edges(tmp_path: Path) -> None:
+    missing = _write_config(
+        tmp_path,
+        {"channels": [{"topic": "order.created", "scope": "cross_process"}]},
+    )
+    with pytest.raises(CapabilityError, match="关键业务通道强制"):
+        read_config(missing)
+
+    explicit_nng = _write_config(tmp_path, _raw("order.created", "reliable", "nng"))
+    with pytest.raises(CapabilityError, match="关键业务通道"):
+        read_config(explicit_nng)
+    with pytest.raises(CapabilityError, match="RELIABLE"):
+        create_bus(_raw("order.created", "reliable", "nng"), adapters={})
+
+    capabilities = {
+        "redis": REDIS_CAPABILITIES,
+        "nng": NNG_CAPABILITIES,
+    }
+    with pytest.raises(CapabilityError, match="RELIABLE"):
+        Router(
+            [ChannelPolicy("order.created", Guarantee.RELIABLE)],
+            capabilities,
+            overrides={"order.created": "nng"},
+        )
+    router = Router(
+        [ChannelPolicy("order.created", Guarantee.RELIABLE)],
+        capabilities,
+    )
+    with pytest.raises(CapabilityError, match="RELIABLE"):
+        router.stage_override("order.created", "nng")
+
+    good = _write_config(tmp_path, _raw("order.created", "reliable", "redis"))
+    updated = persist_override(good, "order.created", "auto")
+    assert updated["channels"][0]["backend"] == "auto"
+
+
+def test_outbox_publisher_validates_batch_and_limit_boundaries(tmp_path: Path) -> None:
+    journal = DeliveryJournal(tmp_path / "delivery.db")
+    bus = _FakeBus()
+    try:
+        for bad in (0, -1, 501, True, "2"):
+            with pytest.raises(ValueError, match="max_batch"):
+                OutboxPublisher(journal, bus, max_batch=bad)  # type: ignore[arg-type]
+        publisher = OutboxPublisher(journal, bus, max_batch=2)  # type: ignore[arg-type]
+        for bad_limit in (0, -1, 3, True):
+            with pytest.raises(ValueError, match="limit"):
+                publisher.flush(limit=bad_limit)  # type: ignore[arg-type]
+    finally:
+        journal.close()
+
+
+def test_outbox_dead_letters_after_max_attempts_and_requires_explicit_reset(
+    tmp_path: Path,
+) -> None:
+    journal = DeliveryJournal(tmp_path / "delivery.db", max_attempts=1)
+    bus = _FakeBus()
+    publisher = OutboxPublisher(journal, bus)  # type: ignore[arg-type]
+    try:
+        assert publisher.enqueue("trade.signal", {"id": 9}, message_id="m-dead")
+        bus.fail_for.add("m-dead")
+        now = time.time() + 1.0
+        result = publisher.flush(now=now)
+        assert result["attempted"] == 1
+        assert result["sent"] == 0
+        assert result["failed"] == 1
+        assert result["outbox_counts"]["dead"] == 1
+        intent = journal.intent("m-dead")
+        assert intent is not None
+        assert intent["state"] == "dead"
+        assert intent["attempts"] == 1
+        assert "broker unavailable" in intent["last_error"]
+
+        # dead 不会自动复活：显式 reset 前 flush 不应尝试发布
+        again = publisher.flush(now=now + 60.0)
+        assert again["attempted"] == 0
+        assert journal.reset_for_retry("m-dead") is True
+        bus.fail_for.clear()
+        recovered = publisher.flush(now=now + 120.0)
+        assert recovered["sent"] == 1
+        assert recovered["failed"] == 0
+        assert journal.outbox_counts()["sent"] == 1
+    finally:
+        journal.close()
+
+
+class _RaceJournal:
+    def pending_intents(
+        self, limit: int = 50, *, now: float | None = None
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "message_id": "m-race",
+                "topic": "trade.signal",
+                "payload": {"id": 1},
+                "attempts": 0,
+            }
+        ]
+
+    def mark_sent(self, message_id: str, *, now: float | None = None) -> bool:
+        return False
+
+    def mark_failed(self, *args: Any, **kwargs: Any) -> str | None:
+        raise AssertionError("publish succeeded; mark_failed must not be called")
+
+    def outbox_counts(self) -> dict[str, int]:
+        return {"pending": 0, "sent": 0, "dead": 0, "failed": 0}
+
+
+def test_outbox_mark_sent_race_fails_loud() -> None:
+    publisher = OutboxPublisher(_RaceJournal(), _FakeBus())  # type: ignore[arg-type]
+    with pytest.raises(MessagingError, match="m-race"):
+        publisher.flush()

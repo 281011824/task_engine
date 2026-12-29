@@ -3,19 +3,24 @@
 金融生产前提是本地块存储上的单机单写者 SQLite：
 - NFS/CIFS/SMB 等网络文件系统上的 POSIX 锁与 WAL 语义不可靠，默认拒绝启动；
   仅在显式设置 ``TASK_ENGINE_ALLOW_NETWORK_FS=1``（需审批留证）时放行并告警；
-- 同一数据库文件在进程生命周期内持有 ``fcntl.flock(LOCK_EX|LOCK_NB)``，
-  第二个进程写者立即 fail-loud；同进程多实例按引用计数共享同一把锁，
-  以兼容同进程重开/测试，不会绕过跨进程互斥。
+- 同一数据库文件在进程生命周期内持有非阻塞独占锁（POSIX 为 ``fcntl.flock``，
+  Windows 仅为开发兼容后端），第二个进程写者立即 fail-loud；同进程多实例按
+  引用计数共享同一把锁，以兼容同进程重开/测试，不会绕过跨进程互斥。
 """
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
 import sqlite3
 import threading
 from pathlib import Path
+
+from task_engine.core.platform_locks import (
+    lock_exclusive_nonblocking,
+    open_lock_fd,
+    unlock_exclusive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +138,7 @@ class StorageGuard:
                 return
             del _LOCKS[self.path]
             try:
-                fcntl.flock(state.fd, fcntl.LOCK_UN)
+                unlock_exclusive(state.fd)
             except OSError:
                 logger.warning("释放 SQLite 写者锁失败：%s", self.lock_path)
             try:
@@ -187,9 +192,9 @@ def acquire_storage_guard(
             return StorageGuard(resolved, lock_path, fs_type)
 
         Path(resolved).parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o640)
+        fd = open_lock_fd(lock_path, 0o640)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_exclusive_nonblocking(fd)
         except OSError as exc:
             holder = _read_lock_holder(lock_path)
             try:

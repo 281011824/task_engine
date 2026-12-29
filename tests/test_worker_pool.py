@@ -67,6 +67,58 @@ def test_worker_pool_creates_and_runs_dynamic_service() -> None:
         pool.stop()
 
 
+class _FakeWorker:
+    def __init__(self, pid: int, names: int = 0) -> None:
+        self.pid = pid
+        self._names = {f"s{i}" for i in range(names)}
+        self.seen_inflight: list[int] = []
+        self.fail = False
+
+    def alive_names(self) -> set[str]:
+        return set(self._names)
+
+    def run_class_once(self, class_path: str, kwargs: dict) -> dict:
+        pool = self._pool
+        assert pool is not None
+        with pool._lock:
+            self.seen_inflight.append(pool._inflight.get(id(self), 0))
+        if self.fail:
+            raise RuntimeError("boom")
+        return {"class": class_path, "kwargs": kwargs}
+
+
+def test_least_loaded_prefers_worker_without_inflight_and_resets_after_error() -> None:
+    pool = WorkerPool([], max_workers=2)
+    first = _FakeWorker(101)
+    second = _FakeWorker(102)
+    first._pool = pool
+    second._pool = pool
+    pool._workers = [first, second]
+    try:
+        pool._inflight[id(first)] = 1
+        assert pool._least_loaded() is second
+        pool._inflight[id(first)] = 0
+        assert pool._least_loaded() is first
+
+        first.fail = True
+        with pytest.raises(RuntimeError, match="boom"):
+            pool.run_class_once(HELLO, {})
+        assert id(first) not in pool._inflight
+        assert first.seen_inflight[-1] == 1
+
+        first.fail = False
+        pool._inflight[id(second)] = 5
+        assert pool.run_class_once(HELLO, {"x": 1}) == {
+            "class": HELLO,
+            "kwargs": {"x": 1},
+        }
+        assert id(first) not in pool._inflight
+        assert first.seen_inflight[-1] == 1
+    finally:
+        pool._workers.clear()
+        pool._inflight.clear()
+
+
 def test_worker_pool_rejects_unknown_class_with_value_error() -> None:
     pool = _pool()
     try:

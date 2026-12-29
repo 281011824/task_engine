@@ -55,7 +55,6 @@ import logging
 import math
 import threading
 import time
-import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass
@@ -67,7 +66,6 @@ from urllib.parse import parse_qs
 from task_engine.common.logging_utils import (
     LogContext,
     bind_log_context,
-    current_request_id,
     normalize_request_id,
     request_log_context,
 )
@@ -88,21 +86,22 @@ from task_engine.core.external import (
     ExternalTaskRegistry,
 )
 from task_engine.core.history import RunHistoryStore
-from task_engine.core.job_queue import JobRunner, QueueFull
-from task_engine.core.params import build_params
+from task_engine.core.job_queue import JobRunner
 from task_engine.core.process_service import ProcessService
 from task_engine.core.security.secrets import (
     SecretError,
     parse_token_ring,
     token_matches,
 )
-from task_engine.core.task_levels import (
-    DEFAULT_LEVEL,
-    level_for_priority,
-    normalize_level,
-    priority_for_level,
-)
 from task_engine.network.http.bounded_server import BoundedThreadingHTTPServer
+from task_engine.network.http.handlers import (
+    handle_create_service_coord,
+    handle_panel,
+    handle_run_once,
+)
+from task_engine.network.http.handlers import (
+    resolve_task_level as _resolve_task_level,
+)
 from task_engine.network.messaging.dataplane import parse_report
 
 from ...core.base import ThreadService
@@ -120,27 +119,6 @@ def _is_loopback_host(host: str) -> bool:
     """判断监听地址是否为回环地址（空串/wildcard 都视为非回环）。"""
     h = (host or "").strip().lower()
     return h in ("localhost", "::1", "127.0.0.1") or h.startswith("127.")
-
-
-def _resolve_task_level(payload: dict, *, required: bool = False) -> tuple[str, int]:
-    """把 level 或 priority 统一解析为 (level, priority)。
-
-    level 是业务语义，priority 是内部排序值；二者同时出现时拒绝，避免歧义。
-    """
-    level_raw = payload.get("level")
-    priority_raw = payload.get("priority")
-    if level_raw is not None and priority_raw is not None:
-        raise ValueError("use either level or priority, not both")
-    if level_raw is not None:
-        level = normalize_level(level_raw)
-        return level, priority_for_level(level)
-    if priority_raw is not None:
-        if isinstance(priority_raw, bool) or not isinstance(priority_raw, int):
-            raise ValueError("priority must be an integer")
-        return level_for_priority(priority_raw), priority_raw
-    if required:
-        raise ValueError("need 'level' or 'priority'")
-    return DEFAULT_LEVEL, priority_for_level(DEFAULT_LEVEL)
 
 
 class _CreateRejected(Exception):
@@ -1364,7 +1342,7 @@ class APIServer:
         """M-2：停机时把仍未完成的一次性任务标记为 error，避免永久 pending。"""
         import datetime as _dt
 
-        now = _dt.datetime.utcnow().isoformat() + "Z"
+        now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         with self._task_lock:
             for entry in self._task_results.values():
                 if entry.get("status") in ("pending", "in_progress"):
@@ -1543,16 +1521,7 @@ class APIServer:
     PANEL_FILE = Path(__file__).with_name("panel.html")
 
     def _handle_panel(self, handler) -> None:
-        """单文件面板：HTML/CSS/JS 全部内嵌，不引入前端构建链。"""
-        if not self._panel_enabled:
-            handler._send_json(404, {"error": "panel disabled"})
-            return
-        try:
-            html = self.PANEL_FILE.read_text(encoding="utf-8")
-        except OSError as exc:
-            handler._send_json(500, {"error": f"panel.html 读取失败：{exc}"})
-            return
-        handler._send_text(200, html, "text/html; charset=utf-8")
+        handle_panel(self, handler)
 
     def _panel_state(self) -> dict[str, Any]:
         with self._list_lock:
@@ -2365,120 +2334,7 @@ class APIServer:
 
     # ---- 协调模式实现 -------------------------------------------------
     def _handle_create_service_coord(self, handler, payload: dict) -> None:
-        task_name, class_path, file_path, class_name, version = self._resolve_task_spec(
-            payload
-        )
-        if not task_name or not (class_path or (file_path and class_name)):
-            handler._send_json(
-                400,
-                {
-                    "error": "need 'class' or resolvable 'name'",
-                    "hint": "GET /api/v1/task-types for available classes",
-                },
-            )
-            return
-        kwargs = payload.get("kwargs") or {}
-        if not isinstance(kwargs, dict) or any(not isinstance(k, str) for k in kwargs):
-            handler._send_json(
-                400, {"error": "kwargs must be an object with string keys"}
-            )
-            return
-
-        # ✅ 范围校验前置：非法 int 不再让 stdlib 直接断连
-        try:
-            replicas = int(payload.get("replicas", 1) or 1)
-        except (TypeError, ValueError) as exc:
-            handler._send_json(
-                400,
-                {
-                    "error": "replicas must be a non-negative integer",
-                    "detail": str(exc),
-                    "hint": "examples: 1, 2, 4",
-                },
-            )
-            return
-        if replicas < 1 or replicas > 1000:
-            handler._send_json(
-                400,
-                {
-                    "error": "replicas out of range",
-                    "replicas": replicas,
-                    "hint": "replicas must be in [1, 1000]",
-                },
-            )
-            return
-
-        isolation = payload.get("isolation")
-        if isolation is None:
-            isolation = True
-        elif not isinstance(isolation, bool):
-            handler._send_json(400, {"error": "isolation must be boolean"})
-            return
-
-        try:
-            expected = int(payload.get("generation", 0) or 0)
-        except (TypeError, ValueError) as exc:
-            handler._send_json(
-                400,
-                {
-                    "error": "generation must be a non-negative integer",
-                    "detail": str(exc),
-                    "hint": "use current generation from GET /api/v1/services/{name}",
-                },
-            )
-            return
-        if expected < 0:
-            handler._send_json(
-                400,
-                {
-                    "error": "generation must be >= 0",
-                    "generation": expected,
-                },
-            )
-            return
-
-        desired = DesiredState(
-            task=task_name,
-            class_path=class_path,
-            file_path=file_path,
-            class_name=class_name,
-            version=version,
-            kwargs=kwargs,
-            replicas=replicas,
-            isolation=isolation,
-            status=TASK_STATUS_ACTIVE,
-        )
-        try:
-            ok, new_gen, current = self._store.put_cas(desired, expected)
-        except Exception as exc:
-            logger.exception("coord: put desired %s failed", task_name)
-            handler._send_json(
-                503, {"error": "store unavailable", "detail": type(exc).__name__}
-            )
-            return
-        if not ok:
-            handler._send_json(
-                409,
-                {
-                    "error": "generation conflict",
-                    "task": task_name,
-                    "current_generation": new_gen,
-                    "current": self._desired_public(current) if current else None,
-                    "hint": "GET current generation, then retry with ?generation=<current>",
-                },
-            )
-            return
-        handler._send_json(
-            202,
-            {
-                "status": "accepted",
-                "task": task_name,
-                "generation": new_gen,
-                "desired": self._desired_public(current or desired),
-                "source": "coordination",
-                "hint": "GET /api/v1/services/{name} to observe convergence",
-            },
-        )
+        handle_create_service_coord(self, handler, payload)
 
     def _handle_delete_service_coord(self, handler, name: str) -> None:
         from urllib.parse import parse_qs, urlparse
@@ -2584,254 +2440,7 @@ class APIServer:
     # ==================================================================
 
     def _handle_run_once(self, handler, payload: dict) -> None:
-        """一次性执行一个服务的 run_once()，不进入长期运行列表。
-
-        请求体::
-
-            {"service": "network"}                      ← 用已注册服务（不支持 kwargs）
-            {"class": "task_engine.tasks.network_task.NetworkTask", "kwargs": {...}}  ← 临时构造
-            {"class": "...", "level": "high"}            ← 等级：low / normal / high / emg
-            {"class": "...", "priority": 100}           ← 兼容自定义整数优先级
-
-        返回::
-
-            {"task_id": "uuid", "status": "pending", "level": "high", "priority": 500}
-
-        客户端应该 GET /api/v1/run/{task_id} 查结果。
-        """
-        service_name = payload.get("service")
-        class_path = payload.get("class")
-        kwargs = payload.get("kwargs") or {}
-        try:
-            level, priority = _resolve_task_level(payload)
-        except ValueError as exc:
-            handler._send_json(400, {"error": str(exc)})
-            return
-
-        # 🔒 H-1：kwargs 必须是对象，避免非 dict 结构被 ** 展开
-        if not isinstance(kwargs, dict):
-            handler._send_json(400, {"error": "kwargs must be object"})
-            return
-
-        if not service_name and not class_path:
-            handler._send_json(400, {"error": "need 'service' or 'class'"})
-            return
-
-        # service 语义是"执行已注册实例的 run_once()"，不重建实例；
-        # 需要覆盖参数时走 class 路径，避免 kwargs 被静默忽略。
-        if service_name and kwargs:
-            handler._send_json(
-                400,
-                {
-                    "error": "kwargs not supported with 'service'",
-                    "hint": "use 'class' for a one-off instance with custom params",
-                },
-            )
-            return
-
-        # 🆕 Phase 3：优先写入持久队列，Manager/Worker 崩溃后可恢复
-        if self._job_store is not None:
-            if service_name:
-                if self._find_service(str(service_name)) is None:
-                    handler._send_json(
-                        404,
-                        {
-                            "error": "service not found",
-                            "name": service_name,
-                        },
-                    )
-                    return
-                label = f"service:{service_name}"
-            else:
-                cls = self._load_task_class(str(class_path))
-                if cls is None:
-                    handler._send_json(
-                        400,
-                        {
-                            "error": "unknown task class",
-                            "class": class_path,
-                        },
-                    )
-                    return
-                schema = cls.params_schema
-                if kwargs and schema is not None:
-                    try:
-                        build_params(schema, kwargs)
-                    except (TypeError, ValueError) as exc:
-                        handler._send_json(
-                            400,
-                            {
-                                "error": "bad kwargs",
-                                "detail": str(exc),
-                            },
-                        )
-                        return
-                label = f"class:{str(class_path).split('.')[-1]}"
-            if self._job_store.pending_count() >= self._max_pending_runs:
-                handler._send_json(
-                    429,
-                    {
-                        "error": "too many pending tasks",
-                        "limit": self._max_pending_runs,
-                        "retry_after": 1,
-                    },
-                )
-                return
-            try:
-                job_id = self._job_store.enqueue(
-                    class_path=str(class_path) if class_path else None,
-                    service_name=str(service_name) if service_name else None,
-                    kwargs=kwargs,
-                    label=label,
-                    request_id=getattr(handler, "request_id", "")
-                    or current_request_id(),
-                    max_attempts=self._job_max_attempts,
-                    priority=priority,
-                    level=level,
-                )
-            except QueueFull as exc:
-                # 容量背压是明确的可重试错误，不能混进 503 "队列不可用"
-                handler._send_json(
-                    429,
-                    {
-                        "error": "job queue is full",
-                        "pending": exc.pending,
-                        "limit": exc.limit,
-                        "retry_after": 1,
-                    },
-                )
-                return
-            except Exception:
-                logger.exception("api: enqueue durable job failed")
-                handler._send_json(503, {"error": "job queue unavailable"})
-                return
-            if self._job_runner is not None:
-                self._job_runner.wake()
-            handler._send_json(
-                202,
-                {
-                    "task_id": job_id,
-                    "status": "pending",
-                    "label": label,
-                    "level": level,
-                    "priority": priority,
-                    "durable": True,
-                    "request_id": handler.request_id or current_request_id(),
-                    "hint": f"GET /api/v1/run/{job_id} for result",
-                },
-            )
-            return
-
-        task_id = str(uuid.uuid4())
-
-        # 构造目标函数
-        if self._worker is not None:
-            if service_name:
-                if self._find_service(service_name) is None:
-                    handler._send_json(
-                        404,
-                        {
-                            "error": "service not found",
-                            "name": service_name,
-                        },
-                    )
-                    return
-                target = lambda: self._worker.run_service_once(service_name)  # noqa: E731
-                label = f"service:{service_name}"
-            else:
-                class_path_str = class_path or ""
-                cls = self._load_task_class(class_path_str)
-                if cls is None:
-                    handler._send_json(
-                        400,
-                        {
-                            "error": "unknown task class",
-                            "class": class_path,
-                        },
-                    )
-                    return
-                target = lambda: self._worker.run_class_once(class_path_str, kwargs)  # noqa: E731
-                label = f"class:{class_path_str.split('.')[-1]}"
-        elif service_name:
-            svc = self._find_service(service_name)
-            if svc is None:
-                handler._send_json(
-                    404, {"error": "service not found", "name": service_name}
-                )
-                return
-            target = svc.execute_once
-            label = f"service:{service_name}"
-        else:
-            class_path_str = class_path or ""
-            cls = self._load_task_class(class_path_str)
-            if cls is None:
-                handler._send_json(
-                    400, {"error": "unknown task class", "class": class_path}
-                )
-                return
-            try:
-                temp = cls(**kwargs)
-            except (TypeError, ValueError) as exc:
-                logger.error("api: bad kwargs for %s: %s", class_path, exc)
-                handler._send_json(400, {"error": "bad kwargs", "detail": str(exc)})
-                return
-            target = temp.execute_once
-            label = f"class:{class_path_str.split('.')[-1]}"
-
-        # M-4：有界队列——待处理任务达到上限直接拒绝，避免 Future 无限堆积
-        if not self._run_slots.acquire(blocking=False):
-            handler._send_json(
-                429,
-                {
-                    "error": "too many pending tasks",
-                    "limit": self._max_pending_runs,
-                    "retry_after": 1,
-                },
-            )
-            return
-
-        # 初始化 task entry
-        with self._task_lock:
-            self._cleanup_task_results()  # AF-02 fix: 写入前检查上限
-            now_iso = utc_ms_now()
-            self._task_results[task_id] = {
-                "task_id": task_id,
-                "seq": next(self._task_seq),
-                "label": label,
-                "status": "pending",
-                "result": None,
-                "error": None,
-                "created_at": now_iso,
-                "started_at": None,
-                "heartbeat_at": now_iso,
-                "finished_at": None,
-            }
-
-        # 异步执行（M-2：由 _submit_task 统一登记 future + 释放槽位）
-        try:
-            request_id = getattr(handler, "request_id", "") or current_request_id()
-            self._submit_task(task_id, target, label, request_id=request_id)
-        except Exception:
-            try:
-                self._run_slots.release()
-            except ValueError:
-                pass
-            with self._task_lock:
-                self._task_results.pop(task_id, None)
-            logger.exception("api: submit task failed")
-            handler._send_json(503, {"error": "executor unavailable"})
-            return
-
-        handler._send_json(
-            202,
-            {
-                "task_id": task_id,
-                "status": "pending",
-                "label": label,
-                "request_id": handler.request_id or current_request_id(),
-                "hint": f"GET /api/v1/run/{task_id} for result",
-            },
-        )
+        handle_run_once(self, handler, payload)
 
     def _execute_job(self, job: dict) -> Any:
         """JobRunner 的实际执行器：按 service 或 class 执行一次 run_once。"""

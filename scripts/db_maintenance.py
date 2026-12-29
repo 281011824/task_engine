@@ -29,9 +29,17 @@ def _enabled(value: str) -> bool:
 
 
 def checkpoint(path: Path, mode: str) -> dict:
+    normalized = mode.strip().upper()
+    if normalized not in _CHECKPOINT_MODES:
+        raise ValueError(
+            f"unsupported wal_checkpoint mode: {mode!r}; "
+            f"allowed: {sorted(_CHECKPOINT_MODES)}"
+        )
     conn = sqlite3.connect(str(path), timeout=10)
     try:
-        row = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        row = conn.execute(
+            f"PRAGMA wal_checkpoint({normalized})"  # nosec B608 - allowlisted mode
+        ).fetchone()
     finally:
         conn.close()
     busy, log_pages, checkpointed = row

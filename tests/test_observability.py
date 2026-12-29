@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import socket
 import urllib.request
 from collections.abc import Iterator
@@ -17,6 +18,7 @@ from task_engine.common.logging_utils import (
     StructuredFormatter,
     current_request_id,
     current_trace_id,
+    normalize_request_id,
     request_log_context,
 )
 from task_engine.core.coordination.agent import InstanceAgent
@@ -28,6 +30,7 @@ from task_engine.core.coordination.models import (
 from task_engine.core.coordination.store import MemoryDesiredStateStore
 from task_engine.core.job_queue import JobQueueStore
 from task_engine.network.http.api_server import APIServer
+from task_engine.network.http.health import HealthServer
 
 HELLO = "task_engine.tasks.hello_world.HelloWorldTask"
 
@@ -226,3 +229,134 @@ def test_coordination_failures_emit_warning_logs(
     assert any(
         "list desired failed" in record.getMessage() for record in caplog.records
     )
+
+
+def test_normalize_request_id_boundaries_and_nested_context_restore() -> None:
+    valid = "Abc_1.2-3:4"
+    assert normalize_request_id(f" {valid} ") == valid
+    for bad in (None, "", "bad id!", "a/b", "line\nbreak", "x" * 129):
+        generated = normalize_request_id(bad)
+        assert len(generated) == 32
+        assert re.fullmatch(r"[0-9a-f]{32}", generated)
+
+    with request_log_context("outer-req", trace_id="outer-trace"):
+        assert current_request_id() == "outer-req"
+        assert current_trace_id() == "outer-trace"
+        with request_log_context("inner-req"):
+            assert current_request_id() == "inner-req"
+            assert current_trace_id() == "outer-trace"
+        assert current_request_id() == "outer-req"
+        assert current_trace_id() == "outer-trace"
+    assert current_request_id() == ""
+    assert current_trace_id() == ""
+
+
+def test_structured_formatter_redacts_exception_and_message_text() -> None:
+    stream = io.StringIO()
+    logger = logging.getLogger("test.observability.exception")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG)
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(StructuredFormatter())
+    logger.addHandler(handler)
+    try:
+        with request_log_context("req-exc-1"):
+            try:
+                raise RuntimeError("authorization: Bearer supersecret token=abc123")
+            except RuntimeError:
+                logger.exception("failed secret=topsecret")
+        raw = stream.getvalue().strip()
+        payload = json.loads(raw)
+        assert payload["request_id"] == "req-exc-1"
+        assert "supersecret" not in raw
+        assert "abc123" not in raw
+        assert "topsecret" not in raw
+        assert "***" in payload["message"]
+        assert "***" in payload["exception"]
+    finally:
+        logger.handlers.clear()
+
+
+def test_health_echoes_request_id_and_logs_structured_access(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    port = _free_port()
+    server = HealthServer(
+        [],
+        host="127.0.0.1",
+        port=port,
+        deps_probe={"redis": True},
+    )
+    server.start()
+    try:
+        caplog.set_level(logging.INFO, logger="task_engine.network.http.health")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={
+                "X-Request-ID": "req-health-8",
+                "X-Trace-ID": "trace-health-9",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.status == 200
+            assert response.headers["X-Request-ID"] == "req-health-8"
+            body = json.loads(response.read().decode("utf-8"))
+        assert body["status"] == "ok"
+        matching = [
+            record
+            for record in caplog.records
+            if getattr(record, "path", "") == "/health"
+            and "health request" in record.getMessage()
+        ]
+        assert matching, "expected structured health access log"
+        record = matching[-1]
+        assert record.request_id == "req-health-8"
+        assert record.trace_id == "trace-health-9"
+        assert record.method == "GET"
+        assert record.status == 200
+        assert record.remote == "127.0.0.1"
+
+        invalid = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={"X-Request-ID": "bad id!"},
+        )
+        with urllib.request.urlopen(invalid, timeout=5) as response:
+            generated = response.headers["X-Request-ID"]
+        assert len(generated) == 32
+        assert generated != "bad id!"
+    finally:
+        server.stop()
+
+
+def test_alerts_example_has_12_structurally_complete_rules() -> None:
+    root = Path(__file__).resolve().parents[1]
+    alerts = (root / "scripts/deploy/alerts.yml.example").read_text(encoding="utf-8")
+    assert "\t" not in alerts
+    blocks = re.split(r"\n\s*- alert: ", alerts)[1:]
+    assert len(blocks) == 12
+    names = [block.splitlines()[0].strip() for block in blocks]
+    assert len(set(names)) == 12
+    assert set(names) == {
+        "TaskEngineDown",
+        "TaskEngineNotReady",
+        "TaskServiceDead",
+        "TaskQueueBacklog",
+        "TaskDeadLetterGrowing",
+        "TaskExternalLost",
+        "TaskWorkerRestarting",
+        "TaskOrderStreamUnavailable",
+        "TaskOrderStreamCritical",
+        "TaskOrderStreamWarning",
+        "TaskControlApiShedding",
+        "TaskControlAuthThrottled",
+    }
+    for block in blocks:
+        for field in ("expr:", "for:", "severity:", "summary:", "runbook:"):
+            assert field in block
+        expr_line = next(
+            line.strip()
+            for line in block.splitlines()
+            if line.strip().startswith("expr:")
+        )
+        assert "up{" in expr_line or re.search(r"\btask_[a-z0-9_]+", expr_line)

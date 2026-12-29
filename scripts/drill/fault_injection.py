@@ -43,6 +43,13 @@ from task_engine.tasks.timed_task import TimedTask
 _MAX_SQLITE_PAGES = 1_073_741_823  # SQLite 默认上限，用于恢复
 
 
+def _pragma_max_page_count(pages: int) -> str:
+    """构造已校验整数 PRAGMA，避免调用方拼接未信任字符串。"""
+    if isinstance(pages, bool) or not isinstance(pages, int) or pages <= 0:
+        raise ValueError(f"max_page_count must be a positive int, got {pages!r}")
+    return f"PRAGMA max_page_count={pages}"  # nosec B608 - validated positive int
+
+
 def _wait(pred: Callable[[], bool], timeout: float = 3.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -411,7 +418,7 @@ def drill_disk_full(output: dict[str, Any]) -> bool:
         assert audit.count() == base + ok, "失败的审计写入不得留下半条记录"
         metrics = {"writes_ok": ok, "error": str(err)}
         # 释放上限后必须能继续写（失败不等于损坏）
-        audit_conn.execute(f"PRAGMA max_page_count={_MAX_SQLITE_PAGES}")
+        audit_conn.execute(_pragma_max_page_count(_MAX_SQLITE_PAGES))
         audit.record(
             actor="drill",
             roles=("operator",),
@@ -433,7 +440,9 @@ def drill_disk_full(output: dict[str, Any]) -> bool:
         journal_conn = conns[-1]
         base_total = sum(journal.outbox_counts().values())
         journal_conn.execute(
-            f"PRAGMA max_page_count={journal_conn.execute('PRAGMA page_count').fetchone()[0]}"
+            _pragma_max_page_count(
+                journal_conn.execute("PRAGMA page_count").fetchone()[0]
+            )
         )
 
         def journal_writer(i: int) -> None:
@@ -444,7 +453,7 @@ def drill_disk_full(output: dict[str, Any]) -> bool:
             "失败的意图不得落库"
         )
         detail["outbox"] = {"writes_ok": ok, "error": str(err)}
-        journal_conn.execute(f"PRAGMA max_page_count={_MAX_SQLITE_PAGES}")
+        journal_conn.execute(_pragma_max_page_count(_MAX_SQLITE_PAGES))
         assert journal.record_intent("full-recovered", "drill", {"ok": True}) is True
         detail["outbox"]["recovered"] = True
         print(f"  outbox: 写入 {ok} 条后触发 {err}；恢复后可继续写")
@@ -456,7 +465,9 @@ def drill_disk_full(output: dict[str, Any]) -> bool:
         window_conn = conns[-1]
         base_total = sum(windows.counts("drill").values())
         window_conn.execute(
-            f"PRAGMA max_page_count={window_conn.execute('PRAGMA page_count').fetchone()[0]}"
+            _pragma_max_page_count(
+                window_conn.execute("PRAGMA page_count").fetchone()[0]
+            )
         )
 
         def window_writer(i: int) -> None:
@@ -469,7 +480,7 @@ def drill_disk_full(output: dict[str, Any]) -> bool:
             "窗口计数不得丢失"
         )
         detail["window"] = {"writes_ok": ok, "error": str(err)}
-        window_conn.execute(f"PRAGMA max_page_count={_MAX_SQLITE_PAGES}")
+        window_conn.execute(_pragma_max_page_count(_MAX_SQLITE_PAGES))
         assert windows.begin_window("drill", "2026-02-01T00:00:00.000") == "new"
         detail["window"]["recovered"] = True
         print(f"  window: 写入 {ok} 条后触发 {err}；恢复后可继续写")

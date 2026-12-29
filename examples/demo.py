@@ -458,7 +458,7 @@ def _http_get(host: str, port: int, path: str) -> tuple[int, Any]:
     """urllib GET → (status_code, json_body)。status 200/4xx/5xx 都返回。"""
     url = f"http://{host}:{port}{path}"
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with urllib.request.urlopen(url, timeout=5) as resp:  # nosec B310 - local demo http + timeout
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
@@ -480,7 +480,7 @@ def _http_post(
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - local demo http + timeout
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
@@ -497,7 +497,7 @@ def _http_delete(host: str, port: int, path: str) -> tuple[int, Any]:
     url = f"http://{host}:{port}{path}"
     req = urllib.request.Request(url, method="DELETE")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - local demo http + timeout
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:

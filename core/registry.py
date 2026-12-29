@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import os
 import pkgutil
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,6 +37,20 @@ class ServiceDescriptor:
 
 
 _SKIP_FILES = {"__init__.py", "base.py", "registry.py", "health.py"}
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+# 样例/外部引用任务默认不进入生产加载集合，必须显式打开（fail-closed）。
+_OPTIONAL_TASK_MODULES = {
+    "video_samples": "TASK_ENGINE_ENABLE_VIDEO_SAMPLES",
+}
+
+
+def optional_task_module_enabled(module_name: str) -> bool:
+    """可选任务模块是否被显式启用；未列出的模块始终启用。"""
+    env_key = _OPTIONAL_TASK_MODULES.get(module_name)
+    if env_key is None:
+        return True
+    raw = os.environ.get(env_key, "").strip().lower()
+    return raw in _TRUTHY
 
 
 def discover_services(
@@ -52,6 +67,13 @@ def discover_services(
 
     for module_info in pkgutil.iter_modules([str(pkg_path)]):
         if module_info.name.startswith("_") or module_info.name in _SKIP_FILES:
+            continue
+        if not optional_task_module_enabled(module_info.name):
+            logger.info(
+                "optional task module %s skipped by default; set %s=1 to enable",
+                module_info.name,
+                _OPTIONAL_TASK_MODULES.get(module_info.name, ""),
+            )
             continue
         try:
             mod = importlib.import_module(f"{tasks_package}.{module_info.name}")

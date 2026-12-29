@@ -67,7 +67,7 @@ def _http_get(
     url = f"http://{host}:{port}{path}"
     try:
         req = urllib.request.Request(url, headers=headers or {})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - local usecase http + timeout
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = (
@@ -94,7 +94,7 @@ def _http_post(
     data = json.dumps(payload or {}).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=h, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - local usecase http + timeout
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = (
@@ -110,7 +110,7 @@ def _http_delete(host: str, port: int, path: str) -> tuple[int, Any]:
     url = f"http://{host}:{port}{path}"
     req = urllib.request.Request(url, method="DELETE")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - local usecase http + timeout
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = (
@@ -256,7 +256,7 @@ def case_3_health_server_monitoring() -> None:
     assert "checks" in body, f"/ready 响应应包含 checks, 得到 {body}"
 
     # /metrics 返回纯文本
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as resp:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as resp:  # nosec B310 - local usecase http + timeout
         text = resp.read().decode("utf-8")
     assert "task_run_total" in text
     assert "nng_control_connected" in text
@@ -534,7 +534,7 @@ def demo_auth_gate() -> None:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/metrics", headers=headers
                 )
-                with urllib.request.urlopen(req, timeout=2) as resp:
+                with urllib.request.urlopen(req, timeout=2) as resp:  # nosec B310 - local usecase http + timeout
                     return resp.status
             except urllib.error.HTTPError as exc:
                 return exc.code

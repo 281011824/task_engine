@@ -56,7 +56,7 @@ class EngineClient:
     def _get(self, base: str, path: str) -> tuple[int, dict | str]:
         url = base + path
         try:
-            with urllib.request.urlopen(url, timeout=3) as resp:
+            with urllib.request.urlopen(url, timeout=3) as resp:  # nosec B310 - CLI fixed http scheme + timeout
                 raw = resp.read().decode()
                 if resp.headers.get("Content-Type", "").startswith("application/json"):
                     return resp.status, json.loads(raw)
@@ -78,7 +78,7 @@ class EngineClient:
         req = urllib.request.Request(url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - CLI fixed http scheme + timeout
                 raw = resp.read().decode()
                 return resp.status, json.loads(raw)
         except urllib.error.HTTPError as exc:
@@ -94,7 +94,7 @@ class EngineClient:
         url = base + path
         req = urllib.request.Request(url, method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - CLI fixed http scheme + timeout
                 raw = resp.read().decode()
                 return resp.status, json.loads(raw)
         except urllib.error.HTTPError as exc:

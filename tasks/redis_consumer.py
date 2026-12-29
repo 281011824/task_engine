@@ -43,6 +43,10 @@ from task_engine import ThreadService
 from task_engine.common.logging_utils import request_log_context
 from task_engine.core.delivery import CommitTicket, DeliveryJournal, InboxOutcome
 from task_engine.core.redis_compat import redis_version_note
+from task_engine.core.redis_stream_support import (
+    dead_letter_stream,
+    parse_pending_entry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -325,26 +329,9 @@ class RedisConsumerTask(ThreadService):
             raise TransientDeliveryError(f"XPENDING_RANGE failed: {exc}") from exc
         ids: list[Any] = []
         for row in rows or []:
-            if isinstance(row, dict):
-                mid = row.get("message_id", row.get("messageId"))
-                idle = row.get(
-                    "time_since_delivered",
-                    row.get("time_since_delivered_ms", 0),
-                )
-            else:
-                mid = row[0] if len(row) > 0 else None
-                idle = row[2] if len(row) > 2 else 0
-            idle_text = (
-                idle.decode("utf-8", "replace")
-                if isinstance(idle, (bytes, bytearray))
-                else str(idle)
-            )
-            try:
-                idle_ms = int(idle_text)
-            except ValueError:
-                idle_ms = 0
-            if mid is not None and idle_ms >= self.CLAIM_MIN_IDLE_MS:
-                ids.append(mid)
+            entry = parse_pending_entry(row)
+            if entry.message_id is not None and entry.idle_ms >= self.CLAIM_MIN_IDLE_MS:
+                ids.append(entry.message_id)
         if not ids:
             return
         try:
@@ -656,7 +643,7 @@ class RedisConsumerTask(ThreadService):
             kwargs["maxlen"] = self._dead_letter_maxlen
         try:
             self._redis.xadd(
-                f"{self._stream}:dead",
+                dead_letter_stream(self._stream),
                 {
                     "original_id": str(msg_id),
                     "payload": json.dumps(fields, ensure_ascii=False, default=str)[

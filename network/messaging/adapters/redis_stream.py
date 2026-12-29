@@ -24,6 +24,10 @@ from task_engine.core.redis_compat import (
     classify_redis_version,
     redis_version_note,
 )
+from task_engine.core.redis_stream_support import (
+    dead_letter_stream,
+    parse_pending_entry,
+)
 from task_engine.network.messaging.api import (
     Message,
     MessageHandler,
@@ -145,7 +149,7 @@ class RedisStreamSubscription:
         )
         if not rows:
             return 1
-        return max(1, int(rows[0].get("times_delivered", 1)))
+        return parse_pending_entry(rows[0]).delivery_count
 
     def _ack(self, message_id: str) -> None:
         try:
@@ -172,7 +176,7 @@ class RedisStreamSubscription:
         delivery_count: int,
     ) -> None:
         self._client.xadd(
-            f"{self._stream}:dead",
+            dead_letter_stream(self._stream),
             {
                 "original_id": str(message_id),
                 "envelope": json.dumps(fields, ensure_ascii=False, default=str),

@@ -414,8 +414,11 @@ def test_ci_workflow_has_locked_supply_chain_and_no_secret_material() -> None:
 
     assert (
         workflow.count("python -m pip install --require-hashes -r requirements.lock")
-        == 3
+        == 4
     )
+    assert "windows-latest" in workflow
+    assert "tests/test_platform_locks.py" in workflow
+    assert "python scripts/validate_alerts.py --require-promtool" in workflow
     assert "pip install --upgrade pip" not in workflow
     assert "redis>=5" not in workflow
     assert "scripts/dependency_lock.py --check --check-installed" in workflow
@@ -431,10 +434,11 @@ def test_ci_workflow_has_locked_supply_chain_and_no_secret_material() -> None:
     assert "release-artifact" in workflow
     assert "retention-days: 30" in workflow
     assert "permissions:" in workflow and "contents: read" in workflow
-    assert "needs: [quality, gate_perf, supply_chain]" in workflow
+    assert "needs: [quality, windows_portable, gate_perf, supply_chain]" in workflow
     assert (
         '[[ "$QUALITY_RESULT" == "success" && "$PERF_RESULT" == "success"' in workflow
     )
+    assert '"$WINDOWS_RESULT" == "success"' in workflow
     assert "supply_chain" in workflow
 
 

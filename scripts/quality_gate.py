@@ -13,7 +13,9 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 _EXTERNAL_EXAMPLE_TEST = "tests.test_video_reference"
@@ -42,6 +44,42 @@ def unexpected_skips(report_path: Path) -> list[str]:
     return skipped
 
 
+def junit_summary(report_path: Path) -> dict[str, Any]:
+    """统计测试口径与 skip 原因分布，防止环境缺失被误读为回归/通过。"""
+    root = ET.parse(report_path).getroot()
+    cases = list(root.iter("testcase"))
+    passed = failed = errors = skipped = 0
+    skip_reasons: Counter[str] = Counter()
+    for case in cases:
+        if case.find("failure") is not None:
+            failed += 1
+        elif case.find("error") is not None:
+            errors += 1
+        elif case.find("skipped") is not None:
+            skipped += 1
+            marker = case.find("skipped")
+            reason = (
+                marker.attrib.get("message", "未提供原因")
+                if marker is not None
+                else "未提供原因"
+            )
+            skip_reasons[reason] += 1
+        else:
+            passed += 1
+    return {
+        "total": len(cases),
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "skip_reasons": dict(sorted(skip_reasons.items())),
+        "environment": {
+            "redis": bool(os.environ.get("TASK_ENGINE_TEST_REDIS_URL")),
+            "audit_redis": bool(os.environ.get("AUDIT_REDIS_URL")),
+        },
+    }
+
+
 def _run_pytest() -> int:
     with tempfile.TemporaryDirectory(prefix="task_engine_quality_") as directory:
         report = Path(directory) / "junit.xml"
@@ -65,6 +103,16 @@ def _run_pytest() -> int:
         except (ET.ParseError, OSError) as exc:
             print(f"质量门禁错误：无法解析 JUnit 报告：{exc}", file=sys.stderr)
             return 2
+        summary = junit_summary(report)
+        print(
+            "测试口径："
+            f"total={summary['total']} passed={summary['passed']} "
+            f"failed={summary['failed']} errors={summary['errors']} "
+            f"skipped={summary['skipped']} "
+            f"environment={summary['environment']}"
+        )
+        if summary["skip_reasons"]:
+            print(f"skip 原因分布：{summary['skip_reasons']}")
         if skipped:
             print("质量门禁失败：金融/核心测试不得以 SKIP 代替验证：", file=sys.stderr)
             for item in skipped:

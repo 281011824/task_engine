@@ -15,10 +15,12 @@
 
 启用方式：
 
-* 默认 ``python run.py``（或 ``python cli.py run``）即自动加载这 4 个任务；
+* 默认**不加载**这 4 个样例任务，避免生产进程默认引入演示负载；
+* 需要时显式设置 ``TASK_ENGINE_ENABLE_VIDEO_SAMPLES=1``（或继续直接
+  ``from task_engine.tasks import video_samples`` 使用桥接类）；
 * 需要 ``/video/*`` 页面与 ``--video-*`` 参数时，追加
   ``--extension video_samples.tasks.extension``；
-* 不想加载时用 ``--only`` 过滤，或直接把本模块从任务包移除。
+* 不想加载时无需额外配置；也可用 ``--only`` 过滤。
 """
 
 from __future__ import annotations

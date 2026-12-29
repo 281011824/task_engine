@@ -15,8 +15,25 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutTimeout
+from urllib.parse import urlparse
 
 from task_engine import ThreadService
+
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def validate_fetch_url(url: str) -> str:
+    """只允许无凭据的 http/https URL，拒绝 file/ftp/内联凭据等危险输入。"""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url must be a non-empty string")
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in _ALLOWED_URL_SCHEMES:
+        raise ValueError(f"unsupported url scheme: {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("url must include a host")
+    if parsed.username or parsed.password:
+        raise ValueError("url must not embed credentials")
+    return url.strip()
 
 
 class NetworkTask(ThreadService):
@@ -35,9 +52,15 @@ class NetworkTask(ThreadService):
     ):
         super().__init__(**kwargs)
         # 默认用几个稳定的公共端点做示例
-        self.urls = urls or [
-            "https://httpbin.org/get",
-            "https://example.com",
+        self.urls = [
+            validate_fetch_url(url)
+            for url in (
+                urls
+                or [
+                    "https://httpbin.org/get",
+                    "https://example.com",
+                ]
+            )
         ]
         self.request_timeout = request_timeout
         self._simulate_flake = simulate_flake
@@ -50,8 +73,13 @@ class NetworkTask(ThreadService):
         """请求单个 URL，返回 (url, latency_ms, status, error)。"""
         t0 = time.time()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "task-engine/1.0"})
-            with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
+            validated = validate_fetch_url(url)
+            req = urllib.request.Request(
+                validated, headers={"User-Agent": "task-engine/1.0"}
+            )
+            with urllib.request.urlopen(  # nosec B310 - scheme/host validated above
+                req, timeout=self.request_timeout
+            ) as resp:
                 _ = resp.read(256)  # 只读前 256 字节够了
                 return url, (time.time() - t0) * 1000, resp.status, None
         except Exception as exc:
