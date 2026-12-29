@@ -241,6 +241,7 @@ class APIServer:
         job_store: Any = None,
         job_concurrency: int = 8,
         job_lease_seconds: float = 300.0,
+        job_timeout_seconds: float | None = None,
         job_max_attempts: int = 3,
         max_pending_runs: int = 32,
         extension_routes: Any = None,
@@ -342,6 +343,7 @@ class APIServer:
                 concurrency=job_concurrency,
                 lease_seconds=job_lease_seconds,
                 max_attempts=job_max_attempts,
+                job_timeout_seconds=job_timeout_seconds,
                 # 协调模式下同库可能有别的实例在跑任务，启动即强制回收会导致重复执行
                 recover_on_start=store is None,
             )
@@ -728,6 +730,9 @@ class APIServer:
                             if server_ref._job_runner is not None:
                                 jobs_payload["runner_pool"] = (
                                     server_ref._job_runner.pool_stats()
+                                )
+                                jobs_payload["runner_timeout"] = (
+                                    server_ref._job_runner.timeout_stats()
                                 )
                             self._send_json(200, jobs_payload)
 
@@ -2004,6 +2009,9 @@ class APIServer:
         runner_pool = (
             self._job_runner.pool_stats() if self._job_runner is not None else None
         )
+        runner_timeout = (
+            self._job_runner.timeout_stats() if self._job_runner is not None else None
+        )
         if self._worker is None or not hasattr(self._worker, "worker_view"):
             payload: dict[str, Any] = {
                 "enabled": False,
@@ -2013,11 +2021,13 @@ class APIServer:
             }
             if runner_pool is not None:
                 payload["job_runner_pool"] = runner_pool
+                payload["job_runner_timeout"] = runner_timeout
             handler._send_json(200, payload)
             return
         payload = {"enabled": True, **self._worker.worker_view()}
         if runner_pool is not None:
             payload["job_runner_pool"] = runner_pool
+            payload["job_runner_timeout"] = runner_timeout
         handler._send_json(200, payload)
 
     def _handle_history(self, handler) -> None:

@@ -32,6 +32,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1260,6 +1261,16 @@ class StopReport:
     abandoned: tuple[str, ...] = ()
 
 
+_current_job_cancel_event: ContextVar[threading.Event | None] = ContextVar(
+    "current_job_cancel_event", default=None
+)
+
+
+def current_job_cancel_event() -> threading.Event | None:
+    """供长任务协作检查取消/超时事件；非 JobRunner 线程返回 ``None``。"""
+    return _current_job_cancel_event.get()
+
+
 class JobRunner:
     """从持久队列领取任务并执行；失败重试，超限进死信。"""
 
@@ -1274,6 +1285,7 @@ class JobRunner:
         poll_interval: float = 0.5,
         recover_on_start: bool = True,
         drain_timeout: float = 5.0,
+        job_timeout_seconds: float | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValueError(f"concurrency must be >= 1, got {concurrency}")
@@ -1281,6 +1293,14 @@ class JobRunner:
             raise ValueError(f"lease_seconds must be > 0, got {lease_seconds}")
         if drain_timeout <= 0:
             raise ValueError(f"drain_timeout must be > 0, got {drain_timeout}")
+        if job_timeout_seconds is not None and (
+            isinstance(job_timeout_seconds, bool)
+            or not isinstance(job_timeout_seconds, (int, float))
+            or job_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                f"job_timeout_seconds must be > 0 or None, got {job_timeout_seconds!r}"
+            )
         self._store = store
         self._execute = execute
         self._concurrency = concurrency
@@ -1298,6 +1318,13 @@ class JobRunner:
         self._renewed_at: dict[str, float] = {}  # job_id -> monotonic 续租时间
         self._lease_renew_failures = 0
         self._lease_lost = 0
+        self._job_timeout = (
+            None if job_timeout_seconds is None else float(job_timeout_seconds)
+        )
+        self._timers: dict[str, threading.Timer] = {}
+        self._timed_out: set[str] = set()
+        self._timeout_count = 0
+        self._cancel_events: dict[str, threading.Event] = {}
         self._active_lock = threading.Lock()
         self._pool = BoundedDaemonThreadPool(concurrency, name_prefix="job-worker")
 
@@ -1350,6 +1377,16 @@ class JobRunner:
         """执行线程池快照（固定 worker、排队/在跑/完成/失败）。"""
         return self._pool.stats()
 
+    def timeout_stats(self) -> dict[str, Any]:
+        """执行超时观测：配置阈值、累计超时数、活跃 timer/超时任务数。"""
+        with self._active_lock:
+            return {
+                "job_timeout_seconds": self._job_timeout,
+                "timed_out_total": self._timeout_count,
+                "timers": len(self._timers),
+                "timed_out_active": len(self._timed_out),
+            }
+
     def stop(self, drain_timeout: float | None = None) -> StopReport:
         """停止领取 → 排空在跑任务 → 超时则显式升级，返回可判定的停机结果。
 
@@ -1375,10 +1412,12 @@ class JobRunner:
             with self._active_lock:
                 idle = not self._active
             if idle:
+                self._cancel_all_timers()
                 self._pool.shutdown(wait=True, timeout=0.5)
                 return StopReport(drained=True)
             time.sleep(0.05)
         abandoned = self.active_jobs()
+        self._cancel_all_timers()
         if abandoned:
             logger.error(
                 "job queue drain timed out after %.1fs: %d job(s) still running (%s); "
@@ -1469,6 +1508,16 @@ class JobRunner:
             with self._active_lock:
                 self._active[job_id] = token
                 self._renewed_at[job_id] = time.monotonic()
+                self._cancel_events[job_id] = threading.Event()
+                if self._job_timeout is not None:
+                    timer = threading.Timer(
+                        self._job_timeout,
+                        self._on_job_timeout,
+                        args=(job_id, token),
+                    )
+                    timer.daemon = True
+                    self._timers[job_id] = timer
+                    timer.start()
             try:
                 self._pool.submit(
                     functools.partial(self._run_one, job),
@@ -1476,61 +1525,147 @@ class JobRunner:
                 )
             except ThreadPoolClosed:
                 with self._active_lock:
-                    self._active.pop(job_id, None)
-                    self._renewed_at.pop(job_id, None)
+                    self._drop_job_state_locked(job_id)
                 logger.warning(
                     "job %s 未能提交：执行线程池已关闭，租约保留待恢复", job_id
                 )
                 return
             except Exception:
                 with self._active_lock:
-                    self._active.pop(job_id, None)
-                    self._renewed_at.pop(job_id, None)
+                    self._drop_job_state_locked(job_id)
                 raise
+
+    def _drop_job_state_locked(self, job_id: str) -> None:
+        self._active.pop(job_id, None)
+        self._renewed_at.pop(job_id, None)
+        self._cancel_events.pop(job_id, None)
+        self._timed_out.discard(job_id)
+        timer = self._timers.pop(job_id, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _cancel_all_timers(self) -> None:
+        with self._active_lock:
+            timers = list(self._timers.values())
+            for timer in timers:
+                timer.cancel()
+            self._timers.clear()
+
+    def _on_job_timeout(self, job_id: str, token: str) -> None:
+        """硬超时：标记失败并释放调度槽；阻塞线程无法被强杀，晚到结果须忽略。"""
+        with self._active_lock:
+            if job_id not in self._active or job_id in self._timed_out:
+                return
+            self._timed_out.add(job_id)
+            self._timeout_count += 1
+            self._active.pop(job_id, None)
+            self._renewed_at.pop(job_id, None)
+            self._timers.pop(job_id, None)
+            event = self._cancel_events.get(job_id)
+            if event is not None:
+                event.set()
+        timeout = self._job_timeout
+        logger.error(
+            "job %s exceeded hard timeout %ss; marking failed and freeing slot",
+            job_id,
+            timeout,
+        )
+        try:
+            status = self._store.fail(
+                job_id,
+                token,
+                "JobTimeoutError",
+                f"JobTimeoutError: exceeded {timeout}s execution timeout",
+            )
+            logger.info("job %s -> %s (timeout)", job_id, status)
+        except JobQueueClosed:
+            logger.warning(
+                "job %s timeout bookkeeping skipped: queue closed; lease will recover",
+                job_id,
+            )
+        except Exception:
+            logger.exception("job %s timeout bookkeeping failed", job_id)
+        self._wake.set()
 
     def _run_one(self, job: dict[str, Any]) -> None:
         job_id = str(job["id"])
-        with request_log_context(
-            request_id=str(job.get("request_id") or job_id),
-            trace_id=job_id,
-        ):
-            self._run_one_inner(job)
+        with self._active_lock:
+            cancel_event = self._cancel_events.get(job_id) or threading.Event()
+        context_token = _current_job_cancel_event.set(cancel_event)
+        try:
+            with request_log_context(
+                request_id=str(job.get("request_id") or job_id),
+                trace_id=job_id,
+            ):
+                self._run_one_inner(job)
+        finally:
+            _current_job_cancel_event.reset(context_token)
 
     def _run_one_inner(self, job: dict[str, Any]) -> None:
         job_id = str(job["id"])
         token = str(job["lease_token"])
         try:
-            result = self._execute(job)
-        except Exception as exc:
-            logger.exception("job %s failed (attempt %s)", job_id, job.get("attempts"))
             try:
-                status = self._store.fail(
-                    job_id,
-                    token,
-                    type(exc).__name__,
-                    f"{type(exc).__name__}: {exc}",
-                )
-                logger.info("job %s -> %s", job_id, status)
-            except JobQueueClosed:
-                logger.warning(
-                    "job %s 失败结果未落盘：队列已关闭，租约保留待重启恢复", job_id
-                )
-            except Exception:
-                logger.exception("job %s fail bookkeeping failed", job_id)
-        else:
-            try:
-                if not self._store.succeed(job_id, token, result):
-                    logger.warning("job %s completion ignored (stale lease)", job_id)
-            except JobQueueClosed:
-                logger.warning(
-                    "job %s 成功结果未落盘：停机超过 drain_timeout 且队列已关闭，"
-                    "租约保留，重启后按 at-least-once 恢复",
-                    job_id,
-                )
-            except Exception:
-                logger.exception("job %s success bookkeeping failed", job_id)
+                result = self._execute(job)
+            except Exception as exc:
+                with self._active_lock:
+                    timed_out = job_id in self._timed_out
+                    if not timed_out:
+                        timer = self._timers.pop(job_id, None)
+                        if timer is not None:
+                            timer.cancel()
+                if timed_out:
+                    logger.warning(
+                        "job %s raised after hard timeout; late failure ignored: %s",
+                        job_id,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.exception(
+                        "job %s failed (attempt %s)", job_id, job.get("attempts")
+                    )
+                    try:
+                        status = self._store.fail(
+                            job_id,
+                            token,
+                            type(exc).__name__,
+                            f"{type(exc).__name__}: {exc}",
+                        )
+                        logger.info("job %s -> %s", job_id, status)
+                    except JobQueueClosed:
+                        logger.warning(
+                            "job %s 失败结果未落盘：队列已关闭，租约保留待重启恢复",
+                            job_id,
+                        )
+                    except Exception:
+                        logger.exception("job %s fail bookkeeping failed", job_id)
+            else:
+                with self._active_lock:
+                    timed_out = job_id in self._timed_out
+                    if not timed_out:
+                        timer = self._timers.pop(job_id, None)
+                        if timer is not None:
+                            timer.cancel()
+                if timed_out:
+                    logger.warning(
+                        "job %s completed after hard timeout; late result ignored",
+                        job_id,
+                    )
+                else:
+                    try:
+                        if not self._store.succeed(job_id, token, result):
+                            logger.warning(
+                                "job %s completion ignored (stale lease)", job_id
+                            )
+                    except JobQueueClosed:
+                        logger.warning(
+                            "job %s 成功结果未落盘：停机超过 drain_timeout 且队列已关闭，"
+                            "租约保留，重启后按 at-least-once 恢复",
+                            job_id,
+                        )
+                    except Exception:
+                        logger.exception("job %s success bookkeeping failed", job_id)
         finally:
             with self._active_lock:
-                self._active.pop(job_id, None)
-                self._renewed_at.pop(job_id, None)
+                self._drop_job_state_locked(job_id)
             self._wake.set()

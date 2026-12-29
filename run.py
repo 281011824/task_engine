@@ -1380,6 +1380,19 @@ def _start_http(state: _EngineState) -> int:
                 raw_rate_limit,
             )
             return 2
+    job_timeout_seconds: float | None = None
+    raw_job_timeout = os.environ.get("TASK_ENGINE_JOB_TIMEOUT_SECONDS", "").strip()
+    if raw_job_timeout:
+        try:
+            job_timeout_seconds = float(raw_job_timeout)
+            if job_timeout_seconds <= 0:
+                raise ValueError
+        except ValueError:
+            log.error(
+                "TASK_ENGINE_JOB_TIMEOUT_SECONDS 必须为正数，当前值=%r",
+                raw_job_timeout,
+            )
+            return 2
     health = HealthServer(
         state.services,
         host=state.http_host,
@@ -1422,6 +1435,7 @@ def _start_http(state: _EngineState) -> int:
         "job_store": state.job_store,
         "job_concurrency": state.job_concurrency,
         "job_lease_seconds": state.job_lease_seconds,
+        "job_timeout_seconds": job_timeout_seconds,
         "job_max_attempts": state.job_max_attempts,
         "max_pending_runs": state.job_max_pending,
         "extension_routes": state.extension_routes,
