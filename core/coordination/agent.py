@@ -388,7 +388,11 @@ class InstanceAgent(BackgroundService):
                 try:
                     svc.stop()
                 except Exception:
-                    pass
+                    logger.warning(
+                        "agent: cleanup stop %s failed after ensure_running error",
+                        task,
+                        exc_info=True,
+                    )
             if not upgrading:
                 self._safe_release(task, token)
 
@@ -428,7 +432,12 @@ class InstanceAgent(BackgroundService):
                 self._observed_ttl,
             )
         except Exception:
-            pass
+            logger.warning(
+                "agent: report_observed %s status=%s failed",
+                task,
+                status,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------ 续约 + 上报
     def _renew_and_report(
@@ -464,7 +473,11 @@ class InstanceAgent(BackgroundService):
         try:
             snap = m.svc.snapshot() or {}
         except Exception:
-            pass
+            logger.warning(
+                "agent: snapshot %s failed; falling back to alive probe",
+                task,
+                exc_info=True,
+            )
 
         alive = bool(snap.get("alive", self._svc_alive(m.svc)))
         paused = bool(snap.get("paused", False))
@@ -488,7 +501,12 @@ class InstanceAgent(BackgroundService):
         try:
             store.report_observed(obs, self._observed_ttl)
         except Exception:
-            logger.debug("agent: report_observed %s failed", task)
+            logger.warning(
+                "agent: report_observed %s failed (status=%s)",
+                task,
+                status,
+                exc_info=True,
+            )
 
     def _report_absent(self, task: str, desired: DesiredState, error: str) -> None:
         try:
@@ -504,7 +522,11 @@ class InstanceAgent(BackgroundService):
                 self._observed_ttl,
             )
         except Exception:
-            pass
+            logger.warning(
+                "agent: report_absent %s failed",
+                task,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------ shared list
     def _add_to_shared(self, svc: Any) -> None:
@@ -523,13 +545,18 @@ class InstanceAgent(BackgroundService):
         try:
             return bool(svc.alive)
         except Exception:
+            logger.warning("agent: service alive probe failed", exc_info=True)
             return False
 
     def _safe_release(self, task: str, fencing: int) -> None:
         try:
             self._store.release_slot_lock(task, self._instance_id, fencing)
         except Exception:
-            pass
+            logger.warning(
+                "agent: release_slot_lock %s failed",
+                task,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------ 外部控制面
     def local_services(self) -> dict[str, dict]:
@@ -540,6 +567,11 @@ class InstanceAgent(BackgroundService):
                 try:
                     out[task] = m.svc.snapshot() or {}
                 except Exception:
+                    logger.warning(
+                        "agent: snapshot %s failed for local_services",
+                        task,
+                        exc_info=True,
+                    )
                     out[task] = {}
         return out
 
@@ -552,6 +584,7 @@ class InstanceAgent(BackgroundService):
             m.svc.pause()
             return True
         except Exception:
+            logger.warning("agent: pause_task %s failed", task, exc_info=True)
             return False
 
     def resume_task(self, task: str) -> bool:
@@ -563,6 +596,7 @@ class InstanceAgent(BackgroundService):
             m.svc.resume()
             return True
         except Exception:
+            logger.warning("agent: resume_task %s failed", task, exc_info=True)
             return False
 
     def managed_task_names(self) -> list[str]:

@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from task_engine import ThreadService
+from task_engine.common.logging_utils import request_log_context
 from task_engine.core.delivery import CommitTicket, DeliveryJournal, InboxOutcome
 from task_engine.core.redis_compat import redis_version_note
 
@@ -483,7 +484,8 @@ class RedisConsumerTask(ThreadService):
 
         if self._journal is None:
             # 无台账：沿用原行为，仅保证结果写失败不 ACK
-            run_result = dispatch(req)
+            with request_log_context(request_id=req.request_id, trace_id=msg_id):
+                run_result = dispatch(req)
             self._write_result(self._result_record(req, run_result, msg_id), msg_id)
             self._ack(msg_id)
             return
@@ -532,7 +534,8 @@ class RedisConsumerTask(ThreadService):
 
         # new：本处理者负责执行一次
         try:
-            run_result = dispatch(req)
+            with request_log_context(request_id=req.request_id, trace_id=msg_id):
+                run_result = dispatch(req)
         except Exception as exc:
             self._fail_inbox(key, exc)
             raise

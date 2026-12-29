@@ -393,7 +393,8 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
       <tr><td>staging 长稳与故障注入</td><td><span class="badge done">45 分钟 PASS</span></td><td>270 样本、0 硬故障、最终收敛、0 遗留子进程</td></tr>
       <tr><td>全量工程回归</td><td><span class="badge done">ALL PASS</span></td><td><code>make test-all</code>：核心、协调、状态机、消费端、冒烟与演示</td></tr>
       <tr><td>执行载体统一</td><td><span class="badge done">已完成</span></td><td>任务声明 <code>execution</code>，启动日志逐条打印解析结果；非法/矛盾声明返回码 2</td></tr>
-      <tr><td>结构规范化与基础设施（BATCH-38）</td><td><span class="badge done">已提交/重冻结</span></td><td>JobRunner 固定有界线程池；<code>common/</code> 线程池/进程池/队列/时间/脱敏；<code>messages/</code> ProtoBuf 三类消息+Envelope+deterministic fail-loud codec；全量 919 passed / 222 文件 / 21 锁依赖；moodycamel 无 Python 绑定显式 fail-loud；已按用户授权本地提交并重新冻结，待人工复核</td></tr>
+      <tr><td>结构规范化与基础设施（BATCH-38）</td><td><span class="badge done">已提交/重冻结</span></td><td>JobRunner 固定有界线程池；<code>common/</code> 线程池/进程池/队列/时间/脱敏；<code>messages/</code> ProtoBuf 三类消息+Envelope+deterministic fail-loud codec；全量 919 passed / 222 文件 / 21 锁依赖；已按用户授权本地提交并重新冻结，待人工复核</td></tr>
+      <tr><td>消息可靠性与可观测性（BATCH-39）</td><td><span class="badge next">本地完成待提交</span></td><td>关键业务强制 RELIABLE+Redis 与 SLA 声明、显式生产者 outbox 示例；request_id/trace 贯通、JSON 脱敏结构化日志、协调层静默异常改为 WARNING、12 条 SLO 告警写入部署清单；全量 931 passed / 226 文件 / 21 锁依赖；清理未使用的队列引用；待授权提交/重冻结</td></tr>
       <tr><td>外部任务监控</td><td><span class="badge done">已完成</span></td><td>租约注册 / 心跳判活 / pause-resume-stop 指令队列；<code>/status</code> 与 <code>cli.py list</code> 聚合展示</td></tr>
       <tr><td>子项目脚手架</td><td><span class="badge done">已完成</span></td><td><code>new-project --execution inline|external</code>；33 项模板/优先级/两步流程测试</td></tr>
       <tr><td>外部定义、内部引用</td><td><span class="badge done">已完成</span></td><td><code>tasks/video_samples.py</code> 引用层；引擎内实跑 4 个视频任务，<code>ok 10/10fps e2e3ms</code></td></tr>
@@ -618,7 +619,7 @@ curl -X DELETE 'http://127.0.0.1:8771/api/v1/services/counter?generation=3' \
   <div class="callout warn"><b>当前结论：</b>task_engine sample 已具备单机运行、子进程隔离、热发现、统一控制面和经 45 分钟故障浸泡验证的多实例协调基线。下一阶段不是继续扩张功能，而是把同一套协调开关接入 stock_services 正式 runner，并用真实业务依赖完成端到端验收。</div>
 </section>
 
-<footer><span>task_engine / ARCHITECTURE &amp; FIELD MANUAL</span><span>CODE-BACKED · 2026-12-29 · BATCH-38 FROZEN</span></footer>
+<footer><span>task_engine / ARCHITECTURE &amp; FIELD MANUAL</span><span>CODE-BACKED · 2026-12-29 · BATCH-39 LOCAL</span></footer>
 </main>
 </div>
 <script>

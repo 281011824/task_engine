@@ -6,14 +6,12 @@
 - ``SPSCQueue`` 是单生产者/单消费者队列，依赖 CPython 下 ``deque.append`` /
   ``popleft`` 的原子性，不使用显式锁；它**不是**跨解释器或自由线程下的通用
   无锁 MPMC 队列。
-- moodycamel 是 C++ 头文件库，当前项目/环境没有可用的 Python 绑定，且核心
-  零第三方依赖。``create_queue("moodycamel")`` 会显式失败，绝不静默回退或用
-  Python 队列冒充 C++ 无锁实现；接入 native 绑定后再扩展此工厂。
+- ``create_queue`` 只支持 ``locked`` 与 ``spsc`` 两种后端，未知后端显式
+  fail-loud，不静默回退。
 """
 
 from __future__ import annotations
 
-import importlib.util
 import threading
 import time
 from collections import deque
@@ -36,10 +34,6 @@ class QueueFull(QueueError):
 
 class QueueEmpty(QueueError):
     """队列为空。"""
-
-
-class QueueBackendUnavailable(QueueError):
-    """请求的队列后端在当前环境不可用。"""
 
 
 class LockedQueue(Generic[T]):
@@ -207,43 +201,23 @@ class SPSCQueue(Generic[T]):
         }
 
 
-def moodycamel_available() -> bool:
-    """当前环境是否安装了可导入的 moodycamel Python 绑定。"""
-    try:
-        return importlib.util.find_spec("moodycamel") is not None
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return False
-
-
 def create_queue(
     backend: str = "locked", maxsize: int = 0
 ) -> LockedQueue[Any] | SPSCQueue[Any]:
-    """按名称创建队列；不支持的/不可用的后端 fail-loud。"""
+    """按名称创建队列；未知后端显式 fail-loud。"""
     if backend == "locked":
         return LockedQueue(maxsize)
     if backend == "spsc":
         return SPSCQueue(maxsize)
-    if backend == "moodycamel":
-        if not moodycamel_available():
-            raise QueueBackendUnavailable(
-                "moodycamel 是 C++ 库且当前环境无 Python 绑定；请先构建/安装 "
-                "native 绑定后再使用该后端，或显式选择 locked/spsc"
-            )
-        raise QueueBackendUnavailable(
-            "moodycamel Python 绑定适配器尚未定义（当前无稳定绑定 API）；"
-            "请接入 native 绑定并补充适配测试后再启用"
-        )
     raise ValueError(f"unknown queue backend: {backend!r}")
 
 
 __all__ = [
     "LockedQueue",
-    "QueueBackendUnavailable",
     "QueueClosed",
     "QueueEmpty",
     "QueueError",
     "QueueFull",
     "SPSCQueue",
     "create_queue",
-    "moodycamel_available",
 ]

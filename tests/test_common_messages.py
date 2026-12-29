@@ -13,13 +13,11 @@ from task_engine.common import (
     BoundedProcessPool,
     LockedQueue,
     ProcessPoolError,
-    QueueBackendUnavailable,
     QueueClosed,
     QueueEmpty,
     QueueFull,
     SPSCQueue,
     create_queue,
-    moodycamel_available,
     utc_ms_now,
     utc_now,
 )
@@ -117,9 +115,6 @@ def test_spsc_queue_and_backend_factory() -> None:
 
     assert create_queue("locked", maxsize=1).maxsize == 1
     assert isinstance(create_queue("spsc", maxsize=1), SPSCQueue)
-    assert isinstance(moodycamel_available(), bool)
-    with pytest.raises(QueueBackendUnavailable):
-        create_queue("moodycamel")
     with pytest.raises(ValueError):
         create_queue("no-such-backend")
 

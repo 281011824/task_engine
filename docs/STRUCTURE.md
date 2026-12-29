@@ -13,7 +13,7 @@ task_engine/
 ├── Makefile          快捷命令（run / test / demo / audit-gate）
 ├── pyproject.toml    ruff / mypy 配置
 ├── core/             ① 核心模块
-├── common/           ⑪ 公共基础组件（线程池/进程池/队列/时间/脱敏，零业务语义）
+├── common/           ⑪ 公共基础组件（线程池/进程池/队列/时间/脱敏/日志上下文，零业务语义）
 ├── messages/         ⑫ 跨模块/跨进程消息协议（ProtoBuf 单一真源）
 ├── network/          ② 网络接口模块
 ├── docs/             ③ 文档模块（含 docs/specs/）
@@ -114,7 +114,7 @@ task_engine/
 | 跨平台演示 / 联调 | `nng_cross_platform_server.py`、`windows_nng_producer.py` |
 | 状态面板 | `monitor.py` |
 | 部署模板 | `deploy/task-engine.service.example`（systemd，`Type=notify` + `WatchdogSec=60`） |
-| 监控模板 | `deploy/prometheus.yml.example`（抓取）、`deploy/alerts.yml.example`（7 条告警规则） |
+| 监控模板 | `deploy/prometheus.yml.example`（抓取）、`deploy/alerts.yml.example`（12 条告警规则，含订单流与控制面 SLO） |
 
 脚本允许在文件头做 `sys.path` 自举（`parents[2]` 指向包根），
 但**不得**把业务逻辑或协议实现写进脚本。
@@ -199,10 +199,10 @@ logger 名为 `task_engine.adapters`。
 | 队列组件 | `queue.py`（`LockedQueue` 有锁有界队列、`SPSCQueue` CPython GIL 原子无显式锁队列、`create_queue` 工厂） |
 | 时间工具 | `timeutils.py`（`utc_now` / `utc_ms_now`，统一毫秒 UTC ISO） |
 | 脱敏规则 | `redaction.py`（日志/审计/快照共用） |
+| 日志上下文/格式 | `logging_utils.py`（request_id/trace_id contextvars、结构化 JSON/文本格式、脱敏） |
 
 **边界**：`common/` 不 import `core/`、`network/`、`business/`、`messages/`；
-moodycamel 为 C++ 头文件库，当前无 Python 绑定，`create_queue("moodycamel")` 显式
-fail-loud，不静默回退冒充 native 无锁实现；接入 native 绑定后再扩展适配器。
+队列工厂仅支持 `locked` 与 `spsc` 两种后端，未知后端显式 fail-loud，不静默回退。
 
 ### ⑫ `messages/` — 跨模块消息协议（ProtoBuf）
 

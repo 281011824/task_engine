@@ -64,6 +64,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
+from task_engine.common.logging_utils import (
+    LogContext,
+    bind_log_context,
+    current_request_id,
+    normalize_request_id,
+    request_log_context,
+)
 from task_engine.core.coordination.models import (
     TASK_STATUS_ACTIVE,
     TASK_STATUS_STOPPED,
@@ -409,9 +416,49 @@ class APIServer:
         class _Handler(BaseHTTPRequestHandler):
             # 读请求行/请求体最长等待；超时由 BaseHTTPRequestHandler 关闭连接
             timeout = server_ref._read_timeout_seconds
+            request_id = ""
+
+            def parse_request(self) -> bool:
+                previous = getattr(self, "_log_context", None)
+                if isinstance(previous, LogContext):
+                    previous.reset()
+                self._log_context = None
+                if not super().parse_request():
+                    self.request_id = ""
+                    return False
+                supplied = self.headers.get("X-Request-ID")
+                rid = normalize_request_id(supplied)
+                trace_header = self.headers.get("X-Trace-ID")
+                self.request_id = rid
+                self._log_context = bind_log_context(
+                    rid,
+                    trace_id=trace_header if trace_header else rid,
+                    reuse_current_trace=False,
+                )
+                return True
+
+            def finish(self) -> None:
+                try:
+                    super().finish()
+                finally:
+                    context = getattr(self, "_log_context", None)
+                    if isinstance(context, LogContext):
+                        context.reset()
+                        self._log_context = None
 
             def log_message(self, fmt, *args):  # noqa: A002
                 logger.debug("api: " + fmt % args)
+
+            def _log_response(self, status: int) -> None:
+                logger.info(
+                    "api request",
+                    extra={
+                        "method": getattr(self, "command", "") or "",
+                        "path": str(getattr(self, "path", "")).split("?", 1)[0],
+                        "status": status,
+                        "remote": self._client_ip(),
+                    },
+                )
 
             def _is_authenticated(self) -> bool:
                 """🔒 鉴权检查：auth_token 空串 = 跳过（开发态）。
@@ -511,9 +558,12 @@ class APIServer:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                if self.request_id:
+                    self.send_header("X-Request-ID", self.request_id)
                 for key, value in (headers or {}).items():
                     self.send_header(key, value)
                 self.send_header("Content-Length", str(len(body)))
+                self._log_response(status)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -521,7 +571,10 @@ class APIServer:
                 body = text.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
+                if self.request_id:
+                    self.send_header("X-Request-ID", self.request_id)
                 self.send_header("Content-Length", str(len(body)))
+                self._log_response(status)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -1287,9 +1340,13 @@ class APIServer:
             self._httpd.server_close()
             self._httpd = None
 
-    def _submit_task(self, task_id: str, target, label: str) -> Future:
+    def _submit_task(
+        self, task_id: str, target, label: str, *, request_id: str = ""
+    ) -> Future:
         """M-2/M-4：提交到执行池；done 回调负责释放槽位并清理 future 集合。"""
-        future = self._executor.submit(self._run_task, task_id, target, label)
+        future = self._executor.submit(
+            self._run_task, task_id, target, label, request_id
+        )
         with self._inflight_lock:
             self._futures.add(future)
         future.add_done_callback(self._on_future_done)
@@ -2626,6 +2683,8 @@ class APIServer:
                     service_name=str(service_name) if service_name else None,
                     kwargs=kwargs,
                     label=label,
+                    request_id=getattr(handler, "request_id", "")
+                    or current_request_id(),
                     max_attempts=self._job_max_attempts,
                     priority=priority,
                     level=level,
@@ -2657,6 +2716,7 @@ class APIServer:
                     "level": level,
                     "priority": priority,
                     "durable": True,
+                    "request_id": handler.request_id or current_request_id(),
                     "hint": f"GET /api/v1/run/{job_id} for result",
                 },
             )
@@ -2749,7 +2809,8 @@ class APIServer:
 
         # 异步执行（M-2：由 _submit_task 统一登记 future + 释放槽位）
         try:
-            self._submit_task(task_id, target, label)
+            request_id = getattr(handler, "request_id", "") or current_request_id()
+            self._submit_task(task_id, target, label, request_id=request_id)
         except Exception:
             try:
                 self._run_slots.release()
@@ -2767,6 +2828,7 @@ class APIServer:
                 "task_id": task_id,
                 "status": "pending",
                 "label": label,
+                "request_id": handler.request_id or current_request_id(),
                 "hint": f"GET /api/v1/run/{task_id} for result",
             },
         )
@@ -2792,8 +2854,15 @@ class APIServer:
             raise LookupError(f"task class not found: {class_path}")
         return cls(**kwargs).execute_once()
 
-    def _run_task(self, task_id: str, target, label: str) -> None:
-        """线程里实际跑任务，把结果写回 _task_results。"""
+    def _run_task(self, task_id: str, target, label: str, request_id: str = "") -> None:
+        """线程里实际跑任务，绑定 request_id/trace_id 后写回 _task_results。"""
+        with request_log_context(
+            request_id=request_id or task_id,
+            trace_id=task_id,
+        ):
+            self._run_task_inner(task_id, target, label)
+
+    def _run_task_inner(self, task_id: str, target, label: str) -> None:
         started = utc_ms_now()
         with self._task_lock:
             entry = self._task_results.get(task_id)

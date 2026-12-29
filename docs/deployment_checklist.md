@@ -76,9 +76,14 @@ cd $ENGINE
 | 4.3 | 关键指标存在 | `curl -s 127.0.0.1:8765/metrics \| grep -E "task_ready\|task_queue_jobs\|task_worker_count\|task_http_requests_rejected_total\|task_http_auth_throttled_total\|task_health_requests_rejected_total"` | 关键指标族都有（含 HTTP/健康端点过载与限速计数；默认控制面 64 并发预算、5s 读超时、认证失败 5 次/60s 锁 60s） |
 | 4.4 | 告警可触发 | 停引擎 3 分钟 | `TaskEngineDown` 进入 firing |
 | 4.5 | 就绪告警 | 停掉一个关键任务（`POST /api/v1/services/<name>/stop`） | `TaskEngineNotReady`（若影响 ready） |
+| 4.6 | request-id 透传 | `curl -si -H 'X-Request-ID: deploy-check-1' 127.0.0.1:8766/api/v1/services`；查最近日志 | 响应头回显 `X-Request-ID: deploy-check-1`；结构化日志含同一 `request_id`、`trace_id`、`method`、`path`、`status`；未带请求头时自动生成 32 位新 ID |
+| 4.7 | 结构化/脱敏日志 | 检查 `/var/log/task-engine/*.log`（默认 JSON 行；环境变量 `TASK_ENGINE_LOG_FORMAT=text` 可切文本） | 每行可 JSON 解析且包含 `asctime/level/logger/request_id/trace_id/message`；`Authorization`/`token`/`password`/cookie 等字段与异常文本已脱敏，不出现明文凭据 |
+| 4.8 | 关键 SLO 告警评审 | 对照 `alerts.yml.example` 第 8–12 条与业务/交易/可观测负责人评审 | 订单流不可用/critical/warning、控制面过载拒绝、认证限速规则已评审并纳入部署清单；`promtool check rules` 通过；告警路由到值班渠道 |
 
-必配告警（规则文件已给）：`TaskEngineDown`、`TaskEngineNotReady`、`TaskQueueBacklog`、
-`TaskDeadLetterGrowing`、`TaskExternalLost`、`TaskWorkerRestarting`。
+必配告警（规则文件已给）：`TaskEngineDown`、`TaskEngineNotReady`、`TaskServiceDead`、`TaskQueueBacklog`、
+`TaskDeadLetterGrowing`、`TaskExternalLost`、`TaskWorkerRestarting`、`TaskOrderStreamUnavailable`、
+`TaskOrderStreamCritical`、`TaskOrderStreamWarning`、`TaskControlApiShedding`、`TaskControlAuthThrottled`。
+2026-12-29（BATCH-39/O-01）评审补充：交易订单流三条规则（关键业务 RELIABLE Redis Stream）、控制面过载拒绝与认证失败限速两条规则；阈值按实际业务 SLA 由值班/交易负责人复核，不得放宽后静默处置。
 
 ---
 
@@ -90,7 +95,7 @@ cd $ENGINE
 | 5.2 | 背压可观测 | 灌满后 `POST /api/v1/run` | 429 `job queue is full`（不是 503） |
 | 5.3 | 死信可见 | `curl -s "127.0.0.1:8766/api/v1/jobs?status=dead&limit=5"` | 结构与告警里一致 |
 | 5.4 | SQLite 维护 | `$PY scripts/db_maintenance.py --job-db ... --history-db ... --backup-dir /var/backups/task-engine --keep 7` | 退出码 0，生成备份 |
-| 5.5 | 日志轮转 | `grep log_max_bytes config/engine.json` | 非 0；`/var/log/task-engine` 不无限增长 |
+| 5.5 | 日志轮转与结构化 | `grep log_max_bytes config/engine.json`；检查日志 JSON 行 | 非 0；`/var/log/task-engine` 不无限增长；每行含 `request_id`/`trace_id` 结构化字段（O-01） |
 | 5.6 | 磁盘水位 | `df -h /var/lib/task-engine` | 使用率 < 80% |
 | 5.7 | 掉电语义已告知 | 见下方「掉电与重启语义」 | 负责人确认接受 RPO 定档（D-P0-01） |
 | 5.8 | SQLite 本地存储守卫（A-06） | `findmnt -T /var/lib/task-engine -o FSTYPE`；启动日志 grep `SQLite`/`锁`；同目录检查 `<db>.lock`；尝试起第二实例 | 文件系统不是 `nfs/nfs4/cifs/smb3/smbfs`（本地块存储/独立 RWO PVC）；启动后 `<db>.lock` 存在且单写者持有；第二进程打开同一 SQLite 立即失败并提示「单写者锁」；只有经审批的危险开关 `TASK_ENGINE_ALLOW_NETWORK_FS=1` 才放行且日志报 ERROR |

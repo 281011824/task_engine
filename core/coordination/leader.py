@@ -135,7 +135,10 @@ class LeaderReconciler(BackgroundService):
             # 回退到无 epoch 的 acquire（兼容旧 store）
             return store.acquire_leader(self._instance_id, self._lease_ttl_ms)
         except Exception:
-            logger.debug("leader: acquire lease failed (store unavailable)")
+            logger.warning(
+                "leader: acquire lease failed (store unavailable)",
+                exc_info=True,
+            )
             return False
 
     # -------------------------------------------------------- 失联实例回收
@@ -150,11 +153,17 @@ class LeaderReconciler(BackgroundService):
         try:
             desired_list = store.list()
         except Exception:
+            logger.warning("leader: list desired failed", exc_info=True)
             return
         for d in desired_list:
             try:
                 assigned = store.get_assignment(d.task)
             except Exception:
+                logger.warning(
+                    "leader: get_assignment %s failed in reaper",
+                    d.task,
+                    exc_info=True,
+                )
                 continue
             dead = assigned - alive
             if dead:
@@ -200,7 +209,11 @@ class LeaderReconciler(BackgroundService):
                 for iid in store.get_assignment(d.task):
                     load[iid] = load.get(iid, 0) + 1
             except Exception:
-                pass
+                logger.warning(
+                    "leader: get_assignment %s failed during load count",
+                    d.task,
+                    exc_info=True,
+                )
 
         for d in active_desired:
             self._reconcile_one(d, alive_ids, capacity, load)
@@ -218,6 +231,11 @@ class LeaderReconciler(BackgroundService):
         try:
             assigned_all = store.get_assignment(task)
         except Exception:
+            logger.warning(
+                "leader: get_assignment %s failed in reconcile",
+                task,
+                exc_info=True,
+            )
             return
         assigned = assigned_all & set(alive_ids)
 
@@ -225,6 +243,11 @@ class LeaderReconciler(BackgroundService):
         try:
             observed = store.list_observed(task)
         except Exception:
+            logger.warning(
+                "leader: list_observed %s failed in reconcile",
+                task,
+                exc_info=True,
+            )
             observed = []
         obs_by_inst = {o.instance_id: o for o in observed}
         # 已在目标版本运行
@@ -391,6 +414,9 @@ class LeaderReconciler(BackgroundService):
             try:
                 self._store.release_leader(self._instance_id)
             except Exception:
-                pass
+                logger.warning(
+                    "leader: release lease on shutdown failed",
+                    exc_info=True,
+                )
             logger.info("leader %s released lease on shutdown", self._instance_id)
         self._is_leader = False

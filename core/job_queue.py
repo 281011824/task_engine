@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from task_engine.common.logging_utils import request_log_context
 from task_engine.common.thread_pool import BoundedDaemonThreadPool, ThreadPoolClosed
 from task_engine.core.storage_guard import open_guarded_sqlite
 from task_engine.core.task_levels import (
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     id            TEXT PRIMARY KEY,
     seq           INTEGER,
     label         TEXT NOT NULL,
+    request_id    TEXT,
     class_path    TEXT,
     service_name  TEXT,
     kwargs_json   TEXT NOT NULL,
@@ -260,6 +262,8 @@ class JobQueueStore:
                 self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
                 )
+            if "request_id" not in columns:
+                self._db.execute("ALTER TABLE jobs ADD COLUMN request_id TEXT")
             if "level" not in columns:
                 self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN level TEXT NOT NULL DEFAULT 'normal'"
@@ -364,6 +368,7 @@ class JobQueueStore:
         service_name: str | None = None,
         kwargs: dict[str, Any] | None = None,
         label: str = "",
+        request_id: str | None = None,
         max_attempts: int = 3,
         priority: int = 0,
         level: str | None = None,
@@ -397,15 +402,16 @@ class JobQueueStore:
                 self._db.execute(
                     """
                     INSERT INTO jobs
-                        (id, seq, label, class_path, service_name, kwargs_json,
-                         status, level, priority, attempts, max_attempts,
-                         available_at, created_at, heartbeat_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?)
+                        (id, seq, label, request_id, class_path, service_name,
+                         kwargs_json, status, level, priority, attempts,
+                         max_attempts, available_at, created_at, heartbeat_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?)
                     """,
                     (
                         job_id,
                         seq,
                         label or f"job:{job_id[:8]}",
+                        request_id or None,
                         class_path,
                         service_name,
                         _dumps(kwargs or {}),
@@ -429,6 +435,7 @@ class JobQueueStore:
         fn: type,
         *,
         label: str = "",
+        request_id: str | None = None,
         max_attempts: int = 3,
         priority: int = 0,
         level: str | None = None,
@@ -458,6 +465,7 @@ class JobQueueStore:
             class_path=f"{module}.{qualname}",
             kwargs=kwargs,
             label=label,
+            request_id=request_id,
             max_attempts=max_attempts,
             priority=priority,
             level=level,
@@ -1207,6 +1215,7 @@ class JobQueueStore:
             "task_id": row["id"],
             "seq": row["seq"],
             "label": row["label"],
+            "request_id": row["request_id"] or "",
             "status": status_map.get(row["status"], row["status"]),
             "level": row["level"],
             "priority": row["priority"],
@@ -1480,6 +1489,14 @@ class JobRunner:
                 raise
 
     def _run_one(self, job: dict[str, Any]) -> None:
+        job_id = str(job["id"])
+        with request_log_context(
+            request_id=str(job.get("request_id") or job_id),
+            trace_id=job_id,
+        ):
+            self._run_one_inner(job)
+
+    def _run_one_inner(self, job: dict[str, Any]) -> None:
         job_id = str(job["id"])
         token = str(job["lease_token"])
         try:

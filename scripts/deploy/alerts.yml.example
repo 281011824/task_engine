@@ -73,3 +73,53 @@ groups:
         annotations:
           summary: "10 分钟内 Worker 重启次数异常（>3）"
           runbook: "看 task_engine 日志的 'child exited' 与任务自身错误；必要时 --isolation 定位"
+
+      # 8) 交易订单流不可用（M-06/M-08 关键业务可靠链路）：订单流健康指标为 0
+      - alert: TaskOrderStreamUnavailable
+        expr: task_trading_order_stream_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "交易订单流不可用（task_trading_order_stream_up=0）"
+          runbook: "检查 trading 扩展与 Redis 连接；curl -s 127.0.0.1:8766/api/v1/trading/orders/stream/status 或看 task_engine 错误日志"
+
+      # 9) 交易订单流 critical 状态（PEL/积压/截断超阈值）
+      - alert: TaskOrderStreamCritical
+        expr: task_trading_order_stream_alert{level="critical"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "交易订单流处于 critical 状态"
+          runbook: "curl -s 127.0.0.1:8766/api/v1/trading/orders/stream/status；人工确认是否暂停下单/重放"
+
+      # 10) 交易订单流 warning 状态持续（积压/重试/死信趋势）
+      - alert: TaskOrderStreamWarning
+        expr: task_trading_order_stream_alert{level="warning"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "交易订单流 warning 持续 15 分钟"
+          runbook: "检查 Redis Stream 长度/PENDING/死信与消费 lag；按 runbook 人工处置"
+
+      # 11) 控制面过载背压（429/503 拒绝增长）
+      - alert: TaskControlApiShedding
+        expr: increase(task_http_requests_rejected_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "控制面过载拒绝请求增长（task_http_requests_rejected_total）"
+          runbook: "检查控制面并发预算/慢连接/上游重试；看 request_id 关联的 api request 日志"
+
+      # 12) 认证失败限速持续触发（疑似暴力尝试或错误 token 配置）
+      - alert: TaskControlAuthThrottled
+        expr: increase(task_http_auth_throttled_total[5m]) > 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "控制面认证失败限速持续触发（5m > 20）"
+          runbook: "检查来源 IP/网关与 token 轮换记录；必要时在边界封禁并轮换凭据"

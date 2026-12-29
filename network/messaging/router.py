@@ -21,6 +21,8 @@ from task_engine.network.messaging.policy import (
     ChannelPolicy,
     Guarantee,
     Scope,
+    delivery_sla,
+    is_critical_topic,
 )
 
 
@@ -37,6 +39,7 @@ class RouteDecision:
             "requested_backend": self.requested.value,
             "selected_backend": self.selected.value,
             "reason": self.reason,
+            "delivery_sla": delivery_sla(self.policy.guarantee),
         }
 
 
@@ -52,6 +55,14 @@ class Router:
         for policy in policies:
             if policy.topic in self._policies:
                 raise ValueError(f"duplicate channel policy: {policy.topic}")
+            if (
+                is_critical_topic(policy.topic)
+                and policy.guarantee != Guarantee.RELIABLE
+            ):
+                raise CapabilityError(
+                    f"{policy.topic}: 关键业务通道强制 RELIABLE Redis Stream，"
+                    f"禁止声明为 {policy.guarantee.value}"
+                )
             self._policies[policy.topic] = policy
         self._capabilities = dict(capabilities)
         self._overrides = dict(overrides or {})

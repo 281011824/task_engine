@@ -4,6 +4,43 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
+
+CRITICAL_TOPIC_PREFIXES = (
+    "trading.",
+    "trade.",
+    "order.",
+    "orders.",
+    "command.",
+    "commands.",
+)
+CRITICAL_TOPICS = frozenset({"task_engine.run_requests"})
+
+
+def is_critical_topic(topic: str) -> bool:
+    """关键业务主题必须走 RELIABLE Redis Stream，禁止被配置成允许丢失链路。"""
+    return topic in CRITICAL_TOPICS or any(
+        topic.startswith(prefix) for prefix in CRITICAL_TOPIC_PREFIXES
+    )
+
+
+def delivery_sla(guarantee: Guarantee) -> dict[str, Any]:
+    """返回通道投递语义/SLA 声明，供路由决策与快照统一展示。"""
+    if guarantee == Guarantee.RELIABLE:
+        return {
+            "delivery": "at_least_once",
+            "allowed_loss": False,
+            "duplicates": "possible; consumer must dedupe/idempotent",
+            "ordering": "per_stream_fifo; cross_retry_or_multi_instance ordering not guaranteed",
+            "loss_sla": "no loss after publish accepted; requires Redis Stream >=6.2, XACK/PENDING handling and business idempotency",
+        }
+    return {
+        "delivery": "at_most_once_best_effort",
+        "allowed_loss": True,
+        "duplicates": "none_guaranteed",
+        "ordering": "not_guaranteed",
+        "loss_sla": "loss allowed: NNG/EventBus is not persisted; crash, slow subscriber or disconnect may drop messages",
+    }
 
 
 class Guarantee(str, Enum):

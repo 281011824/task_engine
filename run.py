@@ -44,6 +44,11 @@ from task_engine import (  # noqa: E402
     construct_service,
     discover_packages,
 )
+from task_engine.common.logging_utils import (  # noqa: E402
+    ContextTextFormatter,
+    StructuredFormatter,
+    install_log_context_factory,
+)
 from task_engine.config import ConfigError, ConfigStore, ConfigSyncLoop  # noqa: E402
 from task_engine.core.coordination import (  # noqa: E402
     InstanceAgent,
@@ -69,14 +74,26 @@ from task_engine.network.http.api_server import APIServer  # noqa: E402
 from task_engine.tasks.registry_task import TaskRegistryTask  # noqa: E402
 
 # ------------------------------------------------------------------ 日志
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger("run")
-
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s"
+
+
+def _console_formatter() -> logging.Formatter:
+    if os.environ.get("TASK_ENGINE_LOG_FORMAT", "text").strip().lower() == "json":
+        return StructuredFormatter()
+    return ContextTextFormatter(_LOG_FORMAT, datefmt="%H:%M:%S")
+
+
+def _file_formatter() -> logging.Formatter:
+    if os.environ.get("TASK_ENGINE_LOG_FORMAT", "json").strip().lower() == "text":
+        return ContextTextFormatter(_LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S")
+    return StructuredFormatter()
+
+
+logging.basicConfig(level=logging.INFO, datefmt="%H:%M:%S")
+for _handler in logging.getLogger().handlers:
+    _handler.setFormatter(_console_formatter())
+install_log_context_factory()
+log = logging.getLogger("run")
 
 
 def _configure_file_logging(
@@ -99,7 +116,7 @@ def _configure_file_logging(
         backupCount=max(0, int(backups)),
         encoding="utf-8",
     )
-    rotating.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S"))
+    rotating.setFormatter(_file_formatter())
     root.addHandler(rotating)
     try:
         log_path.chmod(0o640)

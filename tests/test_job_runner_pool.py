@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from task_engine.common.logging_utils import current_request_id
 from task_engine.core.job_queue import JobQueueStore, JobRunner
 from task_engine.core.thread_pool import (
     BoundedDaemonThreadPool,
@@ -130,6 +131,36 @@ def test_bounded_pool_failure_is_visible_and_pool_stays_usable() -> None:
         assert pool.stats()["failed"] == 1
     finally:
         assert pool.shutdown(wait=True, timeout=2.0)
+
+
+def test_job_runner_binds_request_id_from_job(tmp_path: Path) -> None:
+    store = JobQueueStore(str(tmp_path / "jobs.db"))
+    seen: list[tuple[str, str]] = []
+    done = threading.Event()
+
+    def execute(job: dict[str, Any]) -> dict[str, Any]:
+        seen.append((str(job["id"]), current_request_id()))
+        done.set()
+        return {"ok": True}
+
+    runner = JobRunner(
+        store,
+        execute,
+        concurrency=1,
+        poll_interval=0.02,
+        lease_seconds=30.0,
+        recover_on_start=False,
+    )
+    runner.start()
+    try:
+        job_id = store.enqueue(class_path="x.Job", request_id="req-job-ctx-1")
+        runner.wake()
+        assert done.wait(5.0)
+        assert seen == [(job_id, "req-job-ctx-1")]
+        assert store.get(job_id)["request_id"] == "req-job-ctx-1"
+    finally:
+        runner.stop()
+        store.close()
 
 
 def test_job_runner_uses_reusable_bounded_pool(tmp_path: Path) -> None:

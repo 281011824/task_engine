@@ -20,7 +20,7 @@
 
 | 组件 | 在本系统中的职责 | 提供的语义 | 明确不提供 |
 |---|---|---|---|
-| `common/` | 零业务基础组件层：线程池、进程池、有锁/SPSC 队列、时间、脱敏 | 仅 stdlib、可复用、显式失败 | 业务语义、第三方依赖、反向依赖 core/network/business/messages、真无锁 MPMC（moodycamel 未绑定） |
+| `common/` | 零业务基础组件层：线程池、进程池、有锁/SPSC 队列、时间、脱敏 | 仅 stdlib、可复用、显式失败 | 业务语义、第三方依赖、反向依赖 core/network/business/messages |
 | `messages/` | 跨模块/跨进程协议单一真源 | ProtoBuf schema、确定性编解码与 fail-loud 校验 | 业务处理、持久化、传输实现；既有 JSON 链路迁移待 M-P2-02 |
 | EventBus | 同进程低延迟事件分发 | 进程内 pub/sub、有界历史 | 跨进程、持久化、可靠重放 |
 | NNG PUB/SUB | 全行情、特征、筛选中间结果等实时快照 | 直连分发、主题过滤、大消息压缩 | 持久化、业务 ACK、离线补收、历史重放 |
@@ -137,6 +137,10 @@ XADD
 - **OPS-02 指标覆盖链路**：至少观测发布/接收/丢弃/解码错误、消息大小、Stream 深度、PENDING、重试、死信、ACK 失败、SQLite 写入失败和归档滞后。
 - **OPS-03 网络安全**：NNG 数据面限可信内网，跨公网使用 VPN/SSH 隧道；控制面必须鉴权。Redis 使用密码/ACL，跨不可信网络启用 TLS 或其他加密通道。
 - **OPS-04 生命周期完整**：任务停止时必须关闭 Socket、Redis 连接、文件和归档写入器；不得遗留隐藏线程、子进程或未刷盘缓冲。
+- **OPS-05 request-id/trace-id 贯通**：HTTP 入口接受合法的 `X-Request-ID`（缺失/非法时生成 32 位新 ID）并在响应头回显；任务入队持久化 `request_id` 并在 JobRunner/线程池/子进程执行时恢复上下文；Redis/NNG 消费按消息 `request_id` 绑定。日志必须携带 `request_id`/`trace_id`，跨进程边界显式传递，不依赖线程本地偶然传播。
+- **OPS-06 结构化脱敏日志**：生产文件日志默认单行 JSON（`TASK_ENGINE_LOG_FORMAT=text` 可切文本），字段含 `asctime/level/logger/thread/request_id/trace_id/message` 与显式结构化 `extra`；所有字段与异常文本复用 `common.redaction` 脱敏，禁止明文 `Authorization`/`token`/`password`/cookie/连接串密码。
+- **OPS-07 协调层失败可见**：`core/coordination/` 不得 `except Exception: pass` 或静默降级；关键失败至少 `WARNING`（附 `exc_info=True`）并保留原有安全返回/关闭语义，禁止因日志缺失导致脑裂/租约异常不可诊断。
+- **OPS-08 关键 SLO 告警入部署清单**：交易订单流（不可用/critical/warning）、控制面过载拒绝、认证失败限速等告警规则在 `scripts/deploy/alerts.yml.example` 维护，并经交易/可观测负责人评审后写入 `docs/deployment_checklist.md`；阈值不得为“消警”而放宽。
 
 ## 5. 标准设计模式
 
@@ -200,5 +204,6 @@ ticker → 权威归档或可靠 Stream（写序号/事件 ID）
 - `RedisConsumerTask` / `NngConsumerTask` 配置了 inbox 台账（`journal_path` / `--redis-ingest-journal`、`--nng-ingest-journal`，两者默认均启用）时，确认顺序为“执行 → 结果快照落台账 → 写结果流/回传 → XACK”；重投命中 `applied` 只重放结果不重复执行，台账不可用时不 ACK。崩溃在“副作用已发生、尚未登记已应用”之间仍可能再执行一次，属于 at-least-once 的诚实边界，任务须自带幂等键。
 - 统一 `MessageBus` 已提供声明式 AUTO / 手动路由、NNG 实时适配、Redis Stream 可靠适配、路由解释、健康与审计；`/messaging` 和 `/api/v1/messaging*` 提供控制观测。可靠消息仍按 at-least-once 处理，业务必须用稳定 `message_id` 做幂等。
 - 现有 NNG 行情 demo 是“最新快照”链路，不要求每帧保存，不违反本准则；若需求变为完整行情留存，必须增加权威归档和缺口恢复，不得只调大 NNG 缓冲。
-- **2026-12-29 BATCH-38 落点（已按用户授权本地提交并重新冻结，待人工复核）**：新增 `common/` 零业务基础组件层（`thread_pool`/`process_pool`/`queue`/`timeutils`/`redaction`，仅 stdlib，不反向依赖 core/network/business/messages）；新增 `messages/protocol.proto` + 生成绑定/类型桩 + `codec.py`（`MarketSnapshot`/`TradingCommand`/`MonitorStatus`/`MessageEnvelope`，deterministic 与 `MessageCodecError` fail-loud）；JobRunner 复用固定有界线程池；`protobuf==6.33.6` 仅作为 `messages/` 可选依赖纳入锁文件（21 包）。诚实边界：moodycamel 是 C++ 头文件库且无 Python 绑定，`create_queue("moodycamel")` 显式 `QueueBackendUnavailable`，不伪造 native 无锁队列；`SPSCQueue` 仅保证 CPython GIL 下单生产者单消费者；现有 JSON/HTTP/Redis/NNG 协议尚未迁移到 ProtoBuf（登记 `M-P2-02`）；真实 CI/集群/掉电/现场核查仍未完成，整体仍 **NO-GO**。
+- **2026-12-29 BATCH-39 落点（本地完成，待提交/冻结）**：`M-06/M-08` 对 `trading.*`/`trade.*`/`task_engine.run_requests` 等关键业务主题在配置读取、`create_bus` 与 `Router` 三处强制 `RELIABLE` 且仅允许 `auto/redis`，手动覆盖降级直接 `CapabilityError`；`RouteDecision`/`explain` 暴露 `delivery_sla`（RELIABLE at-least-once/按流顺序/业务幂等；REALTIME 明确允许丢失与无序）；新增 `network/messaging/outbox.py` 显式生产者 outbox 示例（持久化意图→发布→成功标记/失败退避可见，不后台自动补发）；NNG PULL 在途丢失与跨重试顺序限制在 SLA 与文档中明确。`O-01` 新增 `common/logging_utils.py`（contextvars request_id/trace_id、结构化 JSON/文本格式、脱敏、异常文本脱敏）；HTTP 响应回显 `X-Request-ID` 并记录结构化访问日志；任务入队持久化 `request_id`，JobRunner/同步线程池/子进程执行绑定上下文；Redis/NNG 消费按消息 request_id 绑定；`core/coordination/` 静默异常全部改为 WARNING/ERROR 可见告警；`alerts.yml.example` 新增订单流 3 条 + 控制面过载/认证限速 2 条告警并写入部署清单 §4.6–4.8。整体仍 **NO-GO**，真实 CI/集群/掉电/现场核查仍 `BLOCKED-EXTERNAL`。
+- **2026-12-29 BATCH-38 落点（已按用户授权本地提交并重新冻结，待人工复核）**：新增 `common/` 零业务基础组件层（`thread_pool`/`process_pool`/`queue`/`timeutils`/`redaction`，仅 stdlib，不反向依赖 core/network/business/messages）；新增 `messages/protocol.proto` + 生成绑定/类型桩 + `codec.py`（`MarketSnapshot`/`TradingCommand`/`MonitorStatus`/`MessageEnvelope`，deterministic 与 `MessageCodecError` fail-loud）；JobRunner 复用固定有界线程池；`protobuf==6.33.6` 仅作为 `messages/` 可选依赖纳入锁文件（21 包）。边界：`SPSCQueue` 仅保证 CPython GIL 下单生产者单消费者，不冒充真 MPMC 无锁队列；现有 JSON/HTTP/Redis/NNG 协议尚未迁移到 ProtoBuf（登记 `M-P2-02`）；真实 CI/集群/掉电/现场核查仍未完成，整体仍 **NO-GO**。
 - 任何例外都必须写入设计 Spec，说明为什么不能采用默认载体、可能丢失或重复的范围、恢复方案和验收测试。未经评审不得通过配置开关、兼容 shim 或静默 fallback 绕过本准则。

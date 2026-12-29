@@ -24,10 +24,12 @@ import uuid
 from pathlib import Path
 from typing import Any, TypedDict
 
+from ..common.logging_utils import current_request_id, request_log_context
 from .base import ThreadService
 from .registry import build_service_kwargs
 
 logger = logging.getLogger(__name__)
+
 
 _READY_TIMEOUT = 15.0
 _HEARTBEAT_INTERVAL = 1.0
@@ -246,7 +248,12 @@ class WorkerProcess:
 
     def run_service_once(self, name: str) -> Any:
         response = self._request(
-            {"cmd": "run_service_once", "name": name}, timeout=_RUN_TIMEOUT
+            {
+                "cmd": "run_service_once",
+                "name": name,
+                "request_id": current_request_id(),
+            },
+            timeout=_RUN_TIMEOUT,
         )
         return response.get("result")
 
@@ -256,6 +263,7 @@ class WorkerProcess:
                 "cmd": "run_class_once",
                 "class_path": class_path,
                 "kwargs": kwargs,
+                "request_id": current_request_id(),
             },
             timeout=_RUN_TIMEOUT,
         )
@@ -671,7 +679,12 @@ def _worker_main(
                         }
                     )
                 else:
-                    _run_async(send, req_id, svc.execute_once)
+                    _run_async(
+                        send,
+                        req_id,
+                        svc.execute_once,
+                        str(message.get("request_id") or ""),
+                    )
             elif cmd == "run_class_once":
                 class_path = str(message.get("class_path", ""))
                 kwargs = message.get("kwargs") or {}
@@ -689,7 +702,12 @@ def _worker_main(
                         }
                     )
                 else:
-                    _run_async(send, req_id, temp.execute_once)
+                    _run_async(
+                        send,
+                        req_id,
+                        temp.execute_once,
+                        str(message.get("request_id") or ""),
+                    )
             else:
                 send(
                     {
@@ -717,12 +735,13 @@ def _worker_main(
         pass
 
 
-def _run_async(send: Any, req_id: str, func: Any) -> None:
+def _run_async(send: Any, req_id: str, func: Any, request_id: str = "") -> None:
     """一次性执行放到线程里，避免阻塞心跳与命令处理。"""
 
     def runner() -> None:
         try:
-            result = func()
+            with request_log_context(request_id=request_id or req_id, trace_id=req_id):
+                result = func()
         except Exception as exc:
             send(
                 {

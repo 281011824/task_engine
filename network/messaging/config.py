@@ -16,6 +16,7 @@ from task_engine.network.messaging.policy import (
     ChannelPolicy,
     Guarantee,
     Scope,
+    is_critical_topic,
 )
 
 
@@ -34,6 +35,19 @@ def read_config(path: str | Path) -> dict[str, Any]:
         unknown = set(channel) - {"topic", "guarantee", "scope", "backend"}
         if unknown:
             raise ValueError(f"channels[{index}] unknown keys: {sorted(unknown)}")
+        topic = str(channel.get("topic", ""))
+        if is_critical_topic(topic):
+            guarantee = str(channel.get("guarantee", "realtime")).lower()
+            if guarantee != Guarantee.RELIABLE.value:
+                raise CapabilityError(
+                    f"{topic}: 关键业务通道强制 guarantee=reliable（Redis Stream），"
+                    f"当前为 {guarantee}"
+                )
+            backend = str(channel.get("backend", "auto")).lower()
+            if backend not in (Backend.AUTO.value, Backend.REDIS.value):
+                raise CapabilityError(
+                    f"{topic}: 关键业务通道 backend 只能是 auto/redis，不能是 {backend}"
+                )
     return raw
 
 
@@ -61,6 +75,11 @@ def create_bus(
             guarantee=Guarantee(str(item.get("guarantee", "realtime")).lower()),
             scope=Scope(str(item.get("scope", "cross_process")).lower()),
         )
+        if is_critical_topic(policy.topic) and policy.guarantee != Guarantee.RELIABLE:
+            raise CapabilityError(
+                f"{policy.topic}: 关键业务通道强制 RELIABLE Redis Stream，"
+                f"禁止声明为 {policy.guarantee.value}"
+            )
         requested = Backend(str(item.get("backend", "auto")).lower())
         policies.append(policy)
         overrides[policy.topic] = requested.value
@@ -136,6 +155,12 @@ def persist_override(path: str | Path, topic: str, backend: str) -> dict[str, An
     requested = Backend(str(backend).lower()).value
     for channel in raw["channels"]:
         if channel.get("topic") == topic:
+            policy = ChannelPolicy(
+                topic=topic,
+                guarantee=Guarantee(str(channel.get("guarantee", "realtime")).lower()),
+                scope=Scope(str(channel.get("scope", "cross_process")).lower()),
+            )
+            _selection(policy, Backend(requested))
             channel["backend"] = requested
             break
     else:

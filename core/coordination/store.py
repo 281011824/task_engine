@@ -869,7 +869,7 @@ class RedisDesiredStateStore(DesiredStateStore):
                 try:
                     out.append(ObservedState.from_dict(raw))
                 except Exception:
-                    pass
+                    logger.warning("coordination: skip malformed observed %s", key)
         return out
 
     # ------------------------------------------------------------ events
@@ -879,7 +879,7 @@ class RedisDesiredStateStore(DesiredStateStore):
                 self._events_channel, json.dumps(event, ensure_ascii=False)
             )
         except Exception:
-            logger.debug("coordination: publish event failed (ignored)")
+            logger.warning("coordination: publish event failed", exc_info=True)
 
     def subscribe(self, callback: EventCallback) -> None:
         with self._sub_lock:
@@ -946,7 +946,7 @@ class RedisDesiredStateStore(DesiredStateStore):
         try:
             self._redis.close()
         except Exception:
-            pass
+            logger.warning("coordination: close redis client failed", exc_info=True)
 
 
 # ======================================================================

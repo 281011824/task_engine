@@ -26,6 +26,7 @@ import logging
 import time
 
 from task_engine import ThreadService
+from task_engine.common.logging_utils import request_log_context
 from task_engine.core.delivery.inbox_guard import InboxBusy, InboxGuard, InboxRun
 from task_engine.core.delivery.journal import DeliveryJournal
 
@@ -229,7 +230,11 @@ class NngConsumerTask(ThreadService):
             return
 
         def apply():
-            return dispatch(req).to_dict()
+            with request_log_context(
+                request_id=req.request_id or None,
+                trace_id=req.request_id or None,
+            ):
+                return dispatch(req).to_dict()
 
         try:
             if self._guard.enabled:

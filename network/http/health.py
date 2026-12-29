@@ -16,6 +16,11 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
+from task_engine.common.logging_utils import (
+    LogContext,
+    bind_log_context,
+    normalize_request_id,
+)
 from task_engine.core.base import ThreadService
 from task_engine.core.external import ExternalTaskRegistry
 from task_engine.core.security.secrets import (
@@ -113,6 +118,34 @@ class HealthServer:
         class _Handler(BaseHTTPRequestHandler):
             # 慢客户端读取超时，避免健康端点线程长期占用
             timeout = server_ref._read_timeout_seconds
+            request_id = ""
+
+            def parse_request(self) -> bool:
+                previous = getattr(self, "_log_context", None)
+                if isinstance(previous, LogContext):
+                    previous.reset()
+                self._log_context = None
+                if not super().parse_request():
+                    self.request_id = ""
+                    return False
+                rid = normalize_request_id(self.headers.get("X-Request-ID"))
+                trace_header = self.headers.get("X-Trace-ID")
+                self.request_id = rid
+                self._log_context = bind_log_context(
+                    rid,
+                    trace_id=trace_header if trace_header else rid,
+                    reuse_current_trace=False,
+                )
+                return True
+
+            def finish(self) -> None:
+                try:
+                    super().finish()
+                finally:
+                    context = getattr(self, "_log_context", None)
+                    if isinstance(context, LogContext):
+                        context.reset()
+                        self._log_context = None
 
             def log_message(self, fmt, *args):  # noqa: A002
                 logger.debug("health: " + fmt % args)
@@ -121,6 +154,8 @@ class HealthServer:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                if self.request_id:
+                    self.send_header("X-Request-ID", self.request_id)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -134,6 +169,8 @@ class HealthServer:
                 raw = body.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
+                if self.request_id:
+                    self.send_header("X-Request-ID", self.request_id)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
